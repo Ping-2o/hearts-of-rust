@@ -27,7 +27,7 @@ use crate::runtime::{DayTickReport, SimRuntime};
 use crate::save::SandboxSnapshot;
 use crate::{text_doc, CountryState, Error, GameDate, World};
 use cw_parser::model::Doc;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
@@ -55,6 +55,8 @@ pub struct HistoryRunnerState {
     /// Human-controlled country tag (when `Some`, AI auto-pickers skip this
     /// tag and its triggered non-hidden events push into [`pending_events`]).
     pub player_tag: Option<String>,
+    /// Per-country decision runtime timers, cooldowns, and `fire_only_once` flags.
+    pub decisions_rt: HashMap<String, crate::decisions_rt::DecisionRuntimeState>,
     /// Player-facing event popups waiting for [`PlayerCommand::ChooseEventOption`].
     pub pending_events: Vec<PendingEvent>,
     /// Current campaign calendar date.
@@ -115,6 +117,7 @@ impl HistoryRunnerState {
             sim,
             sim_enabled: true,
             player_tag: None,
+            decisions_rt: HashMap::new(),
             pending_events: Vec::new(),
             date,
             hour: 0,
@@ -192,9 +195,12 @@ impl HistoryRunnerState {
         let report = if self.sim_enabled {
             self.cfg.peers = self.sim.cfg.peers.clone();
             self.sim.cfg.current_date = Some(date);
-            let rep = self
-                .sim
-                .tick_day_for_player(world, date, self.player_tag.as_deref());
+            let rep = self.sim.tick_day_for_player(
+                world,
+                date,
+                self.player_tag.as_deref(),
+                Some(&mut self.decisions_rt),
+            );
             if !rep.player_events.is_empty() {
                 self.pending_events.extend(rep.player_events.iter().cloned());
             }
@@ -270,6 +276,31 @@ impl HistoryRunnerState {
         tag: &str,
         cmd: PlayerCommand,
     ) -> Result<(), String> {
+        if let PlayerCommand::TakeDecision(ref decision_id) = cmd {
+            if !world.game_dir.as_os_str().is_empty() {
+                let tag_u = tag.to_ascii_uppercase();
+                let rt = self.decisions_rt.entry(tag_u.clone()).or_default();
+                crate::decisions_rt::take_decision(world, rt, &tag_u, decision_id)?;
+                let day = cw_sim::days_from_civil(self.date.y, self.date.m, self.date.d);
+                if let Some(st) = world
+                    .countries
+                    .get_mut(&tag_u)
+                    .and_then(|c| c.state.as_mut())
+                {
+                    let queued: Vec<(String, Option<i64>)> =
+                        std::mem::take(&mut st.queued_events);
+                    for (id, days) in queued {
+                        self.sim.pending.push(crate::runtime::PendingEvent {
+                            due_day: day + days.unwrap_or(0),
+                            id,
+                            tag: tag_u.clone(),
+                        });
+                    }
+                }
+                world.fixup_relations();
+                return Ok(());
+            }
+        }
         execute_command(
             world,
             &mut self.sim,

@@ -89,6 +89,7 @@ pub struct ResearchSlotView {
 }
 
 /// Laid-out view model for one technology node in the active folder.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct TechNodeView {
     pub id: String,

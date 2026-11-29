@@ -9,14 +9,24 @@
 mod camera;
 mod daynight;
 mod gpu_init;
+mod m1_ui;
 mod mapview;
+mod panel_economy;
+mod panel_events;
+mod panel_focus;
+mod panel_lobby;
+mod panel_politics;
+mod panel_tech;
 mod render;
+mod save_ui;
 mod screens;
 mod shot;
+mod sim_loop;
 mod terrain;
 mod ui_bind;
 mod ui_gpu;
 mod ui_state;
+mod ui_widgets;
 
 use camera::Camera;
 use gpu_init::{Gpu, PreloadedMapDds};
@@ -169,9 +179,14 @@ fn main() {
 
     let map_mode = flags.mode.unwrap_or(0).min(2);
     let hour_offset = flags.hour.unwrap_or(0).clamp(0, 23);
+    view.hour = hour_offset as u8;
     let start_hours =
         daynight::days_from_civil(view.date.y, view.date.m, view.date.d) * 24 + hour_offset;
     let cam = Camera::new(view.width as f32, view.height as f32);
+    let bookmarks = panel_lobby::load_bookmarks(&dir);
+    let mut lobby = panel_lobby::LobbyState::new(bookmarks);
+    lobby.active = flags.lobby;
+    lobby.selected_tag = view.player_tag().to_string();
 
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -191,23 +206,36 @@ fn main() {
         tex_cache: None,
         cam,
         daynight: daynight::DayNight::new(start_hours),
+        clock: sim_loop::SimClock::new(),
+        last_sim_tick: std::time::Instant::now(),
         hour_offset,
         last_frame: None,
         elapsed: 0.0,
         map_mode,
-        paused: true,
-        speed: 3,
         music_open: false,
         army_tab: 0,
         selected_pid: 0,
         modifiers: ModifiersState::empty(),
         cursor: (0.0, 0.0),
         drag: None,
+        focus_drag: None,
         rotate: None,
         topbar: None,
         mapmodes: None,
         active_panel: None,
         modal: None,
+        save_menu: None,
+        save_screen: None,
+        event_modal: None,
+        lobby,
+        lobby_screen: None,
+        tooltip: None,
+        focus_panel: panel_focus::FocusPanelState::new(),
+        tech_panel: panel_tech::TechPanelState::new(),
+        prod_panel: panel_economy::ProductionPanelState::default(),
+        const_panel: panel_economy::ConstructionPanelState::default(),
+        pol_panel: panel_politics::PoliticsPanelState::default(),
+        dec_panel: panel_politics::DecisionsPanelState::default(),
         hovered: None,
         pressed: None,
     };
@@ -225,23 +253,36 @@ struct App {
     tex_cache: Option<GpuTextureCache>,
     cam: Camera,
     daynight: daynight::DayNight,
+    clock: sim_loop::SimClock,
+    last_sim_tick: std::time::Instant,
     hour_offset: i64,
     last_frame: Option<std::time::Instant>,
     elapsed: f32,
     map_mode: u32,
-    paused: bool,
-    speed: u8,
     music_open: bool,
     army_tab: u8,
     selected_pid: u32,
     modifiers: ModifiersState,
     cursor: (f64, f64),
     drag: Option<(f64, f64, f64, f64)>,
+    focus_drag: Option<(f64, f64)>,
     rotate: Option<(f64, f64, f32, f32)>,
     topbar: Option<(Screen, GpuScreenMesh)>,
     mapmodes: Option<(Screen, GpuScreenMesh)>,
     active_panel: Option<(String, Screen, GpuScreenMesh)>,
     modal: Option<(String, Screen, GpuScreenMesh)>,
+    save_menu: Option<save_ui::SaveMenuState>,
+    save_screen: Option<(Screen, GpuScreenMesh)>,
+    event_modal: Option<(Screen, GpuScreenMesh)>,
+    lobby: panel_lobby::LobbyState,
+    lobby_screen: Option<(Screen, GpuScreenMesh)>,
+    tooltip: Option<(Screen, GpuScreenMesh)>,
+    focus_panel: panel_focus::FocusPanelState,
+    tech_panel: panel_tech::TechPanelState,
+    prod_panel: panel_economy::ProductionPanelState,
+    const_panel: panel_economy::ConstructionPanelState,
+    pol_panel: panel_politics::PoliticsPanelState,
+    dec_panel: panel_politics::DecisionsPanelState,
     hovered: Option<(u8, usize)>,
     pressed: Option<(u8, usize)>,
 }
@@ -260,8 +301,8 @@ impl App {
         ui_state::build_ui_view_state(
             &self.view,
             self.hour_offset,
-            self.paused,
-            self.speed,
+            self.clock.is_paused(),
+            self.clock.speed(),
             self.music_open,
             self.map_mode,
             self.army_tab,
@@ -269,17 +310,109 @@ impl App {
         )
     }
 
+    fn date_slug(&self) -> String {
+        format!(
+            "{:04}_{:02}_{:02}",
+            self.view.date.y, self.view.date.m, self.view.date.d
+        )
+    }
+
     fn build_slot(&mut self, name: &str) -> Option<(Screen, GpuScreenMesh)> {
         let vp = self.viewport();
         let state = self.ui_view_state();
         let cache = self.tex_cache.as_mut()?;
-        match Screen::load(&self.ui, name, vp, &state, cache) {
+        let panels = m1_ui::PanelStates {
+            focus: &mut self.focus_panel,
+            tech: &mut self.tech_panel,
+            prod: &mut self.prod_panel,
+            constr: &mut self.const_panel,
+            pol: &mut self.pol_panel,
+            dec: &mut self.dec_panel,
+        };
+        match m1_ui::build_panel_screen(name, &self.ui, &self.view, &state, vp, &panels, cache) {
             Ok(screen) => Some((screen, GpuScreenMesh::new())),
             Err(e) => {
                 eprintln!("screen '{name}' load failed: {e}");
                 None
             }
         }
+    }
+
+    fn rebuild_save_screen(&mut self) {
+        self.clear_slot_focus(4);
+        let (_, _, vw, vh) = self.viewport();
+        let tag = self.view.player_tag().to_string();
+        let slug = self.date_slug();
+        let Some(menu) = self.save_menu.as_ref() else {
+            self.save_screen = None;
+            return;
+        };
+        let Some(cache) = self.tex_cache.as_mut() else {
+            return;
+        };
+        let screen = save_ui::build_save_menu_screen(&self.ui, menu, &tag, &slug, (vw, vh), cache);
+        self.save_screen = Some((screen, GpuScreenMesh::new()));
+    }
+
+    fn rebuild_event_modal(&mut self) {
+        self.clear_slot_focus(5);
+        let Some(pe) = self.view.pending_events().first() else {
+            self.event_modal = None;
+            return;
+        };
+        let data = m1_ui::event_popup_data(0, pe);
+        let (_, _, vw, vh) = self.viewport();
+        let Some(cache) = self.tex_cache.as_mut() else {
+            return;
+        };
+        let screen = panel_events::build_event_popup(&self.ui, &data, (vw, vh), cache);
+        self.event_modal = Some((screen, GpuScreenMesh::new()));
+    }
+
+    fn rebuild_lobby_screen(&mut self) {
+        self.clear_slot_focus(6);
+        if !self.lobby.active {
+            self.lobby_screen = None;
+            return;
+        }
+        let (_, _, vw, vh) = self.viewport();
+        let Some(cache) = self.tex_cache.as_mut() else {
+            return;
+        };
+        let screen = panel_lobby::build_lobby_screen(&self.ui, &self.lobby, (vw, vh), cache);
+        self.lobby_screen = Some((screen, GpuScreenMesh::new()));
+    }
+
+    fn update_tooltip(&mut self) -> bool {
+        if self.event_modal.is_some()
+            || self.save_screen.is_some()
+            || self.lobby.active
+            || self.modal.is_some()
+        {
+            return self.tooltip.take().is_some();
+        }
+        let cursor = (self.cursor.0 as f32, self.cursor.1 as f32);
+        let (_, _, vw, vh) = self.viewport();
+        let active_ref = self
+            .active_panel
+            .as_ref()
+            .map(|(n, s, _)| (n.as_str(), s));
+        let topbar_ref = self.topbar.as_ref().map(|(s, _)| s);
+        let Some((_key, content)) = m1_ui::build_hover_tooltip_content(
+            cursor,
+            &self.ui,
+            &self.view,
+            active_ref,
+            topbar_ref,
+        ) else {
+            return self.tooltip.take().is_some();
+        };
+        let Some(cache) = self.tex_cache.as_mut() else {
+            return false;
+        };
+        let screen = ui_widgets::build_tooltip_screen(&self.ui, &content, cursor, (vw, vh), cache);
+        self.tooltip = Some((screen, GpuScreenMesh::new()));
+        true
     }
 
     fn clear_slot_focus(&mut self, slot: u8) {
@@ -313,6 +446,7 @@ impl App {
     fn rebuild_all_screens(&mut self) {
         self.hovered = None;
         self.pressed = None;
+        self.tooltip = None;
         self.topbar = self.build_slot("topbar");
         self.mapmodes = self.build_slot("MapmodesInterface_Ingame");
         if let Some((name, _, _)) = self.active_panel.take() {
@@ -324,6 +458,15 @@ impl App {
             if let Some((s, m)) = self.build_slot(&name) {
                 self.modal = Some((name, s, m));
             }
+        }
+        if self.save_menu.is_some() {
+            self.rebuild_save_screen();
+        }
+        if self.lobby.active {
+            self.rebuild_lobby_screen();
+        }
+        if !self.view.pending_events().is_empty() {
+            self.rebuild_event_modal();
         }
     }
 
@@ -346,6 +489,9 @@ impl App {
             1 => self.mapmodes.as_ref().map(|(s, _)| s),
             2 => self.active_panel.as_ref().map(|(_, s, _)| s),
             3 => self.modal.as_ref().map(|(_, s, _)| s),
+            4 => self.save_screen.as_ref().map(|(s, _)| s),
+            5 => self.event_modal.as_ref().map(|(s, _)| s),
+            6 => self.lobby_screen.as_ref().map(|(s, _)| s),
             _ => None,
         }
     }
@@ -356,6 +502,9 @@ impl App {
             1 => self.mapmodes.as_mut().map(|(s, _)| s),
             2 => self.active_panel.as_mut().map(|(_, s, _)| s),
             3 => self.modal.as_mut().map(|(_, s, _)| s),
+            4 => self.save_screen.as_mut().map(|(s, _)| s),
+            5 => self.event_modal.as_mut().map(|(s, _)| s),
+            6 => self.lobby_screen.as_mut().map(|(s, _)| s),
             _ => None,
         }
     }
@@ -369,7 +518,7 @@ impl App {
     }
 
     fn hit_button(&self, x: f32, y: f32) -> Option<(u8, usize)> {
-        for slot in [3u8, 2, 1, 0] {
+        for slot in [5u8, 4, 6, 3, 2, 1, 0] {
             if let Some(screen) = self.screen_ref(slot) {
                 if let Some(idx) = screen.button_at(x, y) {
                     return Some((slot, idx));
@@ -383,25 +532,169 @@ impl App {
     }
 
     fn hit_any_ui(&self, x: f32, y: f32) -> bool {
-        [3u8, 2, 1, 0]
+        [5u8, 4, 6, 3, 2, 1, 0]
             .into_iter()
             .any(|slot| self.screen_ref(slot).and_then(|s| s.widget_at(x, y)).is_some())
     }
 
     fn update_hover(&mut self) -> bool {
         let new_hover = self.hit_button(self.cursor.0 as f32, self.cursor.1 as f32);
-        if new_hover == self.hovered {
-            return false;
+        let mut changed = false;
+        if new_hover != self.hovered {
+            let old = self.hovered;
+            self.hovered = new_hover;
+            if old != self.pressed {
+                self.set_widget_state(old, 0);
+            }
+            if new_hover != self.pressed {
+                self.set_widget_state(new_hover, 3);
+            }
+            changed = true;
         }
-        let old = self.hovered;
-        self.hovered = new_hover;
-        if old != self.pressed {
-            self.set_widget_state(old, 0);
+        if self.update_tooltip() {
+            changed = true;
         }
-        if new_hover != self.pressed {
-            self.set_widget_state(new_hover, 3);
+        changed
+    }
+
+    fn handle_widget_click(&mut self, slot: u8, name: &str, event_loop: &ActiveEventLoop) {
+        match slot {
+            5 => {
+                if let panel_events::EventPopupAction::ChooseOption {
+                    event_idx,
+                    option_idx,
+                } = panel_events::handle_event_click(name)
+                {
+                    if let Err(e) = self.view.apply_player_command(
+                        cw_world::PlayerCommand::ChooseEventOption {
+                            event_idx,
+                            option_idx,
+                        },
+                    ) {
+                        eprintln!("ChooseEventOption failed: {e}");
+                    }
+                    self.rebuild_event_modal();
+                    self.rebuild_topbar();
+                    self.rebuild_active_panel();
+                }
+            }
+            4 => {
+                let tag = self.view.player_tag().to_string();
+                let slug = self.date_slug();
+                let act = if let Some(menu) = self.save_menu.as_mut() {
+                    save_ui::handle_save_menu_click(name, menu, &tag, &slug)
+                } else {
+                    save_ui::SaveMenuAction::None
+                };
+                match act {
+                    save_ui::SaveMenuAction::QuickSave(path)
+                    | save_ui::SaveMenuAction::SaveNamed(path) => {
+                        let res = self.view.save_sandbox(&path);
+                        if let Some(menu) = self.save_menu.as_mut() {
+                            menu.status_msg = Some(match res {
+                                Ok(()) => format!("Saved: {}", path.display()),
+                                Err(e) => format!("Save failed: {e}"),
+                            });
+                            menu.refresh();
+                        }
+                        self.rebuild_save_screen();
+                    }
+                    save_ui::SaveMenuAction::LoadFile(path) => match self.view.load_sandbox(&path) {
+                        Ok(()) => {
+                            self.hour_offset = self.view.hour as i64;
+                            self.clock.set_paused(true);
+                            self.save_menu = None;
+                            self.save_screen = None;
+                            self.modal = None;
+                            self.rebuild_all_screens();
+                        }
+                        Err(e) => {
+                            if let Some(menu) = self.save_menu.as_mut() {
+                                menu.status_msg = Some(format!("Load failed: {e}"));
+                            }
+                            self.rebuild_save_screen();
+                        }
+                    },
+                    save_ui::SaveMenuAction::DeleteFile(path) => {
+                        let _ = std::fs::remove_file(&path);
+                        if let Some(menu) = self.save_menu.as_mut() {
+                            menu.status_msg = Some(format!("Deleted: {}", path.display()));
+                            menu.refresh();
+                        }
+                        self.rebuild_save_screen();
+                    }
+                    save_ui::SaveMenuAction::SwitchMode(_) | save_ui::SaveMenuAction::None => {
+                        self.rebuild_save_screen();
+                    }
+                    save_ui::SaveMenuAction::Close => {
+                        self.clear_slot_focus(4);
+                        self.save_menu = None;
+                        self.save_screen = None;
+                    }
+                }
+            }
+            6 => match panel_lobby::handle_lobby_click(name, &mut self.lobby) {
+                panel_lobby::LobbyAction::SelectBookmark(_)
+                | panel_lobby::LobbyAction::SelectCountry(_) => {
+                    self.rebuild_lobby_screen();
+                }
+                panel_lobby::LobbyAction::StartGame { tag, date } => {
+                    self.view.set_player_tag(tag);
+                    if let Some((d, h)) = m1_ui::parse_bookmark_date(&date) {
+                        self.view.date = d;
+                        self.view.hour = h;
+                        self.hour_offset = h as i64;
+                    }
+                    self.clock.set_paused(true);
+                    self.lobby_screen = None;
+                    self.rebuild_all_screens();
+                }
+                panel_lobby::LobbyAction::Close => {
+                    self.clear_slot_focus(6);
+                    self.lobby_screen = None;
+                }
+                panel_lobby::LobbyAction::None => {}
+            },
+            2 => {
+                let panel_name = self.active_panel.as_ref().map(|(n, _, _)| n.clone());
+                if let Some(pname) = panel_name {
+                    let mut panels = m1_ui::PanelStates {
+                        focus: &mut self.focus_panel,
+                        tech: &mut self.tech_panel,
+                        prod: &mut self.prod_panel,
+                        constr: &mut self.const_panel,
+                        pol: &mut self.pol_panel,
+                        dec: &mut self.dec_panel,
+                    };
+                    match m1_ui::handle_active_panel_click(&pname, name, &mut self.view, &mut panels)
+                    {
+                        m1_ui::PanelClickOutcome::Rebuild { rebuild_topbar } => {
+                            if rebuild_topbar {
+                                self.rebuild_topbar();
+                            }
+                            self.rebuild_active_panel();
+                            return;
+                        }
+                        m1_ui::PanelClickOutcome::OpenPanel(next) => {
+                            self.open_window(next);
+                            return;
+                        }
+                        m1_ui::PanelClickOutcome::ClosePanel => {
+                            self.clear_slot_focus(2);
+                            self.active_panel = None;
+                            return;
+                        }
+                        m1_ui::PanelClickOutcome::Unhandled => {}
+                    }
+                }
+                let action = ui_state::route_button_click(name);
+                self.handle_action(action, event_loop);
+            }
+            _ => {
+                let action = ui_state::route_button_click(name);
+                self.handle_action(action, event_loop);
+            }
         }
-        true
     }
 
     fn handle_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) -> bool {
@@ -452,31 +745,66 @@ impl App {
                 }
                 true
             }
+            UiAction::OpenSaveMenu => {
+                self.clear_slot_focus(3);
+                self.modal = None;
+                self.save_menu = Some(save_ui::SaveMenuState::open(
+                    save_ui::SaveMenuMode::Save,
+                    save_ui::default_save_dir(),
+                ));
+                self.rebuild_save_screen();
+                true
+            }
+            UiAction::OpenLoadMenu => {
+                self.clear_slot_focus(3);
+                self.modal = None;
+                self.save_menu = Some(save_ui::SaveMenuState::open(
+                    save_ui::SaveMenuMode::Load,
+                    save_ui::default_save_dir(),
+                ));
+                self.rebuild_save_screen();
+                true
+            }
+            UiAction::OpenLobby => {
+                self.clear_slot_focus(3);
+                self.modal = None;
+                self.save_menu = None;
+                self.save_screen = None;
+                self.clock.set_paused(true);
+                self.lobby.active = !self.lobby.active;
+                if self.lobby.active {
+                    self.lobby.selected_tag = self.view.player_tag().to_string();
+                }
+                self.rebuild_lobby_screen();
+                self.rebuild_topbar();
+                true
+            }
             UiAction::ToggleMusic => {
                 self.music_open = !self.music_open;
                 self.rebuild_topbar();
                 true
             }
             UiAction::TogglePause => {
-                self.paused = !self.paused;
+                self.clock.toggle_pause();
+                self.last_sim_tick = std::time::Instant::now();
                 self.rebuild_topbar();
                 true
             }
             UiAction::SpeedDelta(delta) => {
-                let next = (self.speed as i16 + delta as i16).clamp(1, 5) as u8;
-                if next == self.speed {
+                let prev = self.clock.speed();
+                let next = self.clock.adjust_speed(delta);
+                if next == prev {
                     return false;
                 }
-                self.speed = next;
                 self.rebuild_topbar();
                 true
             }
             UiAction::SetSpeed(spd) => {
-                let next = spd.clamp(1, 5);
-                if next == self.speed {
+                let prev = self.clock.speed();
+                self.clock.set_speed(spd);
+                if self.clock.speed() == prev {
                     return false;
                 }
-                self.speed = next;
                 self.rebuild_topbar();
                 true
             }
@@ -490,7 +818,17 @@ impl App {
                 true
             }
             UiAction::CloseTop => {
-                if self.modal.is_some() {
+                if self.save_menu.is_some() {
+                    self.clear_slot_focus(4);
+                    self.save_menu = None;
+                    self.save_screen = None;
+                    true
+                } else if self.lobby.active {
+                    self.clear_slot_focus(6);
+                    self.lobby.active = false;
+                    self.lobby_screen = None;
+                    true
+                } else if self.modal.is_some() {
                     self.clear_slot_focus(3);
                     self.modal = None;
                     true
@@ -522,10 +860,43 @@ impl App {
             "{:04}-{:02}-{:02} — {}",
             self.view.date.y, self.view.date.m, self.view.date.d, self.view.last_report
         );
+        if self.lobby.active {
+            if let Some(owner) = self.view.selected_owner().map(str::to_string) {
+                self.lobby.selected_tag = owner;
+                self.rebuild_lobby_screen();
+            }
+            return true;
+        }
+        let construction_open = self
+            .active_panel
+            .as_ref()
+            .map(|(n, _, _)| n == "countryconstructionsview")
+            .unwrap_or(false);
+        if construction_open {
+            if let Some(kind) = self.const_panel.selected_building.clone() {
+                if let Some(st) = self.view.state_info_for_province(self.selected_pid) {
+                    if st.owner.as_deref() == Some(self.view.player_tag()) {
+                        if let Err(e) = self.view.apply_player_command(
+                            cw_world::PlayerCommand::QueueConstruction {
+                                state_id: st.id as u32,
+                                kind,
+                            },
+                        ) {
+                            eprintln!("QueueConstruction failed: {e}");
+                        } else {
+                            self.rebuild_topbar();
+                            self.rebuild_active_panel();
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
         if self.modifiers.shift_key() {
             if let Some(owner) = self.view.selected_owner().map(str::to_string) {
                 self.view.set_player_tag(owner);
                 self.rebuild_topbar();
+                self.rebuild_active_panel();
             }
         }
         if self.selected_pid != 0 && self.view.state_info_for_province(self.selected_pid).is_some()
@@ -623,6 +994,13 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
                 let mut moved_cam = false;
+                if let Some((lx, ly)) = self.focus_drag {
+                    let (dx, dy) = ((position.x - lx) as f32, (position.y - ly) as f32);
+                    self.focus_panel.pan_by(dx, dy);
+                    self.focus_drag = Some((position.x, position.y));
+                    self.rebuild_active_panel();
+                    moved_cam = true;
+                }
                 if let Some((sx, sy, lx, ly)) = self.drag {
                     let (dx, dy) = (position.x - lx, position.y - ly);
                     let f = self.cam.flat_fwd();
@@ -658,12 +1036,23 @@ impl ApplicationHandler for App {
                         if let Some(w) = self.window {
                             w.request_redraw();
                         }
+                    } else if self
+                        .active_panel
+                        .as_ref()
+                        .map(|(n, s, _)| n == "focus_tree" && s.widget_at(x, y).is_some())
+                        .unwrap_or(false)
+                        && self.event_modal.is_none()
+                        && self.save_screen.is_none()
+                        && self.modal.is_none()
+                    {
+                        self.focus_drag = Some((self.cursor.0, self.cursor.1));
                     } else if !self.hit_any_ui(x, y) {
                         self.drag = Some((self.cursor.0, self.cursor.1, self.cursor.0, self.cursor.1));
                     }
                 }
                 (MouseButton::Left, ElementState::Released) => {
                     let mut redraw = false;
+                    self.focus_drag = None;
                     if let Some((slot, idx)) = self.pressed.take() {
                         let still_over = self.hit_button(self.cursor.0 as f32, self.cursor.1 as f32)
                             == Some((slot, idx));
@@ -674,8 +1063,7 @@ impl ApplicationHandler for App {
                                 .and_then(|s| s.widgets.get(idx))
                                 .map(|w| w.name.clone())
                             {
-                                let action = ui_state::route_button_click(&name);
-                                self.handle_action(action, event_loop);
+                                self.handle_widget_click(slot, &name, event_loop);
                             }
                         }
                         redraw = true;
@@ -708,11 +1096,34 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                self.cam.wheel_zoom(-d * 0.12, 0.016);
-                let gh = self
-                    .terr
-                    .height_at(self.cam.pos[0] as u32, self.cam.pos[2] as u32);
-                self.cam.clamp_to_map(gh);
+                let (cx, cy) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                let panel_under_cursor = self
+                    .active_panel
+                    .as_ref()
+                    .and_then(|(n, s, _)| s.widget_at(cx, cy).map(|_| n.clone()));
+                let mut handled_by_panel = false;
+                if let Some(pname) = panel_under_cursor {
+                    let mut panels = m1_ui::PanelStates {
+                        focus: &mut self.focus_panel,
+                        tech: &mut self.tech_panel,
+                        prod: &mut self.prod_panel,
+                        constr: &mut self.const_panel,
+                        pol: &mut self.pol_panel,
+                        dec: &mut self.dec_panel,
+                    };
+                    if m1_ui::handle_panel_wheel(&pname, d, self.modifiers.shift_key(), &mut panels)
+                    {
+                        self.rebuild_active_panel();
+                        handled_by_panel = true;
+                    }
+                }
+                if !handled_by_panel {
+                    self.cam.wheel_zoom(-d * 0.12, 0.016);
+                    let gh = self
+                        .terr
+                        .height_at(self.cam.pos[0] as u32, self.cam.pos[2] as u32);
+                    self.cam.clamp_to_map(gh);
+                }
                 if let Some(w) = self.window {
                     w.request_redraw();
                 }
@@ -727,7 +1138,17 @@ impl ApplicationHandler for App {
                 let shift = self.modifiers.shift_key();
                 let ctrl = self.modifiers.control_key();
                 let changed = if code == KeyCode::Escape {
-                    if self.modal.is_some() {
+                    if self.save_menu.is_some() {
+                        self.clear_slot_focus(4);
+                        self.save_menu = None;
+                        self.save_screen = None;
+                        true
+                    } else if self.lobby.active {
+                        self.clear_slot_focus(6);
+                        self.lobby.active = false;
+                        self.lobby_screen = None;
+                        true
+                    } else if self.modal.is_some() {
                         self.clear_slot_focus(3);
                         self.modal = None;
                         true
@@ -747,6 +1168,11 @@ impl ApplicationHandler for App {
                             self.view.tick_days(1);
                             self.rebuild_topbar();
                             self.rebuild_active_panel();
+                            if !self.view.pending_events().is_empty() {
+                                self.clock.set_paused(true);
+                                self.rebuild_event_modal();
+                                self.rebuild_topbar();
+                            }
                             true
                         }
                         KeyCode::ArrowLeft => {
@@ -759,21 +1185,33 @@ impl ApplicationHandler for App {
                             self.view.tick_days(7);
                             self.rebuild_topbar();
                             self.rebuild_active_panel();
+                            if !self.view.pending_events().is_empty() {
+                                self.clock.set_paused(true);
+                                self.rebuild_event_modal();
+                                self.rebuild_topbar();
+                            }
                             true
                         }
                         KeyCode::Comma => {
                             self.view.tick_days(30);
                             self.rebuild_topbar();
                             self.rebuild_active_panel();
+                            if !self.view.pending_events().is_empty() {
+                                self.clock.set_paused(true);
+                                self.rebuild_event_modal();
+                                self.rebuild_topbar();
+                            }
                             true
                         }
                         KeyCode::BracketRight => {
                             self.hour_offset = (self.hour_offset + 1).rem_euclid(24);
+                            self.view.hour = self.hour_offset as u8;
                             self.rebuild_topbar();
                             true
                         }
                         KeyCode::BracketLeft => {
                             self.hour_offset = (self.hour_offset - 1).rem_euclid(24);
+                            self.view.hour = self.hour_offset as u8;
                             self.rebuild_topbar();
                             true
                         }
@@ -809,6 +1247,40 @@ impl ApplicationHandler for App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.last_sim_tick);
+        self.last_sim_tick = now;
+
+        if !self.clock.is_paused() && self.window.is_some() {
+            match self.clock.advance(dt, &mut self.view) {
+                Ok(report) if report.hours_ticked > 0 => {
+                    self.hour_offset = self.view.hour as i64;
+                    if !self.view.pending_events().is_empty() {
+                        self.clock.set_paused(true);
+                        self.rebuild_event_modal();
+                    }
+                    self.rebuild_topbar();
+                    self.rebuild_active_panel();
+                    if let Some(w) = self.window {
+                        w.request_redraw();
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("sim tick failed: {e}");
+                    self.clock.set_paused(true);
+                    self.rebuild_topbar();
+                }
+            }
+        }
+
+        match self.clock.next_tick_wait() {
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+            Some(wait) => event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait)),
         }
     }
 }
@@ -942,6 +1414,18 @@ fn draw(app: &mut App) -> (bool, i64) {
     if let Some((_, screen, mesh)) = app.modal.as_mut() {
         mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
     }
+    if let Some((screen, mesh)) = app.save_screen.as_mut() {
+        mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
+    }
+    if let Some((screen, mesh)) = app.lobby_screen.as_mut() {
+        mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
+    }
+    if let Some((screen, mesh)) = app.event_modal.as_mut() {
+        mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
+    }
+    if let Some((screen, mesh)) = app.tooltip.as_mut() {
+        mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
+    }
 
     let frame = match gpu.surface.get_current_texture() {
         Ok(f) => f,
@@ -1020,6 +1504,18 @@ fn draw(app: &mut App) -> (bool, i64) {
                     mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
                 }
                 if let Some((_, _, mesh)) = app.modal.as_ref() {
+                    mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
+                }
+                if let Some((_, mesh)) = app.save_screen.as_ref() {
+                    mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
+                }
+                if let Some((_, mesh)) = app.lobby_screen.as_ref() {
+                    mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
+                }
+                if let Some((_, mesh)) = app.event_modal.as_ref() {
+                    mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
+                }
+                if let Some((_, mesh)) = app.tooltip.as_ref() {
                     mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
                 }
             }

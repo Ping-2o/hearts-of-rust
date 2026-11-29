@@ -572,7 +572,7 @@ impl SimRuntime {
     /// order — the engine runs countries in parallel; the observable
     /// order for a deterministic sim). All countries are AI-driven.
     pub fn tick_day(&mut self, world: &mut World, date: GameDate) {
-        let _ = self.tick_day_for_player(world, date, None);
+        let _ = self.tick_day_for_player(world, date, None, None);
     }
 
     /// Same daily tick, with an optional human-controlled `player_tag`:
@@ -580,11 +580,15 @@ impl SimRuntime {
     /// - Triggered non-hidden events for `player_tag` are returned in
     ///   [`DayTickReport::player_events`] instead of auto-picking via `ai_chance`
     /// - Completed construction levels are applied to `world.states`.
+    /// - Decision timers/cooldowns and daily economy PP accrual run for `player_tag`.
     pub fn tick_day_for_player(
         &mut self,
         world: &mut World,
         date: GameDate,
         player_tag: Option<&str>,
+        decisions_rt: Option<
+            &mut std::collections::HashMap<String, crate::decisions_rt::DecisionRuntimeState>,
+        >,
     ) -> DayTickReport {
         let mut report = DayTickReport::default();
         let day = cw_sim::days_from_civil(date.y, date.m as u32, date.d as u32);
@@ -657,6 +661,13 @@ impl SimRuntime {
                 self.pending.push(PendingEvent { due_day: due, id, tag: tag.clone() });
             }
             world.countries.get_mut(&tag).unwrap().state = Some(st);
+        }
+        if let Some(pt) = player_tag {
+            if let Some(dec_map) = decisions_rt {
+                let rt = dec_map.entry(pt.to_ascii_uppercase()).or_default();
+                crate::decisions_rt::tick_decisions_day(world, rt, pt);
+            }
+            let _ = crate::economy::apply_daily_economy(world, pt);
         }
         report
     }

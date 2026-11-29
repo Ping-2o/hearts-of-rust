@@ -19,6 +19,7 @@ pub struct DebugFlags {
     pub no_screen: bool,
     pub ui_only: bool,
     pub dump: bool,
+    pub lobby: bool,
 }
 
 impl DebugFlags {
@@ -32,6 +33,7 @@ impl DebugFlags {
             no_screen: env_flag("CWGUI_NOSCREEN"),
             ui_only: env_flag("CWGUI_UIONLY"),
             dump: env_flag("CWGUI_DUMP"),
+            lobby: env_flag("CWGUI_LOBBY"),
         }
     }
 }
@@ -49,6 +51,9 @@ pub enum UiAction {
     TogglePanel(&'static str),
     ToggleArmyTab(u8),
     ToggleModal(&'static str),
+    OpenSaveMenu,
+    OpenLoadMenu,
+    OpenLobby,
     ToggleMusic,
     TogglePause,
     SpeedDelta(i8),
@@ -93,6 +98,9 @@ pub fn route_button_click(name: &str) -> UiAction {
         "mapmode_button_2" | "mapmode_button_2_s" => UiAction::SetMapMode(1),
         "mapmode_button_3" | "mapmode_button_3_s" => UiAction::SetMapMode(2),
         "open_find_view_button" => UiAction::TogglePanel("find_view"),
+        "menu_save_button" => UiAction::OpenSaveMenu,
+        "menu_load_button" => UiAction::OpenLoadMenu,
+        "menu_resign_button" => UiAction::OpenLobby,
         "menu_quit_button" => UiAction::Quit,
         other if contains_ascii_ci(other, b"close") => UiAction::CloseTop,
         _ => UiAction::None,
@@ -137,6 +145,7 @@ pub fn route_key_shortcut(key: KeyCode, shift: bool, ctrl: bool) -> Option<UiAct
         KeyCode::F1 => UiAction::SetMapMode(0),
         KeyCode::F2 => UiAction::SetMapMode(1),
         KeyCode::F3 => UiAction::SetMapMode(2),
+        KeyCode::F9 => UiAction::OpenLobby,
         KeyCode::Space => UiAction::TogglePause,
         KeyCode::Equal | KeyCode::NumpadAdd => UiAction::SpeedDelta(1),
         KeyCode::Minus | KeyCode::NumpadSubtract => UiAction::SpeedDelta(-1),
@@ -195,10 +204,11 @@ pub fn build_ui_view_state(
         state.political_power = m.political_power as f32;
         state.stability = (m.stability * 100.0) as f32;
         state.war_support = (m.war_support * 100.0) as f32;
-        state.manpower = m.manpower;
-        state.civ_factories = m.civilian_factories.max(0) as u32;
-        state.mil_factories = m.military_factories.max(0) as u32;
-        state.dockyards = m.dockyards.max(0) as u32;
+        let econ = cw_world::economy::compute_country_economy(&view.world, &state.player_tag);
+        state.manpower = econ.available_manpower;
+        state.civ_factories = econ.total_civ;
+        state.mil_factories = econ.total_mil;
+        state.dockyards = econ.total_dock;
         state.fuel_ratio = m.fuel_ratio as f32;
         state.convoys = m.convoys.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         state.command_power = m.command_power as f32;
@@ -300,6 +310,9 @@ mod tests {
             ("mapmode_button_2_s", UiAction::SetMapMode(1)),
             ("mapmode_button_3_s", UiAction::SetMapMode(2)),
             ("open_find_view_button", UiAction::TogglePanel("find_view")),
+            ("menu_save_button", UiAction::OpenSaveMenu),
+            ("menu_load_button", UiAction::OpenLoadMenu),
+            ("menu_resign_button", UiAction::OpenLobby),
             ("menu_quit_button", UiAction::Quit),
             ("close_button", UiAction::CloseTop),
             ("Btn_CLOSE_Win", UiAction::CloseTop),
@@ -332,6 +345,7 @@ mod tests {
             (KeyCode::F1, false, false, Some(UiAction::SetMapMode(0))),
             (KeyCode::F2, false, false, Some(UiAction::SetMapMode(1))),
             (KeyCode::F3, false, false, Some(UiAction::SetMapMode(2))),
+            (KeyCode::F9, false, false, Some(UiAction::OpenLobby)),
             (KeyCode::Space, false, false, Some(UiAction::TogglePause)),
             (KeyCode::Equal, false, false, Some(UiAction::SpeedDelta(1))),
             (KeyCode::NumpadAdd, false, false, Some(UiAction::SpeedDelta(1))),

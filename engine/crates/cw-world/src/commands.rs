@@ -810,13 +810,17 @@ country_event = {
 
         // AI country FRA auto-picked option A (+42 PP -> 242)
         assert!((runner.country("FRA").unwrap().political_power - 242.0).abs() < 1e-6);
-        // Player country GER did NOT auto-pick yet (still 200 PP) and has 1 pending event
-        assert!((runner.country("GER").unwrap().political_power - 200.0).abs() < 1e-6);
+        // Player country GER did NOT auto-pick option A (+42); only 1 day of economy PP (~2.12) accrued.
+        let ger_pp_after_tick = runner.country("GER").unwrap().political_power;
+        assert!(
+            ger_pp_after_tick > 200.0 && ger_pp_after_tick < 205.0,
+            "expected ~202.12 PP from daily economy, got {ger_pp_after_tick}"
+        );
         assert_eq!(runner.pending_events.len(), 1);
         assert_eq!(runner.pending_events[0].id, "live.1");
         assert_eq!(runner.pending_events[0].options.len(), 2);
 
-        // Player chooses option B (-10 PP -> 190)
+        // Player chooses option B (-10 PP)
         runner
             .apply_command(
                 "GER",
@@ -827,7 +831,10 @@ country_event = {
             )
             .unwrap();
         assert!(runner.pending_events.is_empty());
-        assert!((runner.country("GER").unwrap().political_power - 190.0).abs() < 1e-6);
+        assert!(
+            (runner.country("GER").unwrap().political_power - (ger_pp_after_tick - 10.0)).abs()
+                < 1e-6
+        );
     }
 
     #[test]

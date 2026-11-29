@@ -803,6 +803,18 @@ impl MapView {
             .unwrap_or(&[])
     }
 
+    /// Available & visible decisions for `tag` evaluated against live world & decision timers.
+    pub fn available_decisions(&self, tag: &str) -> Vec<cw_world::decisions_rt::DecisionView> {
+        let tag_u = tag.to_ascii_uppercase();
+        let default_rt = cw_world::decisions_rt::DecisionRuntimeState::default();
+        let rt = self
+            .runner
+            .as_ref()
+            .and_then(|r| r.decisions_rt.get(&tag_u))
+            .unwrap_or(&default_rt);
+        cw_world::decisions_rt::list_available_decisions(&self.world, rt, &tag_u)
+    }
+
     /// Save the full sandbox state (world + runner clock/events) to `path`.
     #[allow(dead_code)]
     pub fn save_sandbox(&self, path: &Path) -> Result<(), String> {
@@ -1028,12 +1040,9 @@ fn hsv_to_rgb(h: f64, s: f64, v: f64) -> [u8; 3] {
 }
 
 #[cfg(test)]
-#[path = "sim_loop.rs"]
-mod sim_loop;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim_loop;
     use cw_world::{Country, CountryState, State};
 
     fn synthetic_map_view() -> MapView {
@@ -1207,6 +1216,11 @@ country_event = {
         assert_eq!(mv.pending_events()[0].options.len(), 2);
 
         // Player chooses option 0 -> +50 PP and event dismissed!
+        let pp_before = mv.world.countries["GER"].state.as_ref().unwrap().political_power;
+        assert!(
+            pp_before > 100.0 && pp_before < 105.0,
+            "expected ~102.10 PP after 1 day of daily economy, got {pp_before}"
+        );
         mv.apply_player_command(PlayerCommand::ChooseEventOption {
             event_idx: 0,
             option_idx: 0,
@@ -1214,6 +1228,6 @@ country_event = {
         .expect("choose option");
         assert!(mv.pending_events().is_empty());
         let ger = mv.world.countries["GER"].state.as_ref().unwrap();
-        assert!((ger.political_power - 150.0).abs() < 1e-6);
+        assert!((ger.political_power - (pp_before + 50.0)).abs() < 1e-6);
     }
 }
