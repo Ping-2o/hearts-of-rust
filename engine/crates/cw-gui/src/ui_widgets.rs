@@ -453,6 +453,8 @@ impl<'a> DynamicListBuilder<'a> {
             always_transparent: false,
             no_down_effect: false,
             only_disable: false,
+            click_id: None,
+            tooltip: None,
         });
 
         let pad_x = 8.0f32;
@@ -555,6 +557,8 @@ impl<'a> DynamicListBuilder<'a> {
                 always_transparent: false,
                 no_down_effect: false,
                 only_disable: false,
+                click_id: None,
+                tooltip: None,
             });
             right_x = bx - 4.0;
         }
@@ -824,6 +828,8 @@ pub fn build_tooltip_screen(
         always_transparent: true,
         no_down_effect: true,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // 3. Emit title + body BMFont glyph quads.

@@ -17,7 +17,7 @@ use cw_ui::fonts::{FontDb, MergedFont};
 use cw_ui::loc::{styled_runs, LocDb};
 use cw_ui::{GfxDb, GuiDb, Rgba, SpriteDef, SpriteKind, Widget};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -80,6 +80,71 @@ pub struct ScreenWidget {
     pub always_transparent: bool,
     pub no_down_effect: bool,
     pub only_disable: bool,
+    /// Optional semantic click ID override (e.g. `"decision_take:GER_mefo"`),
+    /// preserving the `.gui` widget's own `name`.
+    pub click_id: Option<String>,
+    /// Optional hover tooltip `(title, body_lines)`.
+    pub tooltip: Option<(String, Vec<String>)>,
+}
+
+impl ScreenWidget {
+    /// Semantic action key for click routing: `click_id` override if set,
+    /// otherwise the `.gui` widget's own `name`.
+    pub fn action_key(&self) -> &str {
+        self.click_id.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// Dynamic per-widget bindings and template instantiation rules for a `.gui` window.
+#[derive(Clone, Debug, Default)]
+pub struct GuiBindings {
+    /// Exact widget names to hide (skips widget & subtree).
+    pub hidden: HashSet<String>,
+    /// Exact widget names to FORCE visible (overrides `hide = yes` or default rules).
+    pub shown: HashSet<String>,
+    /// Widget name -> live text string (replaces `.gui` text / `buttonText`).
+    pub texts: HashMap<String, String>,
+    /// Widget name -> `GFX_*` sprite name override (e.g. focus icon, idea icon, event picture, equipment icon).
+    pub sprites: HashMap<String, String>,
+    /// Widget name -> `(tag, ideology)` for per-widget `MaskedShield` flag override.
+    pub flags: HashMap<String, (String, String)>,
+    /// Widget name -> 0-based frame override.
+    pub frames: HashMap<String, u32>,
+    /// Widget name -> 0..=1 `ProgressBar` fill override.
+    pub fills: HashMap<String, f32>,
+    /// Widget name -> custom semantic click ID attached to `ScreenWidget.click_id`.
+    pub click_ids: HashMap<String, String>,
+    /// Widget name -> hover tooltip `(title, body_lines)` attached to `ScreenWidget.tooltip`.
+    pub tooltips: HashMap<String, (String, Vec<String>)>,
+    /// Widget name -> pixel scroll offset `(scroll_x, scroll_y)` for scrollable containers/gridboxes/listboxes.
+    pub scroll_offsets: HashMap<String, (f32, f32)>,
+    /// Container/GridBox/ListBox/OverlappingBox name -> dynamic `.gui` template entries to stamp inside it.
+    pub grid_items: HashMap<String, Vec<GridEntrySpec>>,
+    /// Container name -> raw quad overlays (ONLY for graph connector lines like focus/tech prereq edges, never boxes).
+    pub pre_lines: HashMap<String, Vec<ConnectorLine>>,
+}
+
+/// One dynamic `.gui` window template instance to stamp inside a container/grid/list/overlapping box.
+#[derive(Clone, Debug)]
+pub struct GridEntrySpec {
+    /// Name of the real shipped `.gui` window template (e.g. `"idea_entry"`, `"decision_item"`, `"production_military_line_entry"`).
+    pub template: String,
+    /// Optional explicit position override inside the container (used for X/Y graph nodes like focus tree & tech tree).
+    pub pos_override: Option<(f32, f32)>,
+    /// Per-entry bindings (texts, sprites, flags, frames, fills, click_ids, tooltips, hidden, nested grid_items).
+    pub bindings: GuiBindings,
+}
+
+/// Graph prerequisite connector line rendered inside a clipped container before its `grid_items`.
+#[derive(Clone, Debug)]
+pub struct ConnectorLine {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub thickness: f32,
+    pub color: [f32; 4],
+    pub dashed: bool,
 }
 
 /// Built draw list + hit-test table for one `.gui` window.
@@ -211,6 +276,21 @@ impl Screen {
         state: &UiViewState,
         sink: &mut impl TextureSink,
     ) -> Result<Screen, String> {
+        Self::load_with_bindings(ui, window, viewport, state, &GuiBindings::default(), sink)
+    }
+
+    /// Build a screen by window name with dynamic [`GuiBindings`] (per-widget
+    /// visibility, live text, sprite/flag/frame/fill overrides, semantic click IDs,
+    /// hover tooltips, scroll offsets, prerequisite connector lines, and dynamic
+    /// `.gui` template stamping).
+    pub fn load_with_bindings(
+        ui: &Ui,
+        window: &str,
+        viewport: (f32, f32, f32, f32),
+        state: &UiViewState,
+        bindings: &GuiBindings,
+        sink: &mut impl TextureSink,
+    ) -> Result<Screen, String> {
         let root = ui
             .gui
             .windows
@@ -224,8 +304,64 @@ impl Screen {
         };
         // Root window walks against `viewport` directly (never double-applying
         // root position) with initial `scissor: None`.
-        s.walk(ui, window, root, viewport, viewport, None, state, sink);
+        s.walk(
+            ui,
+            window,
+            root,
+            viewport,
+            viewport,
+            None,
+            state,
+            bindings,
+            false,
+            sink,
+        );
         Ok(s)
+    }
+
+    /// Stamp ANY shipped `.gui` window template into `self` at `parent_rect`
+    /// with optional clipping `scissor` and per-instance [`GuiBindings`].
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn stamp_template(
+        &mut self,
+        ui: &Ui,
+        template: &str,
+        parent_rect: (f32, f32, f32, f32),
+        scissor: Option<[u32; 4]>,
+        state: &UiViewState,
+        bindings: &GuiBindings,
+        sink: &mut impl TextureSink,
+    ) {
+        let Some(root) = ui.gui.windows.get(template) else {
+            return;
+        };
+        let viewport = match scissor {
+            Some([sx, sy, sw, sh]) => (
+                0.0,
+                0.0,
+                (sx as f32 + sw as f32).max(parent_rect.0 + parent_rect.2),
+                (sy as f32 + sh as f32).max(parent_rect.1 + parent_rect.3),
+            ),
+            None => (
+                0.0,
+                0.0,
+                (parent_rect.0 + parent_rect.2).max(0.0),
+                (parent_rect.1 + parent_rect.3).max(0.0),
+            ),
+        };
+        self.walk(
+            ui,
+            template,
+            root,
+            parent_rect,
+            viewport,
+            scissor,
+            state,
+            bindings,
+            true,
+            sink,
+        );
+        self.dirty = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -238,15 +374,33 @@ impl Screen {
         viewport: (f32, f32, f32, f32),
         scissor: Option<[u32; 4]>,
         state: &UiViewState,
+        bindings: &GuiBindings,
+        is_template_root: bool,
         sink: &mut impl TextureSink,
     ) {
+        let wname = w.name();
         // 1. Skip hidden widgets (and their entire subtree).
-        if w.is_hidden() || is_widget_hidden(window, w.name(), state) {
+        //    `bindings.hidden` always hides; `bindings.shown` overrides `hide = yes` & default rules.
+        if !wname.is_empty() {
+            if bindings.hidden.contains(wname) {
+                return;
+            }
+            if !bindings.shown.contains(wname)
+                && (w.is_hidden() || is_widget_hidden(window, wname, state))
+            {
+                return;
+            }
+        } else if w.is_hidden() {
             return;
         }
 
-        // 2. Sprite lookup + metadata.
-        let sprite_name = w.sprite();
+        // 2. Sprite lookup + metadata (`bindings.sprites` overrides `.gui` sprite).
+        let sprite_name = if wname.is_empty() {
+            None
+        } else {
+            bindings.sprites.get(wname).map(String::as_str)
+        }
+        .or_else(|| w.sprite());
         let sprite_def = sprite_name.and_then(|s| ui.gfx.sprites.get(s));
         let frames = sprite_def.map(|d| d.no_of_frames()).unwrap_or(1);
         let frame_dir_y = sprite_def.map(|d| d.frame_dir_y()).unwrap_or(false);
@@ -260,9 +414,17 @@ impl Screen {
         let resolved = match (sprite_name, sprite_def) {
             (Some(sname), Some(def)) => match def.kind {
                 SpriteKind::MaskedShield => {
+                    let (flag_tag, flag_ideol): (&str, &str) = if !wname.is_empty() {
+                        match bindings.flags.get(wname) {
+                            Some((t, id)) => (t.as_str(), id.as_str()),
+                            None => (state.player_tag.as_str(), state.ruling_ideology.as_str()),
+                        }
+                    } else {
+                        (state.player_tag.as_str(), state.ruling_ideology.as_str())
+                    };
                     let key = TexKey::Flag(
                         sname.to_string(),
-                        format!("{}_{}", state.player_tag, state.ruling_ideology),
+                        format!("{flag_tag}_{flag_ideol}"),
                     );
                     let entry = if let Some(hit) = sink.get(&key) {
                         Some(hit)
@@ -273,8 +435,8 @@ impl Screen {
                             &ui.game_dir,
                             ov,
                             mask,
-                            &state.player_tag,
-                            &state.ruling_ideology,
+                            flag_tag,
+                            flag_ideol,
                         )
                         .map(|rgba| sink.upload(key, &rgba))
                     };
@@ -382,8 +544,9 @@ impl Screen {
                 tex_size.unwrap()
             }
         } else {
-            let fallback = if w.kind.is_background()
-                && (kind == Some(SpriteKind::CorneredTileSprite) || tex_size.is_none())
+            let fallback = if (w.kind.is_background()
+                && (kind == Some(SpriteKind::CorneredTileSprite) || tex_size.is_none()))
+                || (is_template_root && tex_size.is_none())
             {
                 Some((parent.2, parent.3))
             } else {
@@ -400,8 +563,13 @@ impl Screen {
         }
 
         // 6. Frame selection (0-based, clamped to 0..frames).
-        let raw_frame = frame_override(window, w.name(), state)
-            .unwrap_or_else(|| w.frame().map(|f| f.saturating_sub(1)).unwrap_or(0));
+        let raw_frame = if wname.is_empty() {
+            None
+        } else {
+            bindings.frames.get(wname).copied()
+        }
+        .or_else(|| frame_override(window, wname, state))
+        .unwrap_or_else(|| w.frame().map(|f| f.saturating_sub(1)).unwrap_or(0));
         let frame = if raw_frame >= frames { 0 } else { raw_frame };
 
         // 7. Quad emission.
@@ -423,13 +591,18 @@ impl Screen {
                     }
                 }
                 if let Some((fill_id, _, _)) = fill {
-                    let ratio = fill_override(window, w.name(), state)
-                        .unwrap_or_else(|| {
-                            w.frame()
-                                .map(|f| (f as f32 / 100.0).clamp(0.0, 1.0))
-                                .unwrap_or(0.5)
-                        })
-                        .clamp(0.0, 1.0);
+                    let ratio = if wname.is_empty() {
+                        None
+                    } else {
+                        bindings.fills.get(wname).copied()
+                    }
+                    .or_else(|| fill_override(window, wname, state))
+                    .unwrap_or_else(|| {
+                        w.frame()
+                            .map(|f| (f as f32 / 100.0).clamp(0.0, 1.0))
+                            .unwrap_or(0.5)
+                    })
+                    .clamp(0.0, 1.0);
                     if ratio > 0.0 && size.0 > 0.0 && size.1 > 0.0 {
                         let (fx, fy, fw, fh, uv) = if horizontal {
                             (x, y, size.0 * ratio, size.1, (0.0, 0.0, ratio, 1.0))
@@ -488,35 +661,62 @@ impl Screen {
 
         // 8. Text layer (`instantTextBoxType` / `textBoxType` / `editBoxType`) and `buttonText`.
         if w.kind.is_text() {
-            let added = self.push_text(ui, window, w, (x, y), size, scissor, state, sink);
+            let added = self.push_text(ui, window, w, (x, y), size, scissor, state, bindings, sink);
             self.text_quads += added;
         }
         if w.kind.is_button() {
-            if let Some(bt) = w.button_text() {
-                if !bt.is_empty() {
-                    let added = self.push_button_text(
-                        ui,
-                        window,
-                        w,
-                        bt,
-                        (x, y),
-                        size,
-                        scissor,
-                        state,
-                        sink,
-                    );
-                    self.text_quads += added;
-                }
+            let custom_text = if wname.is_empty() {
+                None
+            } else {
+                bindings.texts.get(wname).map(String::as_str)
+            };
+            let has_text = match custom_text {
+                Some(s) => !s.is_empty(),
+                None => w.button_text().map(|s| !s.is_empty()).unwrap_or(false),
+            };
+            if has_text {
+                let added = self.push_button_text(
+                    ui,
+                    window,
+                    w,
+                    custom_text,
+                    (x, y),
+                    size,
+                    scissor,
+                    state,
+                    sink,
+                );
+                self.text_quads += added;
             }
         }
 
         // 9. Record hit-testable widget metadata.
+        //    In Clausewitz entry templates (`event_option_entry`, `savegame_item`,
+        //    `national_focus_item`, `research_slot_entry`, `production_building_line_entry`),
+        //    the clickable surface is often a `background` widget: mark `is_button = true`
+        //    whenever `bindings.click_ids` binds this widget so hover/press/click work seamlessly.
         let sprite_transparent = sprite_def
             .and_then(|d| d.scalar_ci("alwaystransparent"))
             .map(|v| v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let click_id = if wname.is_empty() {
+            None
+        } else {
+            bindings.click_ids.get(wname).cloned()
+        };
+        let tooltip = if wname.is_empty() {
+            None
+        } else {
+            bindings.tooltips.get(wname).cloned()
+        };
+        let is_button = w.kind.is_button() || click_id.is_some();
+        let always_transparent = if click_id.is_some() {
+            false
+        } else {
+            w.always_transparent() || sprite_transparent
+        };
         self.widgets.push(ScreenWidget {
-            name: w.name().to_string(),
+            name: wname.to_string(),
             kind: w.kind.0,
             rect: (x, y, size.0, size.1),
             quads: widget_quads,
@@ -524,10 +724,12 @@ impl Screen {
             frame,
             frame_dir_y,
             state: 0,
-            is_button: w.kind.is_button(),
-            always_transparent: w.always_transparent() || sprite_transparent,
+            is_button,
+            always_transparent,
             no_down_effect,
             only_disable,
+            click_id,
+            tooltip,
         });
 
         // 10. Recurse into children with clipping scissor + container margin inset.
@@ -550,7 +752,430 @@ impl Screen {
             } else {
                 inset_rect
             };
-            self.walk(ui, window, c, child_parent, viewport, child_scissor, state, sink);
+            self.walk(
+                ui,
+                window,
+                c,
+                child_parent,
+                viewport,
+                child_scissor,
+                state,
+                bindings,
+                false,
+                sink,
+            );
+        }
+
+        // 11. Dynamic connector lines (`pre_lines`) + `.gui` template entries (`grid_items`).
+        if !wname.is_empty() {
+            let pre_lines = bindings.pre_lines.get(wname).filter(|v| !v.is_empty());
+            let grid_items = bindings.grid_items.get(wname).filter(|v| !v.is_empty());
+            if pre_lines.is_some() || grid_items.is_some() {
+                let (slot_w, _) = w.slot_size();
+                let max_h = w.max_slots_horizontal();
+                let parent_rem_w = (parent.0 + parent.2 - inset_rect.0).max(0.0);
+                let parent_rem_h = (parent.1 + parent.3 - inset_rect.1).max(0.0);
+                let grid_min_w =
+                    if w.kind.is_gridbox() && !w.clipping() && slot_w > 1.0 && max_h > 0 {
+                        slot_w * max_h as f32
+                    } else {
+                        0.0
+                    };
+                let eff_w = if inset_rect.2 <= 1.0 {
+                    parent_rem_w
+                } else if grid_min_w > inset_rect.2 {
+                    parent_rem_w.max(inset_rect.2)
+                } else {
+                    inset_rect.2
+                };
+                let eff_h = if inset_rect.3 <= 1.0 {
+                    parent_rem_h
+                } else {
+                    inset_rect.3
+                };
+                let clip_rect = (inset_rect.0, inset_rect.1, eff_w, eff_h);
+                let container_scissor = intersect_scissor(child_scissor, clip_rect, viewport);
+                let scroll = bindings.scroll_offsets.get(wname).copied().unwrap_or((0.0, 0.0));
+                if let Some(lines) = pre_lines {
+                    self.emit_pre_lines(lines, clip_rect, container_scissor, scroll, sink);
+                }
+                if let Some(entries) = grid_items {
+                    self.stamp_grid_items(
+                        ui,
+                        w,
+                        entries,
+                        clip_rect,
+                        container_scissor,
+                        viewport,
+                        scroll,
+                        state,
+                        sink,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Emit graph prerequisite connector lines clipped to `container_scissor`
+    /// using a shared 1×1 white pixel texture (`TexKey::Sprite("__white_1x1__")`).
+    fn emit_pre_lines(
+        &mut self,
+        lines: &[ConnectorLine],
+        container_rect: (f32, f32, f32, f32),
+        container_scissor: [u32; 4],
+        scroll: (f32, f32),
+        sink: &mut impl TextureSink,
+    ) {
+        if container_scissor[2] == 0 || container_scissor[3] == 0 {
+            return;
+        }
+        let white_tex = resolve_white_1x1(sink);
+        let (cx, cy, _, _) = container_rect;
+
+        let mut push_seg = |px: f32, py: f32, pw: f32, ph: f32, color: [f32; 4]| {
+            if pw > 0.0
+                && ph > 0.0
+                && rect_intersects_scissor((px, py, pw, ph), container_scissor)
+            {
+                self.quads.push(ScreenQuad {
+                    pos: (px, py),
+                    size: (pw, ph),
+                    texture: white_tex,
+                    uv: (0.0, 0.0, 1.0, 1.0),
+                    color,
+                    desat: 0.0,
+                    scissor: Some(container_scissor),
+                });
+            }
+        };
+
+        for line in lines {
+            let x0 = cx + line.x0 - scroll.0;
+            let y0 = cy + line.y0 - scroll.1;
+            let x1 = cx + line.x1 - scroll.0;
+            let y1 = cy + line.y1 - scroll.1;
+            let t = line.thickness.max(1.0);
+            let dash = (t * 3.0).max(6.0);
+            let gap = (t * 2.0).max(4.0);
+            let stride = dash + gap;
+
+            if (y1 - y0).abs() <= 0.5 {
+                let lx = x0.min(x1);
+                let rx = x0.max(x1);
+                let top = (y0 + y1) * 0.5 - t * 0.5;
+                if !line.dashed {
+                    push_seg(lx, top, (rx - lx).max(t), t, line.color);
+                } else {
+                    let mut p = lx;
+                    while p < rx {
+                        let w = dash.min(rx - p);
+                        push_seg(p, top, w, t, line.color);
+                        p += stride;
+                    }
+                }
+            } else if (x1 - x0).abs() <= 0.5 {
+                let left = (x0 + x1) * 0.5 - t * 0.5;
+                let ty = y0.min(y1);
+                let by = y0.max(y1);
+                if !line.dashed {
+                    push_seg(left, ty, t, (by - ty).max(t), line.color);
+                } else {
+                    let mut p = ty;
+                    while p < by {
+                        let h = dash.min(by - p);
+                        push_seg(left, p, t, h, line.color);
+                        p += stride;
+                    }
+                }
+            } else {
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let dist = dx.hypot(dy);
+                let steps = ((dist / (t * 0.75).max(2.0)).ceil() as usize).clamp(1, 256);
+                for i in 0..=steps {
+                    if line.dashed && ((i / 2) % 2 == 1) {
+                        continue;
+                    }
+                    let frac = i as f32 / steps as f32;
+                    let px = x0 + dx * frac - t * 0.5;
+                    let py = y0 + dy * frac - t * 0.5;
+                    push_seg(px, py, t, t, line.color);
+                }
+            }
+        }
+    }
+
+    /// Dynamically stamp `.gui` template entries inside a `gridBoxType`,
+    /// `overlappingElementsBoxType`, `smoothListboxType`/`listBoxType`, or
+    /// `containerWindowType`, with scissor culling and scroll offset support.
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_grid_items(
+        &mut self,
+        ui: &Ui,
+        container: &Widget,
+        entries: &[GridEntrySpec],
+        container_rect: (f32, f32, f32, f32),
+        container_scissor: [u32; 4],
+        viewport: (f32, f32, f32, f32),
+        scroll: (f32, f32),
+        state: &UiViewState,
+        sink: &mut impl TextureSink,
+    ) {
+        if container_scissor[2] == 0 || container_scissor[3] == 0 {
+            return;
+        }
+        let (cx, cy, cw, ch) = container_rect;
+
+        // First stamp any explicit `pos_override` entries (e.g. X/Y focus/tech graph nodes).
+        let mut auto_indices: Vec<usize> = Vec::with_capacity(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
+            if let Some((ox, oy)) = entry.pos_override {
+                let Some(tmpl) = ui.gui.windows.get(&entry.template) else {
+                    continue;
+                };
+                let (ew, eh) = resolve_template_dims(ui, tmpl, (cw, ch), (cw, ch));
+                let slot_rect = (cx + ox - scroll.0, cy + oy - scroll.1, ew, eh);
+                if rect_intersects_scissor(slot_rect, container_scissor) {
+                    self.walk(
+                        ui,
+                        &entry.template,
+                        tmpl,
+                        slot_rect,
+                        viewport,
+                        Some(container_scissor),
+                        state,
+                        &entry.bindings,
+                        true,
+                        sink,
+                    );
+                }
+            } else {
+                auto_indices.push(i);
+            }
+        }
+        if auto_indices.is_empty() {
+            return;
+        }
+
+        if container.kind.is_gridbox() {
+            let (slot_w, slot_h) = container.slot_size();
+            let max_h = container.max_slots_horizontal() as usize;
+            let max_v = container.max_slots_vertical() as usize;
+            let add_horiz = container.add_horizontal();
+            let spacing = container.spacing();
+            let format = container.format_ci().unwrap_or("UPPER_LEFT");
+
+            // Variable-height single-column grid: e.g. `production_lines/item_grid`
+            // (`slotsize = { width=508 height=1 }`, `max_slots_horizontal = 1`, `add_horizontal = no`)
+            // and `decision_grid` (`slotsize = { width=502 height=1 }`, `max_slots_horizontal = 1`).
+            if max_h == 1 && slot_h <= 1.0 {
+                let slot_w_eff = if slot_w > 1.0 { slot_w } else { cw };
+                let fallback_h = container
+                    .first_size()
+                    .map(|(_, h)| h)
+                    .filter(|h| *h > 0.0)
+                    .unwrap_or(32.0);
+                let mut cursor_y = 0.0f32;
+                for &ei in &auto_indices {
+                    let entry = &entries[ei];
+                    let Some(tmpl) = ui.gui.windows.get(&entry.template) else {
+                        continue;
+                    };
+                    let (ew, eh) =
+                        resolve_template_dims(ui, tmpl, (slot_w_eff, ch), (slot_w_eff, fallback_h));
+                    let row_h = eh.max(slot_h).max(1.0);
+                    let slot_rect = (
+                        cx - scroll.0,
+                        cy + cursor_y - scroll.1,
+                        slot_w_eff.max(ew),
+                        row_h,
+                    );
+                    cursor_y += row_h + spacing;
+                    if rect_intersects_scissor(slot_rect, container_scissor) {
+                        self.walk(
+                            ui,
+                            &entry.template,
+                            tmpl,
+                            slot_rect,
+                            viewport,
+                            Some(container_scissor),
+                            state,
+                            &entry.bindings,
+                            true,
+                            sink,
+                        );
+                    }
+                }
+                return;
+            }
+
+            // Standard fixed-slot Clausewitz `CGridBox` layout.
+            // Fall back to the template's resolved dimensions whenever `slotsize` <= 1.0.
+            let first_dims = auto_indices
+                .first()
+                .and_then(|&ei| ui.gui.windows.get(&entries[ei].template))
+                .map(|t| resolve_template_dims(ui, t, (cw, ch), (cw.max(32.0), 32.0)))
+                .unwrap_or((32.0, 32.0));
+            let step_w = if slot_w > 1.0 { slot_w } else { first_dims.0.max(1.0) };
+            let step_h = if slot_h > 1.0 { slot_h } else { first_dims.1.max(1.0) };
+            let cols = if max_h > 0 {
+                max_h
+            } else if step_w > 0.0 && cw > 0.0 {
+                ((cw / step_w).floor() as usize).max(1)
+            } else {
+                1
+            };
+
+            for (slot_idx, &ei) in auto_indices.iter().enumerate() {
+                let entry = &entries[ei];
+                let Some(tmpl) = ui.gui.windows.get(&entry.template) else {
+                    continue;
+                };
+                let (col, row) = if add_horiz {
+                    (slot_idx % cols, slot_idx / cols)
+                } else if max_v > 0 {
+                    (slot_idx / max_v, slot_idx % max_v)
+                } else {
+                    (0, slot_idx)
+                };
+                let (off_x, off_y) = if format.eq_ignore_ascii_case("UPPER_RIGHT") {
+                    (cw - (col as f32 + 1.0) * step_w, row as f32 * step_h)
+                } else if format.eq_ignore_ascii_case("LOWER_LEFT") {
+                    (col as f32 * step_w, ch - (row as f32 + 1.0) * step_h)
+                } else if format.eq_ignore_ascii_case("LOWER_RIGHT") {
+                    (
+                        cw - (col as f32 + 1.0) * step_w,
+                        ch - (row as f32 + 1.0) * step_h,
+                    )
+                } else {
+                    (col as f32 * step_w, row as f32 * step_h)
+                };
+                let slot_rect = (cx + off_x - scroll.0, cy + off_y - scroll.1, step_w, step_h);
+                if rect_intersects_scissor(slot_rect, container_scissor) {
+                    self.walk(
+                        ui,
+                        &entry.template,
+                        tmpl,
+                        slot_rect,
+                        viewport,
+                        Some(container_scissor),
+                        state,
+                        &entry.bindings,
+                        true,
+                        sink,
+                    );
+                }
+            }
+        } else if container.kind.is_overlapping_box() {
+            // Clausewitz `COverlappingElementsBox`: horizontal row with spacing;
+            // compresses overlap evenly when natural width exceeds container width.
+            let spacing = container.spacing();
+            let fallback = container
+                .first_size()
+                .unwrap_or((ch.max(24.0), ch.max(24.0)));
+            let mut items: Vec<(usize, &Widget, f32, f32)> = Vec::with_capacity(auto_indices.len());
+            for &ei in &auto_indices {
+                if let Some(tmpl) = ui.gui.windows.get(&entries[ei].template) {
+                    let (ew, eh) = resolve_template_dims(ui, tmpl, (cw, ch), fallback);
+                    items.push((ei, tmpl, ew.max(1.0), eh.max(1.0)));
+                }
+            }
+            let n = items.len();
+            if n == 0 {
+                return;
+            }
+            let natural_w: f32 = items.iter().map(|(_, _, ew, _)| *ew).sum::<f32>()
+                + spacing * (n.saturating_sub(1) as f32);
+            let format = container.format_ci().unwrap_or("left");
+
+            if n > 1 && cw > 0.0 && natural_w > cw {
+                let last_w = items[n - 1].2;
+                let step = (cw - last_w).max(0.0) / ((n - 1) as f32);
+                for (i, &(ei, tmpl, ew, eh)) in items.iter().enumerate() {
+                    let slot_rect = (cx + i as f32 * step - scroll.0, cy - scroll.1, ew, eh);
+                    if rect_intersects_scissor(slot_rect, container_scissor) {
+                        self.walk(
+                            ui,
+                            &entries[ei].template,
+                            tmpl,
+                            slot_rect,
+                            viewport,
+                            Some(container_scissor),
+                            state,
+                            &entries[ei].bindings,
+                            true,
+                            sink,
+                        );
+                    }
+                }
+            } else {
+                let mut cur_x = if format.eq_ignore_ascii_case("center")
+                    || format.eq_ignore_ascii_case("centre")
+                {
+                    (cw - natural_w) * 0.5
+                } else if format.eq_ignore_ascii_case("right") {
+                    cw - natural_w
+                } else {
+                    0.0
+                };
+                for &(ei, tmpl, ew, eh) in &items {
+                    let slot_rect = (cx + cur_x - scroll.0, cy - scroll.1, ew, eh);
+                    cur_x += ew + spacing;
+                    if rect_intersects_scissor(slot_rect, container_scissor) {
+                        self.walk(
+                            ui,
+                            &entries[ei].template,
+                            tmpl,
+                            slot_rect,
+                            viewport,
+                            Some(container_scissor),
+                            state,
+                            &entries[ei].bindings,
+                            true,
+                            sink,
+                        );
+                    }
+                }
+            }
+        } else {
+            // `smoothListboxType` / `listBoxType` / `listViewType` / `containerWindowType`:
+            // vertical stack using each template's resolved height (+ `spacing`) minus `scroll.1`.
+            let spacing = container.spacing();
+            let fallback_h = container
+                .first_size()
+                .map(|(_, h)| h)
+                .filter(|h| *h > 0.0)
+                .unwrap_or(32.0);
+            let mut cursor_y = 0.0f32;
+            for &ei in &auto_indices {
+                let entry = &entries[ei];
+                let Some(tmpl) = ui.gui.windows.get(&entry.template) else {
+                    continue;
+                };
+                let (ew, eh) = resolve_template_dims(ui, tmpl, (cw, ch), (cw, fallback_h));
+                let row_h = eh.max(1.0);
+                let slot_rect = (
+                    cx - scroll.0,
+                    cy + cursor_y - scroll.1,
+                    cw.max(ew),
+                    row_h,
+                );
+                cursor_y += row_h + spacing;
+                if rect_intersects_scissor(slot_rect, container_scissor) {
+                    self.walk(
+                        ui,
+                        &entry.template,
+                        tmpl,
+                        slot_rect,
+                        viewport,
+                        Some(container_scissor),
+                        state,
+                        &entry.bindings,
+                        true,
+                        sink,
+                    );
+                }
+            }
         }
     }
 
@@ -732,7 +1357,7 @@ impl Screen {
     }
 
     /// Render a text box (`instantTextBoxType` / `textBoxType` / `editBoxType`):
-    /// `text_override` → localisation lookup → literal → `§`-code runs →
+    /// `bindings.texts` → `text_override` → localisation lookup → literal → `§`-code runs →
     /// word-wrapped BMFont glyph quads.
     #[allow(clippy::too_many_arguments)]
     fn push_text(
@@ -744,12 +1369,15 @@ impl Screen {
         size: (f32, f32),
         scissor: Option<[u32; 4]>,
         state: &UiViewState,
+        bindings: &GuiBindings,
         sink: &mut impl TextureSink,
     ) -> usize {
         let Some(font_name) = w.font() else {
             return 0;
         };
-        let resolved: String = if let Some(ov) = text_override(window, w.name(), state, &ui.loc) {
+        let resolved: String = if !w.name().is_empty() && bindings.texts.contains_key(w.name()) {
+            bindings.texts[w.name()].clone()
+        } else if let Some(ov) = text_override(window, w.name(), state, &ui.loc) {
             ov
         } else if let Some(raw) = w.text_key() {
             ui.loc
@@ -814,31 +1442,39 @@ impl Screen {
         )
     }
 
-    /// Render a button's `buttonText` centered horizontally & vertically in
-    /// `(pos.0, pos.1, size.0, size.1)`.
+    /// Render a button's `buttonText` (or `bindings.texts` override) centered
+    /// horizontally & vertically in `(pos.0, pos.1, size.0, size.1)`.
     #[allow(clippy::too_many_arguments)]
     fn push_button_text(
         &mut self,
         ui: &Ui,
         window: &str,
         w: &Widget,
-        button_text_key: &str,
+        custom_text: Option<&str>,
         pos: (f32, f32),
         size: (f32, f32),
         scissor: Option<[u32; 4]>,
         state: &UiViewState,
         sink: &mut impl TextureSink,
     ) -> usize {
-        let Some(font_name) = w.button_font().or_else(|| w.font()) else {
+        let Some(font_name) = w
+            .button_font()
+            .or_else(|| w.font())
+            .or_else(|| custom_text.map(|_| "hoi_18mbs"))
+        else {
             return 0;
         };
-        let resolved: String = if let Some(ov) = text_override(window, w.name(), state, &ui.loc) {
+        let resolved: String = if let Some(ov) = custom_text {
+            ov.to_string()
+        } else if let Some(ov) = text_override(window, w.name(), state, &ui.loc) {
             ov
-        } else {
+        } else if let Some(button_text_key) = w.button_text() {
             ui.loc
                 .get(button_text_key)
                 .map(str::to_string)
                 .unwrap_or_else(|| button_text_key.to_string())
+        } else {
+            return 0;
         };
         if resolved.is_empty() {
             return 0;
@@ -1169,14 +1805,15 @@ impl Screen {
 
     /// Topmost interactive widget containing `(x, y)`.
     /// Skips `always_transparent` widgets and empty container windows
-    /// (`containerWindowType` / `windowType` with no sprite quads) so root
-    /// layout containers like `topbar` never block map clicks.
+    /// (`containerWindowType` / `windowType` with no sprite quads and no explicit
+    /// `click_id`) so root layout containers like `topbar` never block map clicks.
     pub fn widget_at(&self, x: f32, y: f32) -> Option<&ScreenWidget> {
         self.widgets.iter().rev().find(|w| {
             if w.always_transparent {
                 return false;
             }
             if w.quads.is_empty()
+                && w.click_id.is_none()
                 && (w.kind.eq_ignore_ascii_case("containerWindowType")
                     || w.kind.eq_ignore_ascii_case("windowType"))
             {
@@ -1196,6 +1833,83 @@ impl Screen {
             }
         })
     }
+
+    /// Topmost widget's hover tooltip `(title, body_lines)` at `(x, y)`, if any.
+    pub fn hovered_tooltip(&self, x: f32, y: f32) -> Option<&(String, Vec<String>)> {
+        self.widgets.iter().rev().find_map(|w| {
+            if point_in_rect(x, y, w.rect) {
+                w.tooltip.as_ref()
+            } else {
+                None
+            }
+        })
+    }
+}
+
+#[inline]
+fn resolve_white_1x1(sink: &mut impl TextureSink) -> TexId {
+    let key = TexKey::Sprite("__white_1x1__".to_string());
+    if let Some((id, _, _)) = sink.get(&key) {
+        return id;
+    }
+    let rgba = Rgba {
+        width: 1,
+        height: 1,
+        data: vec![255, 255, 255, 255],
+    };
+    sink.upload(key, &rgba).0
+}
+
+#[inline]
+fn rect_intersects_scissor(rect: (f32, f32, f32, f32), scissor: [u32; 4]) -> bool {
+    let [sx, sy, sw, sh] = scissor;
+    if sw == 0 || sh == 0 {
+        return false;
+    }
+    let (rx, ry, rw, rh) = rect;
+    let sx0 = sx as f32;
+    let sy0 = sy as f32;
+    let sx1 = sx.saturating_add(sw) as f32;
+    let sy1 = sy.saturating_add(sh) as f32;
+    let rx1 = rx + rw.max(1.0);
+    let ry1 = ry + rh.max(1.0);
+    rx1 > sx0 && rx < sx1 && ry1 > sy0 && ry < sy1
+}
+
+/// Resolve a `.gui` entry template's effective `(width, height)` inside a container.
+fn resolve_template_dims(
+    ui: &Ui,
+    tmpl: &Widget,
+    container_size: (f32, f32),
+    fallback: (f32, f32),
+) -> (f32, f32) {
+    let (sw, sh) = tmpl.size_raw((container_size.0 as i32, container_size.1 as i32));
+    let scale = tmpl.scale();
+    let bg_decl = tmpl
+        .sprite()
+        .or_else(|| {
+            tmpl.children
+                .iter()
+                .find(|c| c.kind.is_background())
+                .and_then(|c| c.sprite())
+        })
+        .and_then(|s| ui.gfx.sprites.get(s))
+        .and_then(|d| d.declared_size());
+    let w = if tmpl.has_size_x() {
+        sw as f32 * scale
+    } else if let Some((bw, _)) = bg_decl {
+        bw * scale
+    } else {
+        fallback.0
+    };
+    let h = if tmpl.has_size_y() {
+        sh as f32 * scale
+    } else if let Some((_, bh)) = bg_decl {
+        bh * scale
+    } else {
+        fallback.1
+    };
+    (w.max(0.0), h.max(0.0))
 }
 
 #[inline]
@@ -1391,6 +2105,8 @@ mod tests {
                 always_transparent: false,
                 no_down_effect: false,
                 only_disable: false,
+                click_id: None,
+                tooltip: None,
             }],
             text_quads: 0,
             dirty: false,
@@ -1529,6 +2245,8 @@ mod tests {
                     always_transparent: false,
                     no_down_effect: false,
                     only_disable: false,
+                    click_id: None,
+                    tooltip: None,
                 },
                 ScreenWidget {
                     name: "play_btn".into(),
@@ -1543,6 +2261,8 @@ mod tests {
                     always_transparent: false,
                     no_down_effect: false,
                     only_disable: false,
+                    click_id: None,
+                    tooltip: None,
                 },
                 ScreenWidget {
                     name: "overlay".into(),
@@ -1557,6 +2277,8 @@ mod tests {
                     always_transparent: true,
                     no_down_effect: false,
                     only_disable: false,
+                    click_id: None,
+                    tooltip: None,
                 },
             ],
             text_quads: 0,
@@ -1573,5 +2295,567 @@ mod tests {
         assert_eq!(s1, [0, 5, 100, 50]);
         let s2 = intersect_scissor(Some(s1), (50.0, 20.0, 200.0, 20.0), (0.0, 0.0, 200.0, 100.0));
         assert_eq!(s2, [50, 20, 50, 20]);
+    }
+
+    /// Build a minimal self-contained [`Ui`] in a temporary directory with real
+    /// `.gui`, `.gfx`, BMFont, 1x1 TGA sprites, and flag textures (no `HOI4_DIR` needed).
+    fn make_test_ui(tag: &str, gui_src: &str) -> (PathBuf, Ui) {
+        let root = std::env::temp_dir().join(format!(
+            "cw_gui_tpl_engine_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let iface = root.join("interface");
+        let gfx_dir = root.join("gfx").join("interface");
+        let flags_dir = root.join("gfx").join("flags");
+        let font_dir = root.join("gfx").join("fonts");
+        std::fs::create_dir_all(&iface).unwrap();
+        std::fs::create_dir_all(&gfx_dir).unwrap();
+        std::fs::create_dir_all(&flags_dir).unwrap();
+        std::fs::create_dir_all(&font_dir).unwrap();
+
+        // 4x2 uncompressed 32-bit TGA helper (non-zero width/height for frames & progress bars)
+        fn write_tga(path: &Path, w: u16, h: u16, rgba: [u8; 4]) {
+            let mut buf = vec![
+                0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                (w & 0xff) as u8, (w >> 8) as u8,
+                (h & 0xff) as u8, (h >> 8) as u8,
+                32, 0x20,
+            ];
+            for _ in 0..(w as usize * h as usize) {
+                buf.extend_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+            }
+            std::fs::write(path, buf).unwrap();
+        }
+
+        write_tga(&gfx_dir.join("spr_a.tga"), 40, 20, [255, 0, 0, 255]);
+        write_tga(&gfx_dir.join("spr_b.tga"), 80, 20, [0, 255, 0, 255]);
+        write_tga(&gfx_dir.join("pbar_bg.tga"), 100, 10, [40, 40, 40, 255]);
+        write_tga(&gfx_dir.join("pbar_fill.tga"), 100, 10, [0, 200, 0, 255]);
+        write_tga(&gfx_dir.join("shield_ov.tga"), 32, 20, [255, 255, 255, 0]);
+        write_tga(&gfx_dir.join("shield_mask.tga"), 32, 20, [255, 255, 255, 255]);
+        write_tga(&flags_dir.join("GER_fascism.tga"), 32, 20, [200, 20, 20, 255]);
+        write_tga(&flags_dir.join("FRA_democratic.tga"), 32, 20, [20, 20, 200, 255]);
+
+        let mut fnt = String::from(
+            "info face=\"test_font\" size=12\ncommon lineHeight=14 base=11\npage id=0 file=\"test_font.tga\"\nchars count=95\n",
+        );
+        for ch in 32u32..127u32 {
+            let w = if ch == 32 { 0 } else { 6 };
+            let h = if ch == 32 { 0 } else { 10 };
+            let _ = writeln!(
+                &mut fnt,
+                "char id={ch} x=0 y=0 width={w} height={h} xoffset=0 yoffset=0 xadvance=6 page=0"
+            );
+        }
+        std::fs::write(font_dir.join("test_font.fnt"), fnt).unwrap();
+        write_tga(&font_dir.join("test_font.tga"), 8, 8, [255, 255, 255, 255]);
+
+        let gfx_src = r#"
+            bitmapfonts = {
+                bitmapfont = {
+                    name = "test_font"
+                    path = "gfx/fonts/test_font"
+                    color = 0xffffffff
+                }
+            }
+            spriteTypes = {
+                corneredTileSpriteType = {
+                    name = "GFX_tiled_bg"
+                    textureFile = "gfx/interface/spr_a.tga"
+                    borderSize = { x = 4 y = 4 }
+                    size = { x = 40 y = 20 }
+                    tilingCenter = yes
+                }
+                spriteType = {
+                    name = "GFX_spr_a"
+                    texturefile = "gfx/interface/spr_a.tga"
+                }
+                spriteType = {
+                    name = "GFX_spr_b"
+                    texturefile = "gfx/interface/spr_b.tga"
+                    noOfFrames = 4
+                }
+                progressbartype = {
+                    name = "GFX_test_pbar"
+                    textureFile1 = "gfx/interface/pbar_fill.tga"
+                    textureFile2 = "gfx/interface/pbar_bg.tga"
+                    size = { x = 100 y = 10 }
+                    horizontal = yes
+                }
+                maskedShieldType = {
+                    name = "GFX_test_flag"
+                    textureFile1 = "gfx/interface/shield_ov.tga"
+                    textureFile2 = "gfx/interface/shield_mask.tga"
+                }
+            }
+        "#;
+        std::fs::write(iface.join("test.gfx"), gfx_src).unwrap();
+        std::fs::write(iface.join("test.gui"), gui_src).unwrap();
+
+        let ui = Ui::load(&root).expect("Ui::load");
+        (root, ui)
+    }
+
+    #[test]
+    fn bindings_overrides_and_clickable_background() {
+        let gui_src = r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "host_win"
+                    position = { x = 0 y = 0 }
+                    size = { width = 400 height = 200 }
+
+                    background = {
+                        name = "entry_bg"
+                        quadTextureSprite = "GFX_tiled_bg"
+                    }
+                    iconType = {
+                        name = "hidden_by_default"
+                        position = { x = 10 y = 10 }
+                        spriteType = "GFX_spr_a"
+                        hide = yes
+                    }
+                    iconType = {
+                        name = "to_hide"
+                        position = { x = 60 y = 10 }
+                        spriteType = "GFX_spr_a"
+                    }
+                    iconType = {
+                        name = "swapped_icon"
+                        position = { x = 120 y = 10 }
+                        spriteType = "GFX_spr_a"
+                    }
+                    iconType = {
+                        name = "flag_icon"
+                        position = { x = 160 y = 10 }
+                        spriteType = "GFX_test_flag"
+                    }
+                    iconType = {
+                        name = "pbar"
+                        position = { x = 10 y = 50 }
+                        spriteType = "GFX_test_pbar"
+                    }
+                    instantTextBoxType = {
+                        name = "label"
+                        position = { x = 10 y = 80 }
+                        font = "test_font"
+                        text = "ORIG"
+                        maxWidth = 200
+                        maxHeight = 20
+                    }
+                    buttonType = {
+                        name = "act_btn"
+                        position = { x = 10 y = 110 }
+                        spriteType = "GFX_spr_a"
+                        buttonText = "BTN"
+                        buttonFont = "test_font"
+                    }
+                }
+            }
+        "#;
+        let (root, ui) = make_test_ui("overrides", gui_src);
+        let mut sink = DummySink::new();
+        let state = UiViewState::default();
+
+        let mut b = GuiBindings::default();
+        b.shown.insert("hidden_by_default".into());
+        b.hidden.insert("to_hide".into());
+        b.sprites.insert("swapped_icon".into(), "GFX_spr_b".into());
+        b.frames.insert("swapped_icon".into(), 2);
+        b.flags
+            .insert("flag_icon".into(), ("FRA".into(), "democratic".into()));
+        b.fills.insert("pbar".into(), 0.75);
+        b.texts.insert("label".into(), "LIVE TEXT".into());
+        b.texts.insert("act_btn".into(), "GO!".into());
+        b.click_ids.insert("entry_bg".into(), "event_opt:0:2".into());
+        b.tooltips.insert(
+            "swapped_icon".into(),
+            ("Focus".into(), vec!["Grants +50 PP".into()]),
+        );
+
+        let screen = Screen::load_with_bindings(
+            &ui,
+            "host_win",
+            (0.0, 0.0, 400.0, 200.0),
+            &state,
+            &b,
+            &mut sink,
+        )
+        .expect("load_with_bindings");
+
+        // `shown` forced hidden_by_default visible; `hidden` skipped to_hide.
+        assert!(screen.widgets.iter().any(|w| w.name == "hidden_by_default"));
+        assert!(!screen.widgets.iter().any(|w| w.name == "to_hide"));
+
+        // Clickable `background` widget becomes `is_button = true` with `action_key()`.
+        let bg_idx = screen
+            .widgets
+            .iter()
+            .position(|w| w.name == "entry_bg")
+            .expect("entry_bg");
+        assert!(screen.widgets[bg_idx].is_button);
+        assert_eq!(screen.widgets[bg_idx].action_key(), "event_opt:0:2");
+        assert_eq!(screen.button_at(350.0, 180.0), Some(bg_idx));
+
+        // Sprite + frame override on `swapped_icon` (4-frame strip, frame 2 -> u: 0.5..0.75).
+        let sw = screen
+            .widgets
+            .iter()
+            .find(|w| w.name == "swapped_icon")
+            .unwrap();
+        assert_eq!(sw.frames, 4);
+        assert_eq!(sw.frame, 2);
+        assert_eq!(screen.quads[sw.quads[0]].uv, (0.5, 0.0, 0.75, 1.0));
+
+        // Per-widget flag override uploaded FRA_democratic instead of default GER_fascism.
+        assert!(sink
+            .map
+            .contains_key(&TexKey::Flag("GFX_test_flag".into(), "FRA_democratic".into())));
+
+        // ProgressBar fill override = 0.75 of 100px width = 75px.
+        let pb = screen.widgets.iter().find(|w| w.name == "pbar").unwrap();
+        assert_eq!(pb.quads.len(), 2);
+        assert_eq!(screen.quads[pb.quads[1]].size.0, 75.0);
+
+        // Both textbox ("LIVE TEXT" = 8 non-space glyphs) and buttonText ("GO!" = 3 glyphs).
+        assert_eq!(screen.text_quads, 8 + 3);
+
+        // Tooltip hit-testing via `hovered_tooltip`.
+        let tip = screen.hovered_tooltip(125.0, 15.0).expect("tooltip");
+        assert_eq!(tip.0, "Focus");
+        assert_eq!(tip.1, vec!["Grants +50 PP"]);
+        assert!(screen.hovered_tooltip(350.0, 180.0).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gridbox_height_one_template_fallback_and_multicolumn() {
+        let gui_src = r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "grid_host"
+                    position = { x = 0 y = 0 }
+                    size = { width = 600 height = 400 }
+                    clipping = yes
+
+                    gridBoxType = {
+                        name = "prod_grid"
+                        position = { x = 10 y = 10 }
+                        size = { width = 508 height = 300 }
+                        slotsize = { width = 508 height = 1 }
+                        max_slots_horizontal = 1
+                        add_horizontal = no
+                    }
+
+                    gridBoxType = {
+                        name = "ideas_grid"
+                        position = { x = 10 y = 200 }
+                        size = { width = 100 height = 1 }
+                        slotsize = { width = 100 height = 40 }
+                        max_slots_horizontal = 2
+                        add_horizontal = yes
+                    }
+                }
+                containerWindowType = {
+                    name = "cat_hdr"
+                    position = { x = 0 y = 0 }
+                    size = { width = 508 height = 30 }
+                    background = { name = "bg" spriteType = "GFX_tiled_bg" }
+                }
+                containerWindowType = {
+                    name = "line_row"
+                    position = { x = 0 y = 0 }
+                    size = { width = 508 height = 52 }
+                    background = { name = "bg" spriteType = "GFX_tiled_bg" }
+                }
+                containerWindowType = {
+                    name = "idea_card"
+                    position = { x = 0 y = 0 }
+                    size = { width = 100 height = 40 }
+                    background = { name = "bg" spriteType = "GFX_tiled_bg" }
+                }
+            }
+        "#;
+        let (root, ui) = make_test_ui("gridbox", gui_src);
+        let mut sink = DummySink::new();
+        let state = UiViewState::default();
+
+        let mk_entry = |tpl: &str, cid: &str| {
+            let mut b = GuiBindings::default();
+            b.click_ids.insert("bg".into(), cid.into());
+            GridEntrySpec {
+                template: tpl.into(),
+                pos_override: None,
+                bindings: b,
+            }
+        };
+
+        let mut b = GuiBindings::default();
+        b.grid_items.insert(
+            "prod_grid".into(),
+            vec![
+                mk_entry("cat_hdr", "hdr:0"),
+                mk_entry("line_row", "row:0"),
+                mk_entry("line_row", "row:1"),
+            ],
+        );
+        b.grid_items.insert(
+            "ideas_grid".into(),
+            vec![
+                mk_entry("idea_card", "idea:0"),
+                mk_entry("idea_card", "idea:1"),
+                mk_entry("idea_card", "idea:2"),
+            ],
+        );
+
+        let screen = Screen::load_with_bindings(
+            &ui,
+            "grid_host",
+            (0.0, 0.0, 600.0, 400.0),
+            &state,
+            &b,
+            &mut sink,
+        )
+        .expect("load_with_bindings");
+
+        // `prod_grid` has `slotsize.height = 1` + `add_horizontal = no`: MUST use each
+        // template's own resolved height (30, 52, 52) starting at y=10 -> y=10, y=40, y=92!
+        let hdr = screen.widgets.iter().find(|w| w.action_key() == "hdr:0").unwrap();
+        let r0 = screen.widgets.iter().find(|w| w.action_key() == "row:0").unwrap();
+        let r1 = screen.widgets.iter().find(|w| w.action_key() == "row:1").unwrap();
+        assert_eq!(hdr.rect, (10.0, 10.0, 508.0, 30.0));
+        assert_eq!(r0.rect, (10.0, 40.0, 508.0, 52.0));
+        assert_eq!(r1.rect, (10.0, 92.0, 508.0, 52.0));
+
+        // `ideas_grid` has `size = { width=100 height=1 }` (grow-to-fit) with 2 cols x 100px:
+        // all 3 cards must render unculled at (10,200), (110,200), (10,240).
+        let i0 = screen.widgets.iter().find(|w| w.action_key() == "idea:0").unwrap();
+        let i1 = screen.widgets.iter().find(|w| w.action_key() == "idea:1").unwrap();
+        let i2 = screen.widgets.iter().find(|w| w.action_key() == "idea:2").unwrap();
+        assert_eq!(i0.rect, (10.0, 200.0, 100.0, 40.0));
+        assert_eq!(i1.rect, (110.0, 200.0, 100.0, 40.0));
+        assert_eq!(i2.rect, (10.0, 240.0, 100.0, 40.0));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlapping_box_and_smooth_listbox_scroll_culling() {
+        let gui_src = r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "list_host"
+                    position = { x = 0 y = 0 }
+                    size = { width = 500 height = 300 }
+
+                    overlappingElementsBoxType = {
+                        name = "overlap_tight"
+                        position = { x = 10 y = 10 }
+                        size = { width = 100 height = 30 }
+                        spacing = 2
+                    }
+
+                    smoothListboxType = {
+                        name = "scroll_list"
+                        position = { x = 10 y = 60 }
+                        size = { width = 200 height = 100 }
+                        spacing = 5
+                    }
+                }
+                containerWindowType = {
+                    name = "chip_tpl"
+                    position = { x = 0 y = 0 }
+                    size = { width = 40 height = 30 }
+                    background = { name = "bg" spriteType = "GFX_tiled_bg" }
+                }
+                containerWindowType = {
+                    name = "list_row"
+                    position = { x = 0 y = 0 }
+                    size = { width = 200 height = 40 }
+                    background = { name = "bg" spriteType = "GFX_tiled_bg" }
+                }
+            }
+        "#;
+        let (root, ui) = make_test_ui("overlap_list", gui_src);
+        let mut sink = DummySink::new();
+        let state = UiViewState::default();
+
+        let mk = |tpl: &str, cid: &str| {
+            let mut b = GuiBindings::default();
+            b.click_ids.insert("bg".into(), cid.into());
+            GridEntrySpec {
+                template: tpl.into(),
+                pos_override: None,
+                bindings: b,
+            }
+        };
+
+        // 4 chips of 40px each = 160px > 100px container -> compressed step = (100 - 40) / 3 = 20px!
+        let mut b = GuiBindings::default();
+        b.grid_items.insert(
+            "overlap_tight".into(),
+            vec![
+                mk("chip_tpl", "c0"),
+                mk("chip_tpl", "c1"),
+                mk("chip_tpl", "c2"),
+                mk("chip_tpl", "c3"),
+            ],
+        );
+        // 6 list rows of 40px + 5px spacing (stride 45px) inside 100px box at y=60, scrolled by y=50:
+        // y positions: 10(culled, bot=50<60), 55(vis), 100(vis), 145(vis), 190(culled, top=190>=160), 235(culled)
+        b.scroll_offsets.insert("scroll_list".into(), (0.0, 50.0));
+        b.grid_items.insert(
+            "scroll_list".into(),
+            (0..6).map(|i| mk("list_row", &format!("r{i}"))).collect(),
+        );
+
+        let screen = Screen::load_with_bindings(
+            &ui,
+            "list_host",
+            (0.0, 0.0, 500.0, 300.0),
+            &state,
+            &b,
+            &mut sink,
+        )
+        .expect("load_with_bindings");
+
+        let chip_xs: Vec<f32> = (0..4)
+            .map(|i| {
+                let k = format!("c{i}");
+                screen.widgets.iter().find(|w| w.action_key() == k).unwrap().rect.0
+            })
+            .collect();
+        assert_eq!(chip_xs, vec![10.0, 30.0, 50.0, 70.0]);
+
+        let vis_rows: Vec<&str> = screen
+            .widgets
+            .iter()
+            .filter(|w| w.action_key().starts_with('r'))
+            .map(|w| w.action_key())
+            .collect();
+        assert_eq!(vis_rows, vec!["r1", "r2", "r3"]);
+        // Every visible list row quad carries the container scissor [10, 60, 200, 100].
+        let r1 = screen.widgets.iter().find(|w| w.action_key() == "r1").unwrap();
+        assert_eq!(r1.rect.1, 55.0);
+        assert_eq!(screen.quads[r1.quads[0]].scissor, Some([10, 60, 200, 100]));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pos_override_graph_pre_lines_and_stamp_template() {
+        let gui_src = r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "graph_host"
+                    position = { x = 0 y = 0 }
+                    size = { width = 400 height = 300 }
+
+                    containerWindowType = {
+                        name = "tree_canvas"
+                        position = { x = 20 y = 20 }
+                        size = { width = 300 height = 200 }
+                        clipping = yes
+                    }
+                }
+                containerWindowType = {
+                    name = "focus_node_tpl"
+                    position = { x = 0 y = 0 }
+                    size = { width = 80 height = 40 }
+                    background = { name = "bg" spriteType = "GFX_tiled_bg" }
+                }
+            }
+        "#;
+        let (root, ui) = make_test_ui("graph_stamp", gui_src);
+        let mut sink = DummySink::new();
+        let state = UiViewState::default();
+
+        let mk_node = |cid: &str, pos: (f32, f32)| {
+            let mut nb = GuiBindings::default();
+            nb.click_ids.insert("bg".into(), cid.into());
+            GridEntrySpec {
+                template: "focus_node_tpl".into(),
+                pos_override: Some(pos),
+                bindings: nb,
+            }
+        };
+
+        let mut b = GuiBindings::default();
+        b.scroll_offsets.insert("tree_canvas".into(), (10.0, 5.0));
+        b.pre_lines.insert(
+            "tree_canvas".into(),
+            vec![
+                ConnectorLine {
+                    x0: 40.0,
+                    y0: 40.0,
+                    x1: 140.0,
+                    y1: 40.0,
+                    thickness: 2.0,
+                    color: [1.0, 0.8, 0.2, 1.0],
+                    dashed: false,
+                },
+                ConnectorLine {
+                    x0: 40.0,
+                    y0: 40.0,
+                    x1: 40.0,
+                    y1: 120.0,
+                    thickness: 2.0,
+                    color: [0.5, 0.5, 0.5, 1.0],
+                    dashed: true,
+                },
+            ],
+        );
+        b.grid_items.insert(
+            "tree_canvas".into(),
+            vec![
+                mk_node("n_vis", (50.0, 30.0)),
+                mk_node("n_offscreen", (500.0, 30.0)),
+            ],
+        );
+
+        let mut screen = Screen::load_with_bindings(
+            &ui,
+            "graph_host",
+            (0.0, 0.0, 400.0, 300.0),
+            &state,
+            &b,
+            &mut sink,
+        )
+        .expect("load_with_bindings");
+
+        // Off-screen node was culled; visible node placed at (20+50-10, 20+30-5) = (60, 45).
+        assert!(!screen.widgets.iter().any(|w| w.action_key() == "n_offscreen"));
+        let n_vis = screen.widgets.iter().find(|w| w.action_key() == "n_vis").unwrap();
+        assert_eq!(n_vis.rect, (60.0, 45.0, 80.0, 40.0));
+        // Connector lines were emitted BEFORE node quads, clipped to [20, 20, 300, 200].
+        let node_first_q = n_vis.quads[0];
+        assert!(node_first_q >= 2);
+        assert_eq!(screen.quads[0].scissor, Some([20, 20, 300, 200]));
+
+        // `Screen::stamp_template` stamps directly at `parent_rect` with scissor & bindings.
+        let mut sb = GuiBindings::default();
+        sb.click_ids.insert("bg".into(), "stamped:1".into());
+        screen.stamp_template(
+            &ui,
+            "focus_node_tpl",
+            (250.0, 240.0, 80.0, 40.0),
+            Some([200, 200, 200, 100]),
+            &state,
+            &sb,
+            &mut sink,
+        );
+        let st = screen
+            .widgets
+            .iter()
+            .find(|w| w.action_key() == "stamped:1")
+            .expect("stamped");
+        assert!(st.is_button);
+        assert_eq!(st.rect, (250.0, 240.0, 80.0, 40.0));
+        assert_eq!(screen.quads[st.quads[0]].scissor, Some([200, 200, 200, 100]));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

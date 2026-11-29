@@ -903,6 +903,8 @@ pub fn build_tech_screen_with_db(
         always_transparent: false,
         no_down_effect: true,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // 2. Header bar + title + close button.
@@ -999,6 +1001,8 @@ pub fn build_tech_screen_with_db(
         always_transparent: false,
         no_down_effect: false,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // 3. Top Research Slot Bar.
@@ -1120,6 +1124,8 @@ pub fn build_tech_screen_with_db(
             always_transparent: false,
             no_down_effect: false,
             only_disable: false,
+            click_id: None,
+            tooltip: None,
         });
 
         // Cancel button on top of active slot card (`research_cancel:{i}`).
@@ -1162,6 +1168,8 @@ pub fn build_tech_screen_with_db(
                 always_transparent: false,
                 no_down_effect: false,
                 only_disable: false,
+                click_id: None,
+                tooltip: None,
             });
         }
     }
@@ -1227,6 +1235,8 @@ pub fn build_tech_screen_with_db(
             always_transparent: false,
             no_down_effect: false,
             only_disable: false,
+            click_id: None,
+            tooltip: None,
         });
     }
 
@@ -1448,6 +1458,8 @@ pub fn build_tech_screen_with_db(
             always_transparent: false,
             no_down_effect: false,
             only_disable: false,
+            click_id: None,
+            tooltip: None,
         });
     }
 

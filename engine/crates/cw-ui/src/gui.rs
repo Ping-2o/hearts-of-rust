@@ -51,6 +51,8 @@ pub const WIDGET_KINDS: &[&str] = &[
     "treeNodeListType",
     "templatesListType",
     "listViewType",
+    "smoothListboxType",
+    "listBoxType",
     "maskType",
     "textSpriteType",
     "editBoxType",
@@ -98,6 +100,18 @@ impl WidgetKind {
     /// Is this widget a scrollbar (`scrollbarType`)?
     pub fn is_scrollbar(&self) -> bool {
         self.0.eq_ignore_ascii_case("scrollbarType")
+    }
+
+    /// Is this widget a list box (`smoothListboxType`, `listBoxType`, `listViewType`)?
+    pub fn is_list_box(&self) -> bool {
+        self.0.eq_ignore_ascii_case("smoothListboxType")
+            || self.0.eq_ignore_ascii_case("listBoxType")
+            || self.0.eq_ignore_ascii_case("listViewType")
+    }
+
+    /// Is this widget an overlapping elements box (`overlappingElementsBoxType`)?
+    pub fn is_overlapping_box(&self) -> bool {
+        self.0.eq_ignore_ascii_case("overlappingElementsBoxType")
     }
 }
 
@@ -398,6 +412,24 @@ impl Widget {
     /// `verticalScrollbar = "<name>"` on scrollable containers (`0x10306e5ed`).
     pub fn vertical_scrollbar(&self) -> Option<&str> {
         self.scalar_ci("verticalScrollbar")
+    }
+
+    /// `spacing = <f32>` for `overlappingElementsBoxType` / `smoothListboxType` / `listBoxType`
+    /// (case-insensitive, defaults to `0.0`).
+    pub fn spacing(&self) -> f32 {
+        self.scalar_ci("spacing")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.0)
+    }
+
+    /// `first_size = { width=… height=… }` (or `x=… y=…`, case-insensitive).
+    pub fn first_size(&self) -> Option<(f32, f32)> {
+        self.num_pair("first_size")
+    }
+
+    /// `format = left|center|right|UPPER_LEFT|…` (case-insensitive).
+    pub fn format_ci(&self) -> Option<&str> {
+        self.scalar_ci("format")
     }
 
     /// `margin = { left=… top=… right=… bottom=… }` (sparse, case-insensitive).
@@ -893,5 +925,62 @@ mod tests {
 
         let sb = panel.children.iter().find(|c| c.name() == "right_vertical_slider").expect("sb");
         assert!(sb.kind.is_scrollbar());
+    }
+
+    #[test]
+    fn listbox_overlapping_spacing_first_size_and_format_helpers() {
+        let wins = parse_gui_snippet(
+            r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "dynamic_host"
+
+                    smoothListBoxType = {
+                        name = "traits_list"
+                        size = { x = 400 y = 300 }
+                        spacing = 4.5
+                        first_size = { width = 400 height = 42 }
+                    }
+
+                    listboxType = {
+                        name = "legacy_list"
+                        size = { x = 200 y = 100 }
+                    }
+
+                    listViewType = {
+                        name = "view_list"
+                    }
+
+                    OverlappingElementsBoxType = {
+                        name = "flags_row"
+                        size = { x = 220 y = 32 }
+                        Format = center
+                        spacing = 1.5
+                    }
+                }
+            }
+            "#,
+        );
+        let host = wins.get("dynamic_host").expect("dynamic_host");
+        let smooth = host.children.iter().find(|c| c.name() == "traits_list").expect("traits_list");
+        assert!(smooth.kind.is_list_box());
+        assert!(!smooth.kind.is_overlapping_box());
+        assert_eq!(smooth.spacing(), 4.5);
+        assert_eq!(smooth.first_size(), Some((400.0, 42.0)));
+        assert_eq!(smooth.format_ci(), None);
+
+        let legacy = host.children.iter().find(|c| c.name() == "legacy_list").expect("legacy_list");
+        assert!(legacy.kind.is_list_box());
+        assert_eq!(legacy.spacing(), 0.0);
+        assert_eq!(legacy.first_size(), None);
+
+        let lview = host.children.iter().find(|c| c.name() == "view_list").expect("view_list");
+        assert!(lview.kind.is_list_box());
+
+        let overlap = host.children.iter().find(|c| c.name() == "flags_row").expect("flags_row");
+        assert!(overlap.kind.is_overlapping_box());
+        assert!(!overlap.kind.is_list_box());
+        assert_eq!(overlap.spacing(), 1.5);
+        assert_eq!(overlap.format_ci(), Some("center"));
     }
 }

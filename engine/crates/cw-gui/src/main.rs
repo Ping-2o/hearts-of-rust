@@ -384,29 +384,53 @@ impl App {
     }
 
     fn update_tooltip(&mut self) -> bool {
-        if self.event_modal.is_some()
-            || self.save_screen.is_some()
-            || self.lobby.active
-            || self.modal.is_some()
-        {
-            return self.tooltip.take().is_some();
-        }
         let cursor = (self.cursor.0 as f32, self.cursor.1 as f32);
         let (_, _, vw, vh) = self.viewport();
-        let active_ref = self
-            .active_panel
-            .as_ref()
-            .map(|(n, s, _)| (n.as_str(), s));
-        let topbar_ref = self.topbar.as_ref().map(|(s, _)| s);
-        let Some((_key, content)) = m1_ui::build_hover_tooltip_content(
-            cursor,
-            &self.ui,
-            &self.view,
-            active_ref,
-            topbar_ref,
-        ) else {
-            return self.tooltip.take().is_some();
+
+        // 1. Check per-widget `GuiBindings.tooltips` on the topmost visible screen.
+        let mut dynamic_content: Option<ui_widgets::TooltipContent> = None;
+        for slot in [5u8, 4, 6, 3, 2, 1, 0] {
+            if let Some(screen) = self.screen_ref(slot) {
+                if let Some((title, body)) = screen.hovered_tooltip(cursor.0, cursor.1) {
+                    dynamic_content = Some(ui_widgets::TooltipContent::new(
+                        title.clone(),
+                        body.clone(),
+                    ));
+                    break;
+                }
+                if screen.widget_at(cursor.0, cursor.1).is_some() {
+                    break;
+                }
+            }
+        }
+
+        let content = if let Some(c) = dynamic_content {
+            c
+        } else {
+            if self.event_modal.is_some()
+                || self.save_screen.is_some()
+                || self.lobby.active
+                || self.modal.is_some()
+            {
+                return self.tooltip.take().is_some();
+            }
+            let active_ref = self
+                .active_panel
+                .as_ref()
+                .map(|(n, s, _)| (n.as_str(), s));
+            let topbar_ref = self.topbar.as_ref().map(|(s, _)| s);
+            let Some((_key, c)) = m1_ui::build_hover_tooltip_content(
+                cursor,
+                &self.ui,
+                &self.view,
+                active_ref,
+                topbar_ref,
+            ) else {
+                return self.tooltip.take().is_some();
+            };
+            c
         };
+
         let Some(cache) = self.tex_cache.as_mut() else {
             return false;
         };
@@ -1058,12 +1082,12 @@ impl ApplicationHandler for App {
                             == Some((slot, idx));
                         self.set_widget_state(Some((slot, idx)), if still_over { 3 } else { 0 });
                         if still_over {
-                            if let Some(name) = self
+                            if let Some(action) = self
                                 .screen_ref(slot)
                                 .and_then(|s| s.widgets.get(idx))
-                                .map(|w| w.name.clone())
+                                .map(|w| w.action_key().to_string())
                             {
-                                self.handle_widget_click(slot, &name, event_loop);
+                                self.handle_widget_click(slot, &action, event_loop);
                             }
                         }
                         redraw = true;
