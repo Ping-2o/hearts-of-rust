@@ -37,12 +37,19 @@
 //! (LAND_COMBAT_ROUND.md §9).
 
 pub mod damage;
+pub mod manager;
 pub mod rng;
 pub mod round;
+pub mod stats;
 pub mod tactics;
 
 pub use damage::{armor_band, dice_faces, ArmorDice, CombatDefines};
+pub use manager::{ActiveBattle, BattleHourOutcome, BattleId, LandCombatManager};
 pub use round::{round_hour, Combat, Combatant, Division};
+pub use stats::{
+    calculate_active_unit_stats, default_armor_battalion, default_artillery_battalion,
+    default_infantry_battalion, ActiveUnitStats, BattalionSpec, UnitStatModifiers,
+};
 pub use tactics::{TacticContext, TacticDb};
 
 /// The engine's fixed-point scale: **100,000** (CFixedPoint, 5

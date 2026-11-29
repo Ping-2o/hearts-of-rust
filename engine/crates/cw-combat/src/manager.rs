@@ -1,0 +1,973 @@
+//! Full land combat lifecycle manager: battle creation/joining, flanking
+//! combat width, frontline/reserve placement, hourly combat rounds wired to
+//! the decompiled `cw-combat` damage/dice/tactic engine, hourly reserve
+//! reinforcement, retreat/overrun resolution, and battle progress tracking.
+//!
+//! Shipped defines verified in `common/defines/00_defines.lua` (`NMilitary`)
+//! and `hoi4.bndb` (`view_1`):
+//! * `REINFORCE_CHANCE = 0.02` (`00_defines.lua:987`, `data_10342ced8`)
+//! * `BASE_CHANCE_TO_AVOID_HIT = 90` (`00_defines.lua:896`)
+//! * `CHANCE_TO_AVOID_HIT_AT_NO_DEF = 60` (`00_defines.lua:897`)
+//! * `EQUIPMENT_COMBAT_LOSS_FACTOR = 0.70` (`00_defines.lua:968`)
+//! * `TACTIC_SWAP_FREQUENCEY = 12` (`00_defines.lua:899`)
+//! * `BASE_COMBAT_WIDTH = 80.0`, `ADDITIONAL_COMBAT_WIDTH = 40.0`
+
+use std::collections::BTreeSet;
+
+use crate::damage::{apply_hit, armor_band, compute_hits, dice_faces, CombatDefines};
+use crate::rng::CombatRng;
+use crate::stats::ActiveUnitStats;
+use crate::tactics::{Tactic, TacticContext, TacticDb};
+use crate::SCALE;
+
+pub type BattleId = u32;
+
+/// Base combat width for a single-direction attack.
+pub const BASE_COMBAT_WIDTH: f32 = 80.0;
+
+/// Additional combat width per extra distinct attacking province (`from_province`).
+pub const ADDITIONAL_COMBAT_WIDTH: f32 = 40.0;
+
+/// `NDefines::NMilitary::REINFORCE_CHANCE = 0.02` (`00_defines.lua:987`,
+/// `data_10342ced8`): base hourly probability a reserve division enters
+/// available frontline width.
+pub const REINFORCE_CHANCE: f32 = 0.02;
+
+/// `NDefines::NMilitary::EQUIPMENT_COMBAT_LOSS_FACTOR = 0.70` (`00_defines.lua:968`).
+pub const EQUIPMENT_COMBAT_LOSS_FACTOR: f32 = 0.70;
+
+/// `NDefines::NMilitary::BASE_CHANCE_TO_AVOID_HIT = 90` (`00_defines.lua:896`).
+pub const BASE_CHANCE_TO_AVOID_HIT: f32 = 0.90;
+
+/// `NDefines::NMilitary::CHANCE_TO_AVOID_HIT_AT_NO_DEF = 60` (`00_defines.lua:897`).
+pub const CHANCE_TO_AVOID_HIT_AT_NO_DEF: f32 = 0.60;
+
+/// `NDefines::NMilitary::TACTIC_SWAP_FREQUENCEY = 12` (`00_defines.lua:899`).
+pub const TACTIC_SWAP_FREQUENCY: u32 = 12;
+
+/// One division participating in an active land battle.
+#[derive(Clone, Debug)]
+pub struct Combatant {
+    pub div_id: u32,
+    pub owner: String,
+    pub name: String,
+    pub org: f32,
+    pub max_org: f32,
+    pub strength: f32,
+    pub max_hp: f32,
+    pub stats: ActiveUnitStats,
+    pub in_frontline: bool,
+    pub from_province: u32,
+}
+
+impl Combatant {
+    /// Construct a full-org, full-strength combatant from computed [`ActiveUnitStats`].
+    pub fn from_stats(
+        div_id: u32,
+        owner: impl Into<String>,
+        name: impl Into<String>,
+        stats: ActiveUnitStats,
+        from_province: u32,
+    ) -> Self {
+        let max_org = stats.max_org;
+        let max_hp = stats.max_hp;
+        Combatant {
+            div_id,
+            owner: owner.into(),
+            name: name.into(),
+            org: max_org,
+            max_org,
+            strength: max_hp,
+            max_hp,
+            stats,
+            in_frontline: false,
+            from_province,
+        }
+    }
+
+    #[inline]
+    fn strength_ratio(&self) -> f32 {
+        if self.max_hp > 0.0 {
+            (self.strength / self.max_hp).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn org_ratio(&self) -> f32 {
+        if self.max_org > 0.0 {
+            (self.org / self.max_org).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// An ongoing land battle in a single defender province.
+#[derive(Clone, Debug)]
+pub struct ActiveBattle {
+    pub id: BattleId,
+    /// Defender's province id.
+    pub province: u32,
+    pub terrain: String,
+    pub attacker_tag: String,
+    pub defender_tag: String,
+    pub attackers: Vec<Combatant>,
+    pub defenders: Vec<Combatant>,
+    /// `80.0 + 40.0 * extra_directions`.
+    pub combat_width: f32,
+    pub hours_elapsed: u32,
+    pub attacker_tactic: u32,
+    pub defender_tactic: u32,
+    /// `0.0..=1.0` — `> 0.5` attacker winning, `< 0.5` defender winning.
+    pub progress: f32,
+}
+
+/// Summary of one combat hour for a single battle.
+#[derive(Clone, Debug, Default)]
+pub struct BattleHourOutcome {
+    pub battle_id: BattleId,
+    pub province: u32,
+    pub finished: bool,
+    pub attacker_won: Option<bool>,
+    pub retreated_divs: Vec<u32>,
+    pub overrun_divs: Vec<u32>,
+    pub manpower_lost_att: u32,
+    pub manpower_lost_def: u32,
+    pub equip_lost_att: f32,
+    pub equip_lost_def: f32,
+}
+
+/// Manager owning all active land battles and a deterministic RNG seed.
+#[derive(Clone, Debug)]
+pub struct LandCombatManager {
+    pub battles: Vec<ActiveBattle>,
+    pub next_id: BattleId,
+    pub rng_seed: u64,
+}
+
+impl Default for LandCombatManager {
+    fn default() -> Self {
+        Self::new(0xC04B_A701)
+    }
+}
+
+/// Terrain attack modifier from shipped `common/terrain/00_terrain.txt`.
+pub fn terrain_attack_modifier(terrain: &str) -> f32 {
+    match terrain.to_ascii_lowercase().as_str() {
+        "forest" => -0.15,
+        "hills" => -0.25,
+        "mountain" | "mountains" => -0.50,
+        "urban" | "jungle" => -0.30,
+        "marsh" => -0.40,
+        _ => 0.0,
+    }
+}
+
+/// Built-in land tactic table fed into [`TacticContext::evaluate`].
+fn default_tactic_dbs() -> (TacticDb, TacticDb) {
+    // Attacker tactics: 0 = Attack (neutral), 1 = Shock (+5%), 2 = Breakthrough (+10%)
+    let att = TacticDb {
+        tactics: vec![
+            Tactic { id: 0, base_weight: 4 * SCALE, counters: None, multiplier: 0 },
+            Tactic { id: 1, base_weight: 2 * SCALE, counters: Some(4), multiplier: 5_000 },
+            Tactic { id: 2, base_weight: 2 * SCALE, counters: Some(3), multiplier: 10_000 },
+        ],
+    };
+    // Defender tactics: 3 = Defend (neutral), 4 = Counter-Attack (+5%), 5 = Ambush (+10%)
+    let def = TacticDb {
+        tactics: vec![
+            Tactic { id: 3, base_weight: 4 * SCALE, counters: None, multiplier: 0 },
+            Tactic { id: 4, base_weight: 2 * SCALE, counters: Some(2), multiplier: 5_000 },
+            Tactic { id: 5, base_weight: 2 * SCALE, counters: Some(1), multiplier: 10_000 },
+        ],
+    };
+    (att, def)
+}
+
+#[inline]
+fn to_fp(v: f32) -> i64 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    (v.min(1.0e9) * SCALE as f32).round() as i64
+}
+
+fn compute_combat_width(attackers: &[Combatant]) -> f32 {
+    let dirs: BTreeSet<u32> = attackers.iter().map(|c| c.from_province).collect();
+    let extra = dirs.len().saturating_sub(1) as f32;
+    BASE_COMBAT_WIDTH + ADDITIONAL_COMBAT_WIDTH * extra
+}
+
+fn used_frontline_width(side: &[Combatant]) -> f32 {
+    side.iter()
+        .filter(|c| c.in_frontline)
+        .map(|c| c.stats.combat_width.max(0.0))
+        .sum()
+}
+
+fn frontline_count(side: &[Combatant]) -> usize {
+    side.iter().filter(|c| c.in_frontline).count()
+}
+
+/// Try to place eligible reserve units into the frontline up to `combat_width`
+/// (initial deployment or freshly joining units).
+fn fill_frontline_initial(side: &mut [Combatant], combat_width: f32) {
+    let mut used = used_frontline_width(side);
+    let mut count = frontline_count(side);
+    for c in side.iter_mut() {
+        if c.in_frontline || c.org <= 0.0 || c.strength <= 0.0 {
+            continue;
+        }
+        let w = c.stats.combat_width.max(0.0);
+        if count == 0 || used + w <= combat_width + 1e-4 {
+            c.in_frontline = true;
+            used += w;
+            count += 1;
+        }
+    }
+}
+
+/// Roll hourly reserve reinforcement (`REINFORCE_CHANCE + radio_bonus`) for
+/// reserves that fit into available frontline combat width.
+fn roll_reinforcements(
+    side: &mut [Combatant],
+    combat_width: f32,
+    chance: f32,
+    rng: &mut CombatRng,
+) {
+    let threshold = (chance.clamp(0.0, 1.0) * 10_000.0).round() as i64;
+    if threshold <= 0 {
+        return;
+    }
+    let mut used = used_frontline_width(side);
+    for c in side.iter_mut() {
+        if c.in_frontline || c.org <= 0.0 || c.strength <= 0.0 {
+            continue;
+        }
+        let w = c.stats.combat_width.max(0.0);
+        if used + w <= combat_width + 1e-4 && rng.roll_range(10_000) < threshold {
+            c.in_frontline = true;
+            used += w;
+        }
+    }
+}
+
+fn select_tactic(db: &TacticDb, enemy_current: Option<i64>, rng: &mut CombatRng) -> u32 {
+    let ctx = TacticContext {
+        enemy_current,
+        counter_bonus: 50_000, // +50% counter weight bonus
+        ..Default::default()
+    };
+    let allowed = vec![true; db.tactics.len()];
+    let (weights, _) = ctx.evaluate(db, &allowed);
+    let total: i64 = weights.iter().sum();
+    if total <= 0 {
+        return db.tactics.first().map(|t| t.id as u32).unwrap_or(0);
+    }
+    let mut pick = rng.roll_range(total);
+    for (i, &w) in weights.iter().enumerate() {
+        if pick < w {
+            return db.tactics[i].id as u32;
+        }
+        pick -= w;
+    }
+    db.tactics.last().map(|t| t.id as u32).unwrap_or(0)
+}
+
+fn tactic_bonus_fp(db: &TacticDb, chosen_id: u32, enemy_db: &TacticDb, enemy_id: u32) -> i64 {
+    let enemy_counters_us = enemy_db
+        .tactics
+        .iter()
+        .find(|t| t.id == enemy_id as i64)
+        .and_then(|t| t.counters)
+        == Some(chosen_id as i64);
+    if enemy_counters_us {
+        return 0;
+    }
+    db.tactics
+        .iter()
+        .find(|t| t.id == chosen_id as i64)
+        .map(|t| t.multiplier)
+        .unwrap_or(0)
+}
+
+fn compute_progress(attackers: &[Combatant], defenders: &[Combatant]) -> f32 {
+    let side_score = |side: &[Combatant]| -> f32 {
+        side.iter()
+            .filter(|c| c.org > 0.0 && c.strength > 0.0)
+            .map(|c| {
+                let presence = if c.in_frontline { 1.0 } else { 0.5 };
+                let org_r = c.org_ratio();
+                let str_r = c.strength_ratio();
+                let power = (c.stats.soft_attack
+                    + c.stats.hard_attack
+                    + c.stats.defense
+                    + c.stats.breakthrough)
+                    .max(1.0);
+                presence * power * (0.7 * org_r + 0.3 * str_r)
+            })
+            .sum::<f32>()
+    };
+    let att = side_score(attackers);
+    let def = side_score(defenders);
+    let total = att + def;
+    if total <= 0.0 {
+        0.5
+    } else {
+        (att / total).clamp(0.0, 1.0)
+    }
+}
+
+/// Execute one side's damage pass (`sub_10010afc0` firing shuffle +
+/// `DAMAGE_SPLIT_ON_FIRST_TARGET` + decompiled `armor_band`, `dice_faces`,
+/// `compute_hits`, and `apply_hit`).
+///
+/// Returns `(manpower_lost_by_targets, equip_lost_by_targets)`.
+#[allow(clippy::too_many_arguments)]
+fn damage_pass_side(
+    shooters: &[Combatant],
+    targets: &mut [Combatant],
+    shooters_are_attackers: bool,
+    terrain_att_mod: f32,
+    tactic_mod_fp: i64,
+    defs: &CombatDefines,
+    rng: &mut CombatRng,
+) -> (u32, f32) {
+    let shooter_idxs: Vec<usize> = shooters
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.in_frontline && c.org > 0.0 && c.strength > 0.0)
+        .map(|(i, _)| i)
+        .collect();
+    let target_idxs: Vec<usize> = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.in_frontline && c.org > 0.0 && c.strength > 0.0)
+        .map(|(i, _)| i)
+        .collect();
+    if shooter_idxs.is_empty() || target_idxs.is_empty() {
+        return (0, 0.0);
+    }
+
+    let mut order = shooter_idxs;
+    rng.shuffle(&mut order);
+
+    // Per-target defense/breakthrough pool for this hour.
+    let mut def_pool: Vec<f32> = target_idxs
+        .iter()
+        .map(|&ti| {
+            let t = &targets[ti];
+            let base = if shooters_are_attackers {
+                t.stats.defense
+            } else {
+                t.stats.breakthrough
+            };
+            (base * t.strength_ratio()).max(0.0)
+        })
+        .collect();
+
+    let split = defs.damage_split_on_first_target.min(9 * SCALE);
+    let att_mult = if shooters_are_attackers {
+        (1.0 + terrain_att_mod).max(0.05)
+    } else {
+        1.0
+    };
+    let hit_defended = 1.0 - BASE_CHANCE_TO_AVOID_HIT;
+    let hit_undefended = 1.0 - CHANCE_TO_AVOID_HIT_AT_NO_DEF;
+
+    let mut total_mp_lost: f32 = 0.0;
+    let mut total_eq_lost: f32 = 0.0;
+
+    for &si in &order {
+        let shooter = &shooters[si];
+        let eff_scale = shooter.strength_ratio() * att_mult;
+        let eff_sa = shooter.stats.soft_attack * eff_scale;
+        let eff_ha = shooter.stats.hard_attack * eff_scale;
+        if eff_sa <= 0.0 && eff_ha <= 0.0 {
+            continue;
+        }
+
+        let alive_targets: Vec<usize> = (0..target_idxs.len())
+            .filter(|&k| {
+                let t = &targets[target_idxs[k]];
+                t.org > 0.0 && t.strength > 0.0
+            })
+            .collect();
+        if alive_targets.is_empty() {
+            break;
+        }
+
+        let n = alive_targets.len() as i64;
+        let rest = (SCALE - split) / n;
+        let focus_k = alive_targets
+            .iter()
+            .copied()
+            .min_by(|&a, &b| {
+                targets[target_idxs[a]]
+                    .org
+                    .total_cmp(&targets[target_idxs[b]].org)
+            })
+            .unwrap_or(alive_targets[0]);
+
+        for &k in &alive_targets {
+            let ti = target_idxs[k];
+            let share = if k == focus_k { rest + split } else { rest };
+            let target = &mut targets[ti];
+            let h = target.stats.hardness.clamp(0.0, 1.0);
+            let incoming = ((1.0 - h) * eff_sa + h * eff_ha) * (share as f32 / SCALE as f32);
+            if incoming <= 0.0 {
+                continue;
+            }
+
+            let blocked = incoming.min(def_pool[k].max(0.0));
+            let unblocked = (incoming - blocked).max(0.0);
+            def_pool[k] = (def_pool[k] - blocked).max(0.0);
+            let hit_prob = (blocked * hit_defended + unblocked * hit_undefended) / incoming;
+
+            let band = armor_band(
+                to_fp(shooter.stats.piercing),
+                to_fp(target.stats.armor),
+                &defs.piercing_thresholds,
+            );
+            let band_mult = defs.damage_multiplier(band);
+            let faces = dice_faces(defs, to_fp(shooter.stats.armor), to_fp(target.stats.piercing));
+            let attack_stat = to_fp(hit_prob * 10.0);
+            let hits = compute_hits(
+                rng,
+                attack_stat,
+                tactic_mod_fp,
+                0,
+                share,
+                to_fp(h),
+                to_fp(eff_sa),
+                to_fp(eff_ha),
+            );
+
+            for _ in 0..hits {
+                let (org_fp, str_fp) = apply_hit(rng, defs, faces, band_mult, 10 * SCALE);
+                let org_dmg = org_fp as f32 / SCALE as f32;
+                let hp_dmg = str_fp as f32 / SCALE as f32;
+                let actual_hp = hp_dmg.min(target.strength.max(0.0));
+                target.org -= org_dmg;
+                target.strength -= hp_dmg;
+
+                if target.max_hp > 0.0 && actual_hp > 0.0 {
+                    let hp_frac = actual_hp / target.max_hp;
+                    total_mp_lost += hp_frac * target.stats.total_manpower as f32;
+                    total_eq_lost += hp_frac * EQUIPMENT_COMBAT_LOSS_FACTOR;
+                }
+                if target.org <= 0.0 || target.strength <= 0.0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    (total_mp_lost.round() as u32, total_eq_lost)
+}
+
+fn derive_battle_rng(rng_seed: u64, battle_id: BattleId, hour: u32) -> CombatRng {
+    let mut x = rng_seed
+        .wrapping_add((battle_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add((hour as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    CombatRng::new((x as u32 & 0x7fff_ffff) as i32)
+}
+
+fn remove_broken(
+    side: &mut Vec<Combatant>,
+    retreated: &mut Vec<u32>,
+    overrun: &mut Vec<u32>,
+) {
+    side.retain(|c| {
+        if c.strength <= 0.0 {
+            overrun.push(c.div_id);
+            false
+        } else if c.org <= 0.0 {
+            retreated.push(c.div_id);
+            false
+        } else {
+            true
+        }
+    });
+}
+
+impl LandCombatManager {
+    pub fn new(rng_seed: u64) -> Self {
+        LandCombatManager {
+            battles: Vec::new(),
+            next_id: 1,
+            rng_seed,
+        }
+    }
+
+    /// Start a new land battle in `province`, or join an already active battle
+    /// there. Recomputes flanking combat width (`80.0 + 40.0 * extra_directions`
+    /// per distinct attacker `from_province`), fills frontline slots up to
+    /// `combat_width`, and places excess divisions into reserves.
+    pub fn start_or_join_battle(
+        &mut self,
+        province: u32,
+        terrain: &str,
+        mut attacker: Combatant,
+        defenders: Vec<Combatant>,
+    ) -> BattleId {
+        attacker.in_frontline = false;
+
+        if let Some(battle) = self.battles.iter_mut().find(|b| b.province == province) {
+            if !battle.attackers.iter().any(|c| c.div_id == attacker.div_id) {
+                battle.attackers.push(attacker);
+            }
+            for mut d in defenders {
+                d.in_frontline = false;
+                if !battle.defenders.iter().any(|c| c.div_id == d.div_id) {
+                    battle.defenders.push(d);
+                }
+            }
+            battle.combat_width = compute_combat_width(&battle.attackers);
+            fill_frontline_initial(&mut battle.attackers, battle.combat_width);
+            fill_frontline_initial(&mut battle.defenders, battle.combat_width);
+            battle.progress = compute_progress(&battle.attackers, &battle.defenders);
+            return battle.id;
+        }
+
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+
+        let attacker_tag = attacker.owner.clone();
+        let defender_tag = defenders
+            .first()
+            .map(|d| d.owner.clone())
+            .unwrap_or_default();
+
+        let mut attackers = vec![attacker];
+        let mut defs: Vec<Combatant> = defenders
+            .into_iter()
+            .map(|mut d| {
+                d.in_frontline = false;
+                d
+            })
+            .collect();
+
+        let combat_width = compute_combat_width(&attackers);
+        fill_frontline_initial(&mut attackers, combat_width);
+        fill_frontline_initial(&mut defs, combat_width);
+        let progress = compute_progress(&attackers, &defs);
+
+        self.battles.push(ActiveBattle {
+            id,
+            province,
+            terrain: terrain.to_string(),
+            attacker_tag,
+            defender_tag,
+            attackers,
+            defenders: defs,
+            combat_width,
+            hours_elapsed: 0,
+            attacker_tactic: 0,
+            defender_tactic: 3,
+            progress,
+        });
+        id
+    }
+
+    /// Advance every active land battle by one combat hour using the base
+    /// `REINFORCE_CHANCE` (`0.02`).
+    pub fn tick_hour(&mut self) -> Vec<BattleHourOutcome> {
+        self.tick_hour_with_reinforce_bonus(0.0)
+    }
+
+    /// Advance every active land battle by one combat hour with an additional
+    /// radio/initiative reinforcement bonus added to `REINFORCE_CHANCE`.
+    pub fn tick_hour_with_reinforce_bonus(&mut self, radio_bonus: f32) -> Vec<BattleHourOutcome> {
+        let defs = CombatDefines::default();
+        let (att_tactics, def_tactics) = default_tactic_dbs();
+        let reinforce_chance = (REINFORCE_CHANCE + radio_bonus).clamp(0.0, 1.0);
+        let seed = self.rng_seed;
+
+        let mut outcomes = Vec::with_capacity(self.battles.len());
+        let mut finished_ids = BTreeSet::new();
+
+        for battle in &mut self.battles {
+            battle.hours_elapsed = battle.hours_elapsed.saturating_add(1);
+            let mut rng = derive_battle_rng(seed, battle.id, battle.hours_elapsed);
+
+            if battle.hours_elapsed == 1 || battle.hours_elapsed % TACTIC_SWAP_FREQUENCY == 0 {
+                let prev_def = Some(battle.defender_tactic as i64);
+                let prev_att = Some(battle.attacker_tactic as i64);
+                battle.attacker_tactic = select_tactic(&att_tactics, prev_def, &mut rng);
+                battle.defender_tactic = select_tactic(&def_tactics, prev_att, &mut rng);
+            }
+
+            battle.combat_width = compute_combat_width(&battle.attackers);
+            let terrain_att_mod = terrain_attack_modifier(&battle.terrain);
+            let att_tac_fp = tactic_bonus_fp(
+                &att_tactics,
+                battle.attacker_tactic,
+                &def_tactics,
+                battle.defender_tactic,
+            );
+            let def_tac_fp = tactic_bonus_fp(
+                &def_tactics,
+                battle.defender_tactic,
+                &att_tactics,
+                battle.attacker_tactic,
+            );
+
+            // Simultaneous hourly round (CCombat::Round = sub_1000ff4a0):
+            // attackers fire at defenders, defenders fire at attackers.
+            let att_snapshot = battle.attackers.clone();
+            let def_snapshot = battle.defenders.clone();
+            let (mp_lost_def, eq_lost_def) = damage_pass_side(
+                &att_snapshot,
+                &mut battle.defenders,
+                true,
+                terrain_att_mod,
+                att_tac_fp,
+                &defs,
+                &mut rng,
+            );
+            let (mp_lost_att, eq_lost_att) = damage_pass_side(
+                &def_snapshot,
+                &mut battle.attackers,
+                false,
+                0.0,
+                def_tac_fp,
+                &defs,
+                &mut rng,
+            );
+
+            let mut outcome = BattleHourOutcome {
+                battle_id: battle.id,
+                province: battle.province,
+                finished: false,
+                attacker_won: None,
+                retreated_divs: Vec::new(),
+                overrun_divs: Vec::new(),
+                manpower_lost_att: mp_lost_att,
+                manpower_lost_def: mp_lost_def,
+                equip_lost_att: eq_lost_att,
+                equip_lost_def: eq_lost_def,
+            };
+
+            remove_broken(
+                &mut battle.attackers,
+                &mut outcome.retreated_divs,
+                &mut outcome.overrun_divs,
+            );
+            remove_broken(
+                &mut battle.defenders,
+                &mut outcome.retreated_divs,
+                &mut outcome.overrun_divs,
+            );
+
+            battle.combat_width = compute_combat_width(&battle.attackers);
+
+            let att_front = frontline_count(&battle.attackers);
+            let def_front = frontline_count(&battle.defenders);
+
+            if def_front == 0 && att_front > 0 {
+                outcome.finished = true;
+                outcome.attacker_won = Some(true);
+                battle.progress = 1.0;
+                finished_ids.insert(battle.id);
+            } else if att_front == 0 {
+                outcome.finished = true;
+                outcome.attacker_won = Some(false);
+                battle.progress = 0.0;
+                finished_ids.insert(battle.id);
+            } else {
+                roll_reinforcements(
+                    &mut battle.attackers,
+                    battle.combat_width,
+                    reinforce_chance,
+                    &mut rng,
+                );
+                roll_reinforcements(
+                    &mut battle.defenders,
+                    battle.combat_width,
+                    reinforce_chance,
+                    &mut rng,
+                );
+                battle.progress = compute_progress(&battle.attackers, &battle.defenders);
+            }
+
+            outcomes.push(outcome);
+        }
+
+        if !finished_ids.is_empty() {
+            self.battles.retain(|b| !finished_ids.contains(&b.id));
+        }
+
+        outcomes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stats::{
+        calculate_active_unit_stats, default_armor_battalion, default_infantry_battalion,
+        UnitStatModifiers,
+    };
+
+    fn inf_stats() -> ActiveUnitStats {
+        calculate_active_unit_stats(
+            &vec![default_infantry_battalion(); 9],
+            1.0,
+            1.0,
+            &UnitStatModifiers::default(),
+        )
+    }
+
+    fn inf_20w_stats() -> ActiveUnitStats {
+        calculate_active_unit_stats(
+            &vec![default_infantry_battalion(); 10],
+            1.0,
+            1.0,
+            &UnitStatModifiers::default(),
+        )
+    }
+
+    fn armor_stats() -> ActiveUnitStats {
+        // 6 medium armor + 4 infantry = 20w armored division with high armor & hardness
+        let mut b = vec![default_armor_battalion(); 6];
+        b.extend(vec![default_infantry_battalion(); 4]);
+        calculate_active_unit_stats(&b, 1.0, 1.0, &UnitStatModifiers::default())
+    }
+
+    #[test]
+    fn three_vs_one_infantry_resolves_deterministically_to_attacker_victory() {
+        let run = || {
+            let mut mgr = LandCombatManager::new(0x1939_0901);
+            let s = inf_stats();
+            let def = Combatant::from_stats(100, "POL", "1. Dywizja", s.clone(), 50);
+            let id = mgr.start_or_join_battle(
+                50,
+                "plains",
+                Combatant::from_stats(1, "GER", "1. Infanterie", s.clone(), 10),
+                vec![def],
+            );
+            mgr.start_or_join_battle(
+                50,
+                "plains",
+                Combatant::from_stats(2, "GER", "2. Infanterie", s.clone(), 10),
+                vec![],
+            );
+            mgr.start_or_join_battle(
+                50,
+                "plains",
+                Combatant::from_stats(3, "GER", "3. Infanterie", s, 10),
+                vec![],
+            );
+            assert_eq!(mgr.battles[0].id, id);
+            assert!(mgr.battles[0].progress > 0.5, "3v1 starts favored for attacker");
+
+            let mut hours = 0u32;
+            let mut total_mp_def = 0u32;
+            let mut total_eq_def = 0.0f32;
+            let mut won = None;
+            while !mgr.battles.is_empty() && hours < 500 {
+                let outs = mgr.tick_hour();
+                hours += 1;
+                let o = &outs[0];
+                total_mp_def += o.manpower_lost_def;
+                total_eq_def += o.equip_lost_def;
+                if o.finished {
+                    won = o.attacker_won;
+                }
+            }
+            (hours, won, total_mp_def, total_eq_def)
+        };
+
+        let r1 = run();
+        let r2 = run();
+        assert_eq!(r1.0, r2.0, "deterministic duration");
+        assert_eq!(r1.1, r2.1, "deterministic winner");
+        assert_eq!(r1.2, r2.2, "deterministic casualties");
+        assert_eq!(r1.1, Some(true), "3v1 infantry must end in attacker victory");
+        assert!(r1.0 > 0 && r1.0 < 500, "resolved in {} hours", r1.0);
+        assert!(r1.2 > 0, "defender took manpower casualties");
+        assert!(r1.3 > 0.0, "defender took equipment losses");
+    }
+
+    #[test]
+    fn width_overflow_puts_fifth_division_in_reserves_and_reinforces_on_retreat() {
+        let mut mgr = LandCombatManager::new(0x5555_0001);
+        let s20 = inf_20w_stats();
+        // Defenders with high defense/org so the frontline fight stays active
+        // long enough for a 2%/hr reserve reinforcement roll after div 1 retreats.
+        let mut def_stats = inf_20w_stats();
+        def_stats.max_org = 180.0;
+        let defenders = vec![
+            Combatant::from_stats(200, "FRA", "1re Inf", def_stats.clone(), 99),
+            Combatant::from_stats(201, "FRA", "2e Inf", def_stats, 99),
+        ];
+
+        // 5 × 20w attackers from the SAME province (10) -> width 80 -> 4 frontline, 5th in reserves
+        for div_id in 1..=5 {
+            let mut att =
+                Combatant::from_stats(div_id, "GER", format!("Div {div_id}"), s20.clone(), 10);
+            if div_id == 1 {
+                // Low org on div 1 so it retreats early while divs 2..4 hold the frontline
+                att.org = 0.5;
+            } else {
+                // Give divs 2..5 ample org so frontline stays active during reserve rolls
+                att.org = 180.0;
+                att.max_org = 180.0;
+            }
+            mgr.start_or_join_battle(
+                99,
+                "plains",
+                att,
+                if div_id == 1 { defenders.clone() } else { vec![] },
+            );
+        }
+
+        let b = &mgr.battles[0];
+        assert!((b.combat_width - 80.0).abs() < 1e-4);
+        assert_eq!(b.attackers.iter().filter(|c| c.in_frontline).count(), 4);
+        assert!(
+            !b.attackers[4].in_frontline,
+            "5th 20w division must start in reserves"
+        );
+
+        // Tick until div 1 retreats and div 5 reinforces into the vacated 20w slot
+        let mut div1_retreated = false;
+        let mut div5_reinforced = false;
+        for _ in 0..300 {
+            if mgr.battles.is_empty() {
+                break;
+            }
+            let outs = mgr.tick_hour();
+            if outs[0].retreated_divs.contains(&1) {
+                div1_retreated = true;
+            }
+            if let Some(battle) = mgr.battles.first() {
+                if battle.attackers.iter().any(|c| c.div_id == 5 && c.in_frontline) {
+                    div5_reinforced = true;
+                    break;
+                }
+            }
+        }
+        assert!(div1_retreated, "low-org frontline div 1 must retreat");
+        assert!(div5_reinforced, "reserve div 5 must reinforce once width opens");
+    }
+
+    #[test]
+    fn flanking_from_second_province_expands_combat_width_by_40() {
+        let mut mgr = LandCombatManager::new(7);
+        let s20 = inf_20w_stats();
+        let def = Combatant::from_stats(90, "SOV", "Def", s20.clone(), 5);
+        for div_id in 1..=4 {
+            mgr.start_or_join_battle(
+                5,
+                "plains",
+                Combatant::from_stats(div_id, "GER", format!("A{div_id}"), s20.clone(), 1),
+                if div_id == 1 { vec![def.clone()] } else { vec![] },
+            );
+        }
+        assert!((mgr.battles[0].combat_width - 80.0).abs() < 1e-4);
+
+        // 5th division attacks from a second province (2) -> width 120 -> fits in frontline!
+        mgr.start_or_join_battle(
+            5,
+            "plains",
+            Combatant::from_stats(5, "GER", "Flanker", s20, 2),
+            vec![],
+        );
+        assert!((mgr.battles[0].combat_width - 120.0).abs() < 1e-4);
+        assert_eq!(mgr.battles[0].attackers.iter().filter(|c| c.in_frontline).count(), 5);
+    }
+
+    #[test]
+    fn zero_org_retreats_and_zero_strength_overruns() {
+        let mut mgr = LandCombatManager::new(42);
+        let s = inf_stats();
+        let att = Combatant::from_stats(1, "GER", "Att", s.clone(), 1);
+        let mut low_org_def = Combatant::from_stats(2, "POL", "LowOrg", s.clone(), 2);
+        low_org_def.org = 0.01;
+        let mut low_hp_def = Combatant::from_stats(3, "POL", "LowHP", s, 2);
+        low_hp_def.strength = 0.01;
+
+        mgr.start_or_join_battle(2, "plains", att, vec![low_org_def, low_hp_def]);
+
+        let mut retreated = Vec::new();
+        let mut overrun = Vec::new();
+        for _ in 0..20 {
+            if mgr.battles.is_empty() {
+                break;
+            }
+            let outs = mgr.tick_hour();
+            retreated.extend(&outs[0].retreated_divs);
+            overrun.extend(&outs[0].overrun_divs);
+        }
+        assert!(retreated.contains(&2), "0-org division must retreat: {retreated:?}");
+        assert!(overrun.contains(&3), "0-strength division must be overrun: {overrun:?}");
+        assert!(mgr.battles.is_empty(), "battle ends once all defenders are gone");
+    }
+
+    #[test]
+    fn defender_wins_when_armored_against_infantry() {
+        let mut mgr = LandCombatManager::new(0xA4A0_0001);
+        let att_inf = Combatant::from_stats(1, "ITA", "Inf", inf_stats(), 10);
+        let def_tank = Combatant::from_stats(2, "UK", "Armored", armor_stats(), 20);
+        assert!(
+            def_tank.stats.armor > att_inf.stats.piercing * 2.0,
+            "tank armor {} must outclass infantry piercing {}",
+            def_tank.stats.armor,
+            att_inf.stats.piercing
+        );
+
+        mgr.start_or_join_battle(20, "plains", att_inf, vec![def_tank]);
+
+        let mut winner = None;
+        for _ in 0..500 {
+            if mgr.battles.is_empty() {
+                break;
+            }
+            let outs = mgr.tick_hour();
+            if outs[0].finished {
+                winner = outs[0].attacker_won;
+            }
+        }
+        assert_eq!(
+            winner,
+            Some(false),
+            "armored defender must defeat lone infantry attacker"
+        );
+    }
+
+    #[test]
+    fn defender_wins_when_outnumbering_attacker() {
+        let mut mgr = LandCombatManager::new(0x0001_0003);
+        let s = inf_stats();
+        let att = Combatant::from_stats(1, "GER", "1. Inf", s.clone(), 1);
+        let defs = vec![
+            Combatant::from_stats(10, "SOV", "1. Rifle", s.clone(), 2),
+            Combatant::from_stats(11, "SOV", "2. Rifle", s.clone(), 2),
+            Combatant::from_stats(12, "SOV", "3. Rifle", s, 2),
+        ];
+        mgr.start_or_join_battle(2, "hills", att, defs);
+        assert!(mgr.battles[0].progress < 0.5, "1v3 starts favored for defender");
+
+        let mut winner = None;
+        for _ in 0..500 {
+            if mgr.battles.is_empty() {
+                break;
+            }
+            let outs = mgr.tick_hour();
+            if outs[0].finished {
+                winner = outs[0].attacker_won;
+            }
+        }
+        assert_eq!(winner, Some(false), "3 defenders must repel 1 attacker");
+    }
+}
+
+
+
