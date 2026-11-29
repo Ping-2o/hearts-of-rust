@@ -31,6 +31,10 @@ pub const TOOLTIP_CURSOR_OFFSET: (f32, f32) = (18.0, 18.0);
 /// Vertical gap between tooltip title and body paragraphs when both are present.
 const TOOLTIP_TITLE_GAP: f32 = 6.0;
 
+/// Authentic HOI4 `hoi_18mbs` gold (`Y` / `H` in `interface/core.gfx`) used as
+/// the default title tint when a tooltip title has no explicit `§` color codes.
+const TOOLTIP_TITLE_GOLD: [f32; 4] = [238.0 / 255.0, 201.0 / 255.0, 35.0 / 255.0, 1.0];
+
 /// Synthetic [`TexKey::Sprite`] key for a shared 1×1 opaque white texture used
 /// for tinted solid fills, borders, highlights, and scrollbar tracks/thumbs.
 const SOLID_WHITE_KEY: &str = "__cw_solid_white__";
@@ -771,31 +775,26 @@ pub fn build_tooltip_screen(
 
     let (tx, ty) = clamp_tooltip_rect(cursor, (box_w, box_h), viewport);
 
-    // 2. Background: 9-slice game sprite or crisp dark solid panel + 1px border.
+    // 2. Background: real shipped 9-slice tooltip frame (`GFX_tiled_window_1b_thin_border`,
+    //    exact 1:1 unscaled corners + tiled edges + `tilingCenter`), falling back to a raw
+    //    solid rectangle ONLY when `ui.gfx` has no shipped tooltip sprite (headless tests).
     let mut bg_quads = Vec::new();
-    let drew_bg = push_named_sprite(
-        &mut screen.quads,
-        ui,
-        "GFX_tiled_window_1b_thin_border",
-        (tx, ty),
-        (box_w, box_h),
-        0,
-        [1.0; 4],
-        None,
-        sink,
-        &mut bg_quads,
-    ) || push_named_sprite(
-        &mut screen.quads,
-        ui,
-        "GFX_tiled_plain_bg",
-        (tx, ty),
-        (box_w, box_h),
-        0,
-        [1.0; 4],
-        None,
-        sink,
-        &mut bg_quads,
-    );
+    let drew_bg = ["GFX_tiled_window_1b_thin_border", "GFX_tiled_window_thin_border", "GFX_tiled_plain_bg"]
+        .iter()
+        .any(|&sprite| {
+            push_named_sprite(
+                &mut screen.quads,
+                ui,
+                sprite,
+                (tx, ty),
+                (box_w, box_h),
+                0,
+                [1.0; 4],
+                None,
+                sink,
+                &mut bg_quads,
+            )
+        });
 
     if !drew_bg {
         push_solid_rect(
@@ -832,13 +831,18 @@ pub fn build_tooltip_screen(
         tooltip: None,
     });
 
-    // 3. Emit title + body BMFont glyph quads.
+    // 3. Emit title (`hoi_18mbs`, authentic HOI4 gold for plain titles or white+§ palette)
+    //    and body (`hoi_16mbs`, crisp white + § palette) BMFont glyph quads.
     let mut pen_y = ty + TOOLTIP_PADDING;
     let content_x = tx + TOOLTIP_PADDING;
 
     if !content.title.is_empty() {
         if let Some(lf) = title_font.as_ref() {
-            let base = font_base_color(&lf.font);
+            let base = if content.title.contains('§') {
+                font_base_color(&lf.font)
+            } else {
+                TOOLTIP_TITLE_GOLD
+            };
             screen.text_quads += emit_text_box(
                 &mut screen.quads,
                 lf,
@@ -1019,7 +1023,8 @@ fn push_nine_slice(
     scissor: Option<[u32; 4]>,
     widget_quads: &mut Vec<usize>,
 ) {
-    const MAX_REPEATS: usize = 64;
+    const MAX_EDGE_REPEATS: usize = 128;
+    const MAX_CENTER_REPEATS: usize = 64;
     let (tex_id, tw_u, th_u) = tex;
     let (tw, th) = (tw_u as f32, th_u as f32);
     let (x, y) = pos;
@@ -1062,7 +1067,7 @@ fn push_nine_slice(
     let inner_sx = tw - 2.0 * bw;
     let inner_sy = th - 2.0 * bh;
 
-    let spans = |start: f32, dest: f32, src: f32, u0: f32, u1: f32| -> Vec<(f32, f32, f32)> {
+    let spans = |start: f32, dest: f32, src: f32, u0: f32, u1: f32, cap: usize| -> Vec<(f32, f32, f32)> {
         if dest <= 0.5 {
             return Vec::new();
         }
@@ -1070,7 +1075,7 @@ fn push_nine_slice(
             return vec![(start, dest, u1)];
         }
         let full = (dest / src).floor() as usize;
-        let reps = full.min(MAX_REPEATS);
+        let reps = full.min(cap);
         let mut out = Vec::with_capacity(reps + 1);
         let mut c = start;
         for _ in 0..reps {
@@ -1079,7 +1084,7 @@ fn push_nine_slice(
         }
         let rem = (start + dest) - c;
         if rem > 0.5 {
-            let ue = if full > MAX_REPEATS {
+            let ue = if full > cap {
                 u1
             } else {
                 u0 + (rem / src).clamp(0.0, 1.0) * (u1 - u0)
@@ -1089,24 +1094,26 @@ fn push_nine_slice(
         out
     };
 
-    let xs = spans(x + bw, inner_dx, inner_sx, ub, ur);
-    let ys = spans(y + bh, inner_dy, inner_sy, vb, vb2);
+    let edge_xs = spans(x + bw, inner_dx, inner_sx, ub, ur, MAX_EDGE_REPEATS);
+    let edge_ys = spans(y + bh, inner_dy, inner_sy, vb, vb2, MAX_EDGE_REPEATS);
 
     if bh > 0.0 {
-        for &(sx, sw, ue) in &xs {
+        for &(sx, sw, ue) in &edge_xs {
             push(sx, y, sw, bh, (ub, 0.0, ue, vb));
             push(sx, y + h - bh, sw, bh, (ub, vb2, ue, 1.0));
         }
     }
     if bw > 0.0 {
-        for &(sy, sh, ve) in &ys {
+        for &(sy, sh, ve) in &edge_ys {
             push(x, sy, bw, sh, (0.0, vb, ub, ve));
             push(x + w - bw, sy, bw, sh, (ur, vb, 1.0, ve));
         }
     }
     if def.tiling_center() {
-        for &(sy, sh, ve) in &ys {
-            for &(sx, sw, ue) in &xs {
+        let ctr_xs = spans(x + bw, inner_dx, inner_sx, ub, ur, MAX_CENTER_REPEATS);
+        let ctr_ys = spans(y + bh, inner_dy, inner_sy, vb, vb2, MAX_CENTER_REPEATS);
+        for &(sy, sh, ve) in &ctr_ys {
+            for &(sx, sw, ue) in &ctr_xs {
                 push(sx, sy, sw, sh, (ub, vb, ue, ve));
             }
         }
@@ -1541,7 +1548,7 @@ mod tests {
         assert!(rect.1 >= 0.0 && rect.1 + rect.3 <= 720.0);
         assert!(s.quads.len() >= 5, "expected solid bg + 4 border quads");
 
-        // 2. When HOI4_DIR is set, uses real 9-slice sprite + BMFont glyph quads!
+        // 2. When HOI4_DIR is set, uses real GFX_tiled_window_1b_thin_border 9-slice + BMFont glyph quads!
         if let Some(dir) = std::env::var_os("HOI4_DIR").map(PathBuf::from).filter(|p| p.is_dir()) {
             let ui_live = Ui::load(&dir).expect("Ui::load");
             let mut live_sink = DummySink::new();
@@ -1554,8 +1561,59 @@ mod tests {
             );
             assert!(live.text_quads > 20, "expected real BMFont glyph quads, got {}", live.text_quads);
             assert!(live.quads.len() > live.text_quads, "expected 9-slice bg quads + text quads");
+            assert!(
+                !live_sink.map.contains_key(&TexKey::Sprite(SOLID_WHITE_KEY.to_string())),
+                "tooltip with shipped GFX_tiled_window_1b_thin_border must never draw raw solid rectangles"
+            );
+            assert!(
+                live_sink.map.keys().any(|k| matches!(
+                    k,
+                    TexKey::Sprite(p) if p.contains("tiled_window_1b_thin_border")
+                )),
+                "expected GFX_tiled_window_1b_thin_border sprite texture"
+            );
             let lr = live.widgets[0].rect;
             assert!(lr.2 <= TOOLTIP_MAX_TEXT_WIDTH + 2.0 * TOOLTIP_PADDING + 1.0);
+
+            // Tall multi-line tooltip (>128px height) exercises 9-slice corners + edges + tilingCenter interior
+            // and plain title gets authentic HOI4 gold tint.
+            let tall_content = TooltipContent::new(
+                "National Stability",
+                vec![
+                    "Base Stability: §G+50.0%§!".into(),
+                    "Ruling Party Popularity: §G+15.0%§!".into(),
+                    "War Support Modifier: §Y+5.0%§!".into(),
+                    "Consumer Goods Impact: §R-3.0%§!".into(),
+                    "Factory Output: §G+10.0%§!".into(),
+                    "Political Power Gain: §G+5.0%§!".into(),
+                    "Daily Compliance Gain: §G+0.02%§!".into(),
+                ],
+            );
+            let mut tall_sink = DummySink::new();
+            let tall = build_tooltip_screen(
+                &ui_live,
+                &tall_content,
+                (200.0, 200.0),
+                (1280.0, 720.0),
+                &mut tall_sink,
+            );
+            assert!(
+                !tall_sink.map.contains_key(&TexKey::Sprite(SOLID_WHITE_KEY.to_string())),
+                "tall tooltip must never draw raw solid rectangles"
+            );
+            assert!(
+                tall.widgets[0].quads.len() >= 9,
+                "expected >= 9 nine-slice quads (4 corners + edges + tilingCenter), got {}",
+                tall.widgets[0].quads.len()
+            );
+            let first_title_quad = &tall.quads[tall.widgets[0].quads.len()];
+            assert!(
+                (first_title_quad.color[0] - TOOLTIP_TITLE_GOLD[0]).abs() < 1e-3
+                    && (first_title_quad.color[1] - TOOLTIP_TITLE_GOLD[1]).abs() < 1e-3
+                    && (first_title_quad.color[2] - TOOLTIP_TITLE_GOLD[2]).abs() < 1e-3,
+                "expected plain tooltip title in authentic HOI4 gold, got {:?}",
+                first_title_quad.color
+            );
         }
     }
 }

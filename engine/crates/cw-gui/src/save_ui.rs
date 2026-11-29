@@ -1,11 +1,14 @@
 //! Interactive Save / Load Menu modal UI (`*.cwsave` slot browser).
 //!
-//! Renders a centered HOI4-styled modal using `GFX_tiled_plain_bg` 9-slice
-//! framing, Save/Load mode tabs, quick-save & named-save triggers, a scrollable
-//! save-slot list (`save_slot:{i}`) showing filename and file size, status
-//! banner, and Load/Delete/Close actions.
+//! Renders HOI4's shipped `"ingamemenu_save"` / `"ingamemenu_load"` windows and
+//! `"savegame_item"` templates (`interface/ingamemenu.gui`) via
+//! [`Screen::load_with_bindings`]. Falls back to a lightweight synthetic layout
+//! only when `ui.gui.windows` lacks the shipped windows (headless unit tests).
 
-use crate::screens::{LoadedFont, Screen, ScreenQuad, ScreenWidget, TexId, TexKey, TextureSink, Ui};
+use crate::screens::{
+    GridEntrySpec, GuiBindings, LoadedFont, Screen, ScreenQuad, ScreenWidget, TexId, TexKey,
+    TextureSink, Ui, UiViewState,
+};
 use crate::ui_bind::{decode_image_file, normalize_tex_path};
 use cw_ui::loc::styled_runs;
 use cw_ui::{Rgba, SpriteDef, SpriteKind};
@@ -39,6 +42,7 @@ pub struct SaveMenuState {
     pub entries: Vec<SaveSlotEntry>,
     pub selected: Option<usize>,
     pub status_msg: Option<String>,
+    pub scroll_y: f32,
 }
 
 impl SaveMenuState {
@@ -52,10 +56,11 @@ impl SaveMenuState {
             entries,
             selected,
             status_msg: None,
+            scroll_y: 0.0,
         }
     }
 
-    /// Re-scan `self.save_dir` and clamp `self.selected`.
+    /// Re-scan `self.save_dir` and clamp `self.selected` and `self.scroll_y`.
     pub fn refresh(&mut self) {
         self.entries = scan_saves(&self.save_dir);
         self.selected = match self.selected {
@@ -63,6 +68,8 @@ impl SaveMenuState {
             _ if !self.entries.is_empty() => Some(0),
             _ => None,
         };
+        let max_scroll = (self.entries.len() as f32 * 55.0 - 296.0).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
     }
 }
 
@@ -184,6 +191,15 @@ pub fn handle_save_menu_click(
         return SaveMenuAction::None;
     }
 
+    if let Some(idx_str) = widget_name.strip_prefix("save_del_idx:") {
+        if let Ok(idx) = idx_str.parse::<usize>() {
+            if let Some(entry) = menu.entries.get(idx) {
+                return SaveMenuAction::DeleteFile(entry.path.clone());
+            }
+        }
+        return SaveMenuAction::None;
+    }
+
     match widget_name {
         "save_mode_save" => {
             menu.mode = SaveMenuMode::Save;
@@ -225,6 +241,7 @@ pub fn handle_save_menu_click(
             if !menu.entries.is_empty() {
                 let next = menu.selected.unwrap_or(0).saturating_sub(1);
                 menu.selected = Some(next);
+                menu.scroll_y = (menu.scroll_y - 55.0).max(0.0);
             }
             SaveMenuAction::None
         }
@@ -233,6 +250,8 @@ pub fn handle_save_menu_click(
                 let last = menu.entries.len() - 1;
                 let next = menu.selected.map(|i| (i + 1).min(last)).unwrap_or(0);
                 menu.selected = Some(next);
+                let max_scroll = (menu.entries.len() as f32 * 55.0 - 296.0).max(0.0);
+                menu.scroll_y = (menu.scroll_y + 55.0).min(max_scroll);
             }
             SaveMenuAction::None
         }
@@ -242,7 +261,156 @@ pub fn handle_save_menu_click(
 }
 
 /// Build the centered Save / Load modal [`Screen`].
+///
+/// Loads HOI4's shipped `"ingamemenu_save"` (when `menu.mode == SaveMenuMode::Save`)
+/// or `"ingamemenu_load"` (`interface/ingamemenu.gui`) via [`Screen::load_with_bindings`]
+/// and stamps real `"savegame_item"` templates inside `"games_grid"`. Falls back to a
+/// minimal synthetic layout only when `ui.gui.windows` does not contain the shipped window.
 pub fn build_save_menu_screen(
+    ui: &Ui,
+    menu: &SaveMenuState,
+    tag: &str,
+    date_slug: &str,
+    viewport: (f32, f32),
+    sink: &mut impl TextureSink,
+) -> Screen {
+    let window_name = match menu.mode {
+        SaveMenuMode::Save => "ingamemenu_save",
+        SaveMenuMode::Load => "ingamemenu_load",
+    };
+    if ui.gui.windows.contains_key(window_name) {
+        if let Ok(screen) = build_save_menu_gui(ui, window_name, menu, tag, date_slug, viewport, sink)
+        {
+            return screen;
+        }
+    }
+    build_save_menu_fallback(ui, menu, tag, date_slug, viewport, sink)
+}
+
+fn build_save_menu_gui(
+    ui: &Ui,
+    window_name: &str,
+    menu: &SaveMenuState,
+    tag: &str,
+    date_slug: &str,
+    viewport: (f32, f32),
+    sink: &mut impl TextureSink,
+) -> Result<Screen, String> {
+    let (vw, vh) = (viewport.0.max(320.0), viewport.1.max(240.0));
+    let mut bindings = GuiBindings::default();
+
+    // Mode tabs: localgames_tab -> Load, remotegames_tab -> Save.
+    bindings
+        .click_ids
+        .insert("localgames_tab".to_string(), "save_mode_load".to_string());
+    bindings
+        .click_ids
+        .insert("remotegames_tab".to_string(), "save_mode_save".to_string());
+    bindings.frames.insert(
+        "localgames_tab".to_string(),
+        if menu.mode == SaveMenuMode::Load { 1 } else { 0 },
+    );
+    bindings.frames.insert(
+        "remotegames_tab".to_string(),
+        if menu.mode == SaveMenuMode::Save { 1 } else { 0 },
+    );
+    bindings
+        .texts
+        .insert("localgames_label".to_string(), "Load".to_string());
+    bindings
+        .texts
+        .insert("cloudgames_label".to_string(), "Save".to_string());
+
+    // Action buttons + default filename + disk quota/status banner.
+    bindings
+        .click_ids
+        .insert("save".to_string(), "save_quick".to_string());
+    bindings
+        .click_ids
+        .insert("load".to_string(), "save_load_sel".to_string());
+    bindings
+        .click_ids
+        .insert("cancel".to_string(), "close_button".to_string());
+    bindings
+        .texts
+        .insert("game_name".to_string(), format!("{tag}_{date_slug}"));
+    bindings.texts.insert(
+        "disk_quota".to_string(),
+        menu.status_msg
+            .clone()
+            .unwrap_or_else(|| format!("{} saves", menu.entries.len())),
+    );
+    bindings
+        .scroll_offsets
+        .insert("games_grid".to_string(), (0.0, menu.scroll_y.max(0.0)));
+
+    // Populate `games_grid` with shipped `savegame_item` templates.
+    if ui.gui.windows.contains_key("savegame_item") {
+        let has_masked_small_flag = ui.gfx.sprites.contains_key("GFX_flag_small2");
+        let mut items = Vec::with_capacity(menu.entries.len());
+        for (i, entry) in menu.entries.iter().enumerate() {
+            let mut eb = GuiBindings::default();
+            let selected = menu.selected == Some(i);
+            eb.click_ids
+                .insert("BackgroundButton".to_string(), format!("save_slot:{i}"));
+            eb.frames
+                .insert("BackgroundButton".to_string(), if selected { 1 } else { 0 });
+            eb.texts.insert("name".to_string(), entry.name.clone());
+            eb.texts
+                .insert("date".to_string(), format_size_bytes(entry.size_bytes));
+            let flag_tag = tag_from_filename_or_default(&entry.name, tag);
+            if has_masked_small_flag {
+                eb.sprites
+                    .insert("player_shield".to_string(), "GFX_flag_small2".to_string());
+                eb.hidden.insert("player_shield_overlay".to_string());
+            }
+            eb.flags
+                .insert("player_shield".to_string(), (flag_tag, "neutrality".to_string()));
+            eb.click_ids
+                .insert("delete".to_string(), format!("save_del_idx:{i}"));
+            for hidden_name in [
+                "cloud_file",
+                "ironman_icon",
+                "tutorial_icon",
+                "missing_dlc_sign",
+            ] {
+                eb.hidden.insert(hidden_name.to_string());
+            }
+            items.push(GridEntrySpec {
+                template: "savegame_item".to_string(),
+                pos_override: None,
+                bindings: eb,
+            });
+        }
+        bindings.grid_items.insert("games_grid".to_string(), items);
+    }
+
+    let mut state = UiViewState::default();
+    if !tag.is_empty() {
+        state.player_tag = tag.to_string();
+    }
+    Screen::load_with_bindings(ui, window_name, (0.0, 0.0, vw, vh), &state, &bindings, sink)
+}
+
+fn tag_from_filename_or_default(name: &str, fallback: &str) -> String {
+    if let Some(prefix) = name.split('_').next() {
+        if prefix.len() == 3 && prefix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            let up = prefix.to_ascii_uppercase();
+            if up.as_bytes()[0].is_ascii_alphabetic() {
+                return up;
+            }
+        }
+    }
+    if fallback.len() == 3 && fallback.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        fallback.to_ascii_uppercase()
+    } else {
+        "GER".to_string()
+    }
+}
+
+/// Synthetic fallback used ONLY when `ui.gui.windows` does not contain
+/// `"ingamemenu_save"` / `"ingamemenu_load"` (headless unit tests).
+fn build_save_menu_fallback(
     ui: &Ui,
     menu: &SaveMenuState,
     tag: &str,
@@ -1556,6 +1724,7 @@ mod tests {
             ],
             selected: None,
             status_msg: None,
+            scroll_y: 0.0,
         };
 
         // Load/Delete without selection shows status and emits None.
@@ -1564,6 +1733,16 @@ mod tests {
             SaveMenuAction::None
         );
         assert!(menu.status_msg.is_some());
+
+        // Direct per-row delete (`save_del_idx:{i}`) works even without selection.
+        assert_eq!(
+            handle_save_menu_click("save_del_idx:0", &mut menu, "GER", "1936_01_01"),
+            SaveMenuAction::DeleteFile(slot0_path.clone())
+        );
+        assert_eq!(
+            handle_save_menu_click("save_del_idx:99", &mut menu, "GER", "1936_01_01"),
+            SaveMenuAction::None
+        );
 
         // Select slot 1, then load & delete.
         assert_eq!(
@@ -1625,6 +1804,7 @@ mod tests {
             }],
             selected: Some(0),
             status_msg: Some("Saved GER_1936_01_01.cwsave".to_string()),
+            scroll_y: 0.0,
         };
         let mut sink = DummySink::new();
         let screen = build_save_menu_screen(&ui, &menu, "GER", "1936_01_01", (1280.0, 720.0), &mut sink);
@@ -1679,6 +1859,139 @@ mod tests {
         assert!(screen.widgets.iter().any(|w| w.name == "save_scroll_prev" && w.is_button));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_gui_ingamemenu_save_and_load_stamp_savegame_items() {
+        let Some(dir) = std::env::var_os("HOI4_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        else {
+            return;
+        };
+        let ui = Ui::load(&dir).expect("Ui::load");
+        assert!(ui.gui.windows.contains_key("ingamemenu_save"));
+        assert!(ui.gui.windows.contains_key("ingamemenu_load"));
+        assert!(ui.gui.windows.contains_key("savegame_item"));
+
+        let entries = vec![
+            SaveSlotEntry {
+                name: "GER_1936_01_01".to_string(),
+                path: PathBuf::from("/tmp/GER_1936_01_01.cwsave"),
+                modified_secs: 2000,
+                size_bytes: 24_576,
+            },
+            SaveSlotEntry {
+                name: "SOV_1939_08_14".to_string(),
+                path: PathBuf::from("/tmp/SOV_1939_08_14.cwsave"),
+                modified_secs: 1000,
+                size_bytes: 12_288,
+            },
+        ];
+
+        // 1. Save mode (`ingamemenu_save`)
+        let save_menu = SaveMenuState {
+            mode: SaveMenuMode::Save,
+            save_dir: PathBuf::from("/tmp"),
+            entries: entries.clone(),
+            selected: Some(1),
+            status_msg: None,
+            scroll_y: 0.0,
+        };
+        let mut save_sink = DummySink::new();
+        let save_screen = build_save_menu_screen(
+            &ui,
+            &save_menu,
+            "GER",
+            "1936_01_01",
+            (1280.0, 720.0),
+            &mut save_sink,
+        );
+        assert!(save_screen.dirty);
+        assert!(save_screen.text_quads > 10);
+        assert!(
+            !save_sink
+                .map
+                .contains_key(&TexKey::Sprite(SOLID_WHITE_KEY.to_string())),
+            "real .gui ingamemenu_save must never upload synthetic solid white fallback"
+        );
+        assert!(save_screen.widgets.iter().any(|w| w.name == "ingamemenu_save"));
+        for expected in [
+            "save_mode_load",
+            "save_mode_save",
+            "save_quick",
+            "close_button",
+            "save_slot:0",
+            "save_slot:1",
+            "save_del_idx:0",
+            "save_del_idx:1",
+        ] {
+            assert!(
+                save_screen
+                    .widgets
+                    .iter()
+                    .any(|w| w.action_key() == expected && w.is_button),
+                "ingamemenu_save missing clickable action {expected}"
+            );
+        }
+        let sel_slot = save_screen
+            .widgets
+            .iter()
+            .find(|w| w.action_key() == "save_slot:1")
+            .expect("selected save_slot:1");
+        assert_eq!(sel_slot.frame, 1, "selected savegame_item should use frame 1");
+        assert!(
+            !save_screen.widgets.iter().any(|w| matches!(
+                w.name.as_str(),
+                "cloud_file" | "ironman_icon" | "tutorial_icon" | "missing_dlc_sign"
+            )),
+            "clutter icons inside savegame_item must be hidden"
+        );
+
+        // 2. Load mode (`ingamemenu_load`)
+        let load_menu = SaveMenuState {
+            mode: SaveMenuMode::Load,
+            save_dir: PathBuf::from("/tmp"),
+            entries,
+            selected: Some(0),
+            status_msg: Some("Ready to load".to_string()),
+            scroll_y: 0.0,
+        };
+        let mut load_sink = DummySink::new();
+        let load_screen = build_save_menu_screen(
+            &ui,
+            &load_menu,
+            "GER",
+            "1936_01_01",
+            (1280.0, 720.0),
+            &mut load_sink,
+        );
+        assert!(load_screen.text_quads > 10);
+        assert!(
+            !load_sink
+                .map
+                .contains_key(&TexKey::Sprite(SOLID_WHITE_KEY.to_string())),
+            "real .gui ingamemenu_load must never upload synthetic solid white fallback"
+        );
+        assert!(load_screen.widgets.iter().any(|w| w.name == "ingamemenu_load"));
+        for expected in [
+            "save_mode_load",
+            "save_mode_save",
+            "save_load_sel",
+            "close_button",
+            "save_slot:0",
+            "save_slot:1",
+            "save_del_idx:0",
+            "save_del_idx:1",
+        ] {
+            assert!(
+                load_screen
+                    .widgets
+                    .iter()
+                    .any(|w| w.action_key() == expected && w.is_button),
+                "ingamemenu_load missing clickable action {expected}"
+            );
+        }
     }
 }
 
