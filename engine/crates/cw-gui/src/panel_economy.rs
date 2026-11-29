@@ -1,39 +1,135 @@
 //! Interactive Production (`countryproductionlineview`) and Construction
-//! (`countryconstructionsview`) panels built directly on [`Screen`] with
-//! HOI4 `.gfx` sprites, BMFont text, and clickable action widgets.
+//! (`countryconstructionsview`) panels backed directly by shipped HOI4 `.gui`
+//! windows and entry templates via [`Screen::load_with_bindings`],
+//! [`GuiBindings`], [`GridEntrySpec`], and [`Screen::stamp_template`].
 
-use crate::screens::{Screen, ScreenQuad, ScreenWidget, TexId, TexKey, TextureSink, Ui, UiViewState};
-use crate::ui_bind::{decode_image_file, normalize_tex_path};
-use cw_ui::loc::styled_runs;
-use cw_ui::{Rgba, SpriteDef, SpriteKind};
+use crate::screens::{GridEntrySpec, GuiBindings, Screen, ScreenWidget, TextureSink, Ui, UiViewState};
+use cw_world::economy::compute_country_economy;
 use cw_world::runtime::BASE_FACTORY_SPEED_MIL;
 
-const SOLID_TEX_KEY: &str = "__cw_solid_white__";
+/// Catalog entry for producible military equipment.
+struct EquipmentCatalogEntry {
+    id: &'static str,
+    fallback_label: &'static str,
+    category: &'static str,
+    required_tech: Option<&'static str>,
+    sprite_tech_key: &'static str,
+    base_cost_ic: f64,
+}
 
-/// Catalog of producible military equipment `(id, fallback_label, required_tech)`.
-const EQUIPMENT_CATALOG: &[(&str, &str, Option<&str>)] = &[
-    ("infantry_equipment_1", "Infantry Equipment I", None),
-    ("support_equipment_1", "Support Equipment", Some("tech_support")),
-    ("artillery_equipment_1", "Towed Artillery", Some("gw_artillery")),
-    ("motorized_equipment_1", "Motorized", Some("motorised_infantry")),
-    ("light_tank_equipment_1", "Light Tank I", Some("gwtank")),
-    ("medium_tank_equipment_1", "Medium Tank I", Some("basic_medium_tank")),
-    ("fighter_equipment_1", "Fighter I", Some("fighter1")),
-    ("CAS_equipment_1", "Close Air Support I", Some("CAS1")),
-    ("tac_bomber_equipment_1", "Tactical Bomber I", Some("tactical_bomber1")),
-    ("anti_tank_equipment_1", "Anti-Tank I", Some("interwar_antitank")),
-    ("anti_air_equipment_1", "Anti-Air I", Some("interwar_antiair")),
+/// Catalog of producible military equipment.
+const EQUIPMENT_CATALOG: &[EquipmentCatalogEntry] = &[
+    EquipmentCatalogEntry {
+        id: "infantry_equipment_1",
+        fallback_label: "Infantry Equipment I",
+        category: "Infantry Equipment",
+        required_tech: None,
+        sprite_tech_key: "infantry_weapons",
+        base_cost_ic: 0.5,
+    },
+    EquipmentCatalogEntry {
+        id: "support_equipment_1",
+        fallback_label: "Support Equipment",
+        category: "Support Equipment",
+        required_tech: Some("tech_support"),
+        sprite_tech_key: "tech_support",
+        base_cost_ic: 4.0,
+    },
+    EquipmentCatalogEntry {
+        id: "artillery_equipment_1",
+        fallback_label: "Towed Artillery",
+        category: "Artillery",
+        required_tech: Some("gw_artillery"),
+        sprite_tech_key: "gw_artillery",
+        base_cost_ic: 3.5,
+    },
+    EquipmentCatalogEntry {
+        id: "motorized_equipment_1",
+        fallback_label: "Motorized",
+        category: "Motorized",
+        required_tech: Some("motorised_infantry"),
+        sprite_tech_key: "motorized_equipment_1",
+        base_cost_ic: 2.5,
+    },
+    EquipmentCatalogEntry {
+        id: "light_tank_equipment_1",
+        fallback_label: "Light Tank I",
+        category: "Light Tank",
+        required_tech: Some("gwtank"),
+        sprite_tech_key: "gwtank",
+        base_cost_ic: 8.0,
+    },
+    EquipmentCatalogEntry {
+        id: "medium_tank_equipment_1",
+        fallback_label: "Medium Tank I",
+        category: "Medium Tank",
+        required_tech: Some("basic_medium_tank"),
+        sprite_tech_key: "basic_medium_tank",
+        base_cost_ic: 12.0,
+    },
+    EquipmentCatalogEntry {
+        id: "fighter_equipment_1",
+        fallback_label: "Fighter I",
+        category: "Fighter",
+        required_tech: Some("fighter1"),
+        sprite_tech_key: "fighter1",
+        base_cost_ic: 24.0,
+    },
+    EquipmentCatalogEntry {
+        id: "CAS_equipment_1",
+        fallback_label: "Close Air Support I",
+        category: "Close Air Support",
+        required_tech: Some("CAS1"),
+        sprite_tech_key: "CAS1",
+        base_cost_ic: 22.0,
+    },
+    EquipmentCatalogEntry {
+        id: "tac_bomber_equipment_1",
+        fallback_label: "Tactical Bomber I",
+        category: "Tactical Bomber",
+        required_tech: Some("tactical_bomber1"),
+        sprite_tech_key: "tactical_bomber1",
+        base_cost_ic: 37.0,
+    },
+    EquipmentCatalogEntry {
+        id: "anti_tank_equipment_1",
+        fallback_label: "Anti-Tank I",
+        category: "Anti-Tank",
+        required_tech: Some("interwar_antitank"),
+        sprite_tech_key: "interwar_antitank",
+        base_cost_ic: 4.0,
+    },
+    EquipmentCatalogEntry {
+        id: "anti_air_equipment_1",
+        fallback_label: "Anti-Air I",
+        category: "Anti-Air",
+        required_tech: Some("interwar_antiair"),
+        sprite_tech_key: "interwar_antiair",
+        base_cost_ic: 4.0,
+    },
 ];
 
-/// Palette of constructible state buildings `(id, fallback_label)`.
-const BUILDING_PALETTE: &[(&str, &str)] = &[
-    ("industrial_complex", "Civilian Factory"),
-    ("arms_factory", "Military Factory"),
-    ("dockyard", "Naval Dockyard"),
-    ("infrastructure", "Infrastructure"),
-    ("air_base", "Air Base"),
-    ("bunker", "Land Fort"),
-    ("anti_air_building", "Anti-Air"),
+/// Shared-slot state buildings (`shared_item_grid`): `(id, fallback_label, 0-based GFX_buildings_strip frame)`.
+/// Frame indices verified from `common/buildings/00_buildings.txt` (`icon_frame - 1`).
+const SHARED_BUILDINGS: &[(&str, &str, u32)] = &[
+    ("industrial_complex", "Civilian Factory", 0), // icon_frame = 1
+    ("arms_factory", "Military Factory", 1),       // icon_frame = 2
+    ("dockyard", "Naval Dockyard", 3),             // icon_frame = 4
+];
+
+/// Non-shared state buildings (`non_shared_item_grid`): `(id, fallback_label, 0-based GFX_buildings_strip frame)`.
+const NON_SHARED_BUILDINGS: &[(&str, &str, u32)] = &[
+    ("infrastructure", "Infrastructure", 2),       // icon_frame = 3
+    ("air_base", "Air Base", 4),                   // icon_frame = 5
+    ("anti_air_building", "Anti-Air", 8),          // icon_frame = 9
+    ("radar_station", "Radar Station", 10),        // icon_frame = 11
+];
+
+/// Province buildings (`province_item_grid`): `(id, fallback_label, 0-based GFX_buildings_strip frame)`.
+const PROVINCE_BUILDINGS: &[(&str, &str, u32)] = &[
+    ("bunker", "Land Fort", 6),                    // icon_frame = 7
+    ("coastal_bunker", "Coastal Fort", 7),         // icon_frame = 8
+    ("naval_base", "Naval Base", 5),               // icon_frame = 6
 ];
 
 // ---------------------------------------------------------------------------
@@ -109,372 +205,355 @@ pub fn build_production_screen(
     sink: &mut impl TextureSink,
 ) -> Screen {
     let (vw, vh) = (viewport.0.max(320.0), viewport.1.max(240.0));
-    let solid = solid_tex(sink);
-    let (mut screen, bounds) = load_or_build_shell(
-        ui,
-        "countryproductionlineview",
-        "PRODUCTION",
-        (vw, vh),
-        sink,
-        solid,
-    );
-
-    let (px, py, pw, ph) = bounds;
-    let pad = 14.0;
-    let inner_x = px + pad;
-    let inner_w = (pw - 2.0 * pad).max(160.0);
-
     let country_state = world.countries.get(tag).and_then(|c| c.state.as_ref());
     let lines = country_state
         .map(|s| s.production_lines.as_slice())
         .unwrap_or(&[]);
 
-    let total_mil = count_country_buildings(world, tag, "arms_factory");
-    let assigned_mil: i64 = lines
-        .iter()
-        .map(|l| l.active_factories.max(l.requested_factories).max(0))
-        .sum();
-    let free_mil = (total_mil - assigned_mil).max(0);
-
-    // Summary bar + "Add Military Line" button.
-    let bar_y = py + 52.0;
-    let bar_h = 34.0;
-    push_rect(
-        &mut screen,
-        (inner_x, bar_y),
-        (inner_w, bar_h),
-        [0.09, 0.11, 0.13, 0.90],
-        None,
-        solid,
-    );
-    let summary = format!("Military Factories: {assigned_mil}/{total_mil}  ({free_mil} Free)");
-    push_text_bmfont(
-        &mut screen,
-        ui,
-        &["hoi_18mbs", "hoi_16mbs", "hoi_20b"],
-        &summary,
-        (inner_x + 8.0, bar_y + 4.0),
-        ((inner_w - 178.0).max(60.0), bar_h - 8.0),
-        "left",
-        "center",
-        false,
-        Some([0.92, 0.90, 0.84, 1.0]),
-        None,
-        sink,
-    );
-
-    let add_w = 162.0_f32.min(inner_w * 0.45);
-    let add_x = inner_x + inner_w - add_w - 4.0;
-    let add_y = bar_y + 3.0;
-    let add_h = bar_h - 6.0;
-    let add_col = if panel.show_add_picker {
-        [0.34, 0.42, 0.24, 0.96]
-    } else {
-        [0.20, 0.28, 0.22, 0.96]
-    };
-    let (add_quads, add_frames, add_dir_y) = push_sprite_or_fill(
-        &mut screen,
-        ui,
-        &["GFX_button_148x34"],
-        (add_x, add_y),
-        (add_w, add_h),
-        add_col,
-        None,
-        sink,
-        solid,
-    );
-    push_border(&mut screen, (add_x, add_y), (add_w, add_h), 1.0, [0.56, 0.64, 0.46, 0.95], None, solid);
-    push_text_bmfont(
-        &mut screen,
-        ui,
-        &["hoi_16mbs", "hoi_18mbs"],
-        "Add Military Line",
-        (add_x + 4.0, add_y + 2.0),
-        (add_w - 8.0, add_h - 4.0),
-        "center",
-        "center",
-        false,
-        Some([0.96, 0.95, 0.90, 1.0]),
-        None,
-        sink,
-    );
-    screen.widgets.push(ScreenWidget {
-        name: "prod_add_toggle".into(),
-        kind: "buttonType",
-        rect: (add_x, add_y, add_w, add_h),
-        quads: add_quads,
-        frames: add_frames,
-        frame: 0,
-        frame_dir_y: add_dir_y,
-        state: 0,
-        is_button: true,
-        always_transparent: false,
-        no_down_effect: false,
-        only_disable: false,
-        click_id: None,
-        tooltip: None,
-    });
-
-    // Scrollable production line rows.
-    let list_y = bar_y + bar_h + 10.0;
-    let list_h = (py + ph - pad - list_y).max(60.0);
-    let scissor = Some(rect_to_scissor((inner_x, list_y, inner_w, list_h), (vw, vh)));
-
-    if lines.is_empty() {
-        push_text_bmfont(
-            &mut screen,
-            ui,
-            &["hoi_18mbs", "hoi_16mbs"],
-            "No active military production lines. Click 'Add Military Line' to begin.",
-            (inner_x + 10.0, list_y + 18.0),
-            (inner_w - 20.0, 48.0),
-            "center",
-            "top",
-            true,
-            Some([0.74, 0.75, 0.78, 1.0]),
-            scissor,
-            sink,
-        );
+    if !ui.gui.windows.contains_key("countryproductionlineview") {
+        return build_production_fallback(lines, country_state, panel, (vw, vh));
     }
 
-    let row_h = 66.0;
-    let row_gap = 6.0;
-    let scroll = panel.scroll_y.max(0.0);
+    let econ = compute_country_economy(world, tag);
+    let used_mil: u32 = lines
+        .iter()
+        .map(|l| l.active_factories.max(l.requested_factories).max(0) as u32)
+        .sum();
+    let view_state = view_state_for_tag(world, tag);
+    let mut bindings = GuiBindings::default();
 
-    for (i, line) in lines.iter().enumerate() {
-        let ry = list_y + i as f32 * (row_h + row_gap) - scroll;
-        if ry + row_h < list_y || ry > list_y + list_h {
-            continue;
+    for glow in [
+        "infantry_button_glow",
+        "tank_button_glow",
+        "aircraft_button_glow",
+        "naval_button_glow",
+        "naval_repair_button_glow",
+        "tutorial_glow",
+        "tutorial_glow_2",
+    ] {
+        bindings.hidden.insert(glow.into());
+    }
+
+    // Bind real economy topbar stats.
+    bindings
+        .texts
+        .insert("operational_factories_value".into(), format!("{}/{}", used_mil, econ.total_mil));
+    bindings
+        .texts
+        .insert("operational_naval_factories_value".into(), format!("0/{}", econ.total_dock));
+    bindings
+        .texts
+        .insert("operational_naval_factories_repair_value".into(), "0/0".into());
+    bindings.texts.insert(
+        "production_output_value".into(),
+        format!("{:+.0}%", (econ.factory_output_mult - 1.0) * 100.0),
+    );
+    bindings
+        .texts
+        .insert("docyards_output_value".into(), "+0%".into());
+    bindings.texts.insert(
+        "efficiency_cap_value".into(),
+        format!("{:.0}%", econ.production_efficiency_cap * 100.0),
+    );
+    bindings.texts.insert(
+        "efficiency_growth_value".into(),
+        format!("{:+.2}%", econ.production_efficiency_growth * 100.0),
+    );
+    bindings
+        .texts
+        .insert("production_efficiency_loss_value".into(), "0%".into());
+    bindings
+        .texts
+        .insert("factory_bombing_defence_value".into(), "0%".into());
+
+    // Replace static placeholder "110" filter counts with live category counts.
+    let (mut eq_fac, mut arm_fac, mut air_fac) = (0u32, 0u32, 0u32);
+    for l in lines {
+        let f = l.active_factories.max(l.requested_factories).max(0) as u32;
+        if l.equipment.contains("tank") {
+            arm_fac += f;
+        } else if l.equipment.contains("fighter")
+            || l.equipment.contains("CAS")
+            || l.equipment.contains("bomber")
+        {
+            air_fac += f;
+        } else {
+            eq_fac += f;
         }
-        push_rect(
-            &mut screen,
-            (inner_x, ry),
-            (inner_w, row_h),
-            [0.14, 0.16, 0.19, 0.94],
-            scissor,
-            solid,
-        );
-        push_border(
-            &mut screen,
-            (inner_x, ry),
-            (inner_w, row_h),
-            1.0,
-            [0.34, 0.37, 0.42, 0.90],
-            scissor,
-            solid,
-        );
+    }
+    bindings
+        .texts
+        .insert("factories_used_equipment".into(), eq_fac.to_string());
+    bindings
+        .texts
+        .insert("factories_used_armor".into(), arm_fac.to_string());
+    bindings
+        .texts
+        .insert("factories_used_air".into(), air_fac.to_string());
+    for zero_badge in [
+        "factories_used_capital_ships",
+        "factories_used_screen_ships",
+        "factories_used_other_ships",
+        "factories_used_resources",
+        "factories_used_outdated",
+        "factories_used_stockpiling",
+        "factories_used_reinforcing",
+        "factories_used_upgrading",
+        "factories_used_refitting",
+    ] {
+        bindings.texts.insert(zero_badge.into(), "0".into());
+    }
 
+    // Wire add-line category buttons.
+    for btn in [
+        "infantry_button",
+        "tank_button",
+        "aircraft_button",
+        "naval_button",
+    ] {
+        bindings
+            .click_ids
+            .insert(btn.into(), "prod_add_toggle".into());
+    }
+
+    // Populate military production lines grid with real `production_military_line_entry`.
+    let has_fac_tpl = ui.gui.windows.contains_key("production_military_factory_item");
+    let mut row_entries = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        let mut eb = GuiBindings::default();
         let eq_name = localize_or_pretty(ui, &line.equipment);
-        let daily_out = if line.speed > 0.0 {
+        let category = equipment_category(&line.equipment);
+        let daily_output = if line.speed > 0.0 {
             line.speed
         } else {
             let cost = if line.cost > 0.0 { line.cost } else { 1.0 };
-            (line.active_factories.max(0) as f64 * BASE_FACTORY_SPEED_MIL * line.efficiency.max(0.0)) / cost
+            (line.active_factories.max(0) as f64 * BASE_FACTORY_SPEED_MIL * line.efficiency.max(0.0))
+                / cost
         };
-        let eff_ratio = line.efficiency.clamp(0.0, 1.0) as f32;
+        let factories = line.requested_factories.max(line.active_factories).max(0);
 
-        // Top row text: equipment name + daily output.
-        let controls_w = 136.0;
-        let text_w = (inner_w - controls_w - 18.0).max(80.0);
-        push_text_bmfont(
-            &mut screen,
-            ui,
-            &["hoi_18mbs", "hoi_16mbs"],
-            &eq_name,
-            (inner_x + 10.0, ry + 6.0),
-            (text_w, 22.0),
-            "left",
-            "center",
-            false,
-            Some([0.95, 0.94, 0.88, 1.0]),
-            scissor,
-            sink,
+        eb.texts.insert("name".into(), eq_name.clone());
+        eb.texts.insert("general_name".into(), category.to_string());
+        eb.texts
+            .insert("speed".into(), format!("{daily_output:.1}/day"));
+        eb.texts
+            .insert("factories_used_txt".into(), factories.to_string());
+        eb.texts.insert("priority".into(), (i + 1).to_string());
+        eb.sprites.insert(
+            "equipment_icon".into(),
+            resolve_equipment_sprite(ui, tag, &line.equipment),
         );
-        let output_str = format!("{daily_out:.2}/day  |  Eff: {:.0}%", eff_ratio * 100.0);
-        push_text_bmfont(
-            &mut screen,
-            ui,
-            &["hoi_16mbs", "hoi_18mbs"],
-            &output_str,
-            (inner_x + 10.0, ry + 26.0),
-            (text_w, 18.0),
-            "left",
-            "center",
-            false,
-            Some([0.76, 0.84, 0.72, 1.0]),
-            scissor,
-            sink,
+        eb.fills.insert(
+            "efficiency_progressbar".into(),
+            line.efficiency.clamp(0.0, 1.0) as f32,
+        );
+        eb.fills.insert(
+            "efficiency_progressbar_to_max".into(),
+            econ.production_efficiency_cap.clamp(0.0, 1.0),
+        );
+        eb.click_ids
+            .insert("factories_sub_1x".into(), format!("prod_dec:{i}"));
+        eb.click_ids
+            .insert("factories_add_1x".into(), format!("prod_inc:{i}"));
+        eb.click_ids
+            .insert("close_production_line".into(), format!("prod_del:{i}"));
+        eb.tooltips.insert(
+            "equipment_button".into(),
+            (
+                eq_name,
+                vec![
+                    format!("Output: {daily_output:.2}/day"),
+                    format!("Efficiency: {:.0}%", line.efficiency.clamp(0.0, 1.0) * 100.0),
+                    format!("Factories: {}/{}", line.active_factories, line.requested_factories),
+                ],
+            ),
         );
 
-        // Efficiency progress bar.
-        let bar_x = inner_x + 10.0;
-        let ebar_y = ry + 48.0;
-        let ebar_w = text_w.min(260.0);
-        let ebar_h = 10.0;
-        push_rect(&mut screen, (bar_x, ebar_y), (ebar_w, ebar_h), [0.06, 0.07, 0.09, 0.95], scissor, solid);
-        let fill_col = if eff_ratio >= 0.45 {
-            [0.32, 0.72, 0.34, 0.95]
-        } else {
-            [0.82, 0.66, 0.24, 0.95]
-        };
-        if eff_ratio > 0.0 {
-            push_rect(
-                &mut screen,
-                (bar_x + 1.0, ebar_y + 1.0),
-                ((ebar_w - 2.0) * eff_ratio, ebar_h - 2.0),
-                fill_col,
-                scissor,
-                solid,
-            );
+        for hidden in [
+            "outdated_equipment_overlay",
+            "creator_flag",
+            "sub_tech",
+            "carrier_fighter_icon",
+            "attach_manufacturer",
+            "change_manufacturer",
+            "btn_x5",
+            "btn_x10",
+            "factories_sub_5x",
+            "factories_sub_10x",
+            "factories_add_5x",
+            "factories_add_10x",
+            "has_mio_background",
+            "production_line_selected",
+            "prod_line_glow",
+            "equipment_designer",
+            "equipment_designer_can_upgrade",
+            "need_state_icon",
+            "total_need",
+            "convert",
+            "expand",
+        ] {
+            eb.hidden.insert(hidden.into());
         }
 
-        // Factory controls: [-] [count] [+] [X]
-        let btn_y = ry + 18.0;
-        let btn_h = 28.0;
-        let dec_x = inner_x + inner_w - 134.0;
-        let cnt_x = dec_x + 28.0;
-        let inc_x = cnt_x + 42.0;
-        let del_x = inc_x + 30.0;
-
-        push_action_button(
-            &mut screen,
-            ui,
-            &format!("prod_dec:{i}"),
-            "-",
-            (dec_x, btn_y),
-            (26.0, btn_h),
-            [0.24, 0.26, 0.30, 0.96],
-            scissor,
-            sink,
-            solid,
-        );
-        let fac_text = format!("{}/{}", line.active_factories, line.requested_factories);
-        push_text_bmfont(
-            &mut screen,
-            ui,
-            &["hoi_16mbs", "hoi_18mbs"],
-            &fac_text,
-            (cnt_x, btn_y),
-            (40.0, btn_h),
-            "center",
-            "center",
-            false,
-            Some([0.96, 0.92, 0.74, 1.0]),
-            scissor,
-            sink,
-        );
-        push_action_button(
-            &mut screen,
-            ui,
-            &format!("prod_inc:{i}"),
-            "+",
-            (inc_x, btn_y),
-            (26.0, btn_h),
-            [0.22, 0.30, 0.24, 0.96],
-            scissor,
-            sink,
-            solid,
-        );
-        push_action_button(
-            &mut screen,
-            ui,
-            &format!("prod_del:{i}"),
-            "X",
-            (del_x, btn_y),
-            (26.0, btn_h),
-            [0.42, 0.18, 0.18, 0.96],
-            scissor,
-            sink,
-            solid,
-        );
-    }
-
-    // Optional unlocked equipment picker side panel.
-    if panel.show_add_picker {
-        let picker_w = 276.0_f32.min((vw - 24.0).max(180.0));
-        let picker_x = (px + pw + 8.0).min((vw - picker_w - 8.0).max(8.0));
-        let picker_y = py + 44.0;
-        let unlocked = unlocked_equipment_list(country_state);
-        let item_h = 34.0;
-        let item_gap = 4.0;
-        let picker_h = (52.0 + unlocked.len() as f32 * (item_h + item_gap) + 12.0)
-            .min((vh - picker_y - 12.0).max(160.0));
-
-        let (p_quads, _, _) = push_sprite_or_fill(
-            &mut screen,
-            ui,
-            &["GFX_tiled_plain_bg"],
-            (picker_x, picker_y),
-            (picker_w, picker_h),
-            [0.12, 0.14, 0.17, 0.97],
-            None,
-            sink,
-            solid,
-        );
-        push_border(&mut screen, (picker_x, picker_y), (picker_w, picker_h), 1.5, [0.54, 0.56, 0.46, 0.95], None, solid);
-        screen.widgets.push(ScreenWidget {
-            name: "prod_add_picker".into(),
-            kind: "containerWindowType",
-            rect: (picker_x, picker_y, picker_w, picker_h),
-            quads: p_quads,
-            frames: 1,
-            frame: 0,
-            frame_dir_y: false,
-            state: 0,
-            is_button: false,
-            always_transparent: false,
-            no_down_effect: true,
-            only_disable: false,
-            click_id: None,
-            tooltip: None,
-        });
-
-        push_text_bmfont(
-            &mut screen,
-            ui,
-            &["hoi_20b", "hoi_18mbs"],
-            "Select Equipment",
-            (picker_x + 10.0, picker_y + 10.0),
-            (picker_w - 20.0, 26.0),
-            "left",
-            "center",
-            false,
-            Some([0.95, 0.90, 0.72, 1.0]),
-            None,
-            sink,
-        );
-
-        let p_clip = Some(rect_to_scissor(
-            (picker_x + 8.0, picker_y + 42.0, picker_w - 16.0, (picker_h - 50.0).max(24.0)),
-            (vw, vh),
-        ));
-        for (idx, (eq_id, fallback)) in unlocked.iter().enumerate() {
-            let iy = picker_y + 44.0 + idx as f32 * (item_h + item_gap);
-            if iy + item_h > picker_y + picker_h - 6.0 {
-                break;
+        if has_fac_tpl {
+            let active = line.active_factories.max(0) as usize;
+            let requested = factories as usize;
+            let mut fac_slots = Vec::with_capacity(15);
+            for slot in 0..15 {
+                let mut fb = GuiBindings::default();
+                fb.hidden.insert("icon_overlay".into());
+                if slot < active {
+                    fb.frames.insert("icon".into(), 0);
+                } else if slot < requested {
+                    fb.frames.insert("icon".into(), 1);
+                } else {
+                    fb.hidden.insert("icon".into());
+                }
+                fac_slots.push(GridEntrySpec {
+                    template: "production_military_factory_item".into(),
+                    pos_override: None,
+                    bindings: fb,
+                });
             }
-            let label = ui
-                .loc
-                .get(eq_id)
-                .map(str::to_string)
-                .unwrap_or_else(|| (*fallback).to_string());
-            push_action_button(
-                &mut screen,
-                ui,
-                &format!("prod_add:{eq_id}"),
-                &label,
-                (picker_x + 10.0, iy),
-                (picker_w - 20.0, item_h),
-                [0.19, 0.22, 0.26, 0.96],
-                p_clip,
-                sink,
-                solid,
-            );
+            eb.grid_items.insert("factories_grid".into(), fac_slots);
         }
+
+        row_entries.push(GridEntrySpec {
+            template: "production_military_line_entry".into(),
+            pos_override: None,
+            bindings: eb,
+        });
+    }
+    bindings
+        .scroll_offsets
+        .insert("item_grid".into(), (0.0, panel.scroll_y.max(0.0)));
+    bindings.grid_items.insert("item_grid".into(), row_entries);
+
+    let mut screen = match Screen::load_with_bindings(
+        ui,
+        "countryproductionlineview",
+        (0.0, 0.0, vw, vh),
+        &view_state,
+        &bindings,
+        sink,
+    ) {
+        Ok(s) => s,
+        Err(_) => return build_production_fallback(lines, country_state, panel, (vw, vh)),
+    };
+
+    if panel.show_add_picker && ui.gui.windows.contains_key("production_equipment_window_military") {
+        stamp_production_picker(
+            &mut screen,
+            ui,
+            tag,
+            country_state,
+            (vw, vh),
+            &view_state,
+            sink,
+        );
     }
 
     screen.dirty = true;
     screen
+}
+
+fn stamp_production_picker(
+    screen: &mut Screen,
+    ui: &Ui,
+    tag: &str,
+    country_state: Option<&cw_world::CountryState>,
+    viewport: (f32, f32),
+    view_state: &UiViewState,
+    sink: &mut impl TextureSink,
+) {
+    let (vw, vh) = viewport;
+    let unlocked = unlocked_equipment_list(country_state);
+    let mut pb = GuiBindings::default();
+    pb.click_ids
+        .insert("close".into(), "prod_add_toggle".into());
+    pb.texts.insert("available_MIOs".into(), "0".into());
+
+    let mut entries = Vec::with_capacity(unlocked.len());
+    for item in unlocked {
+        let mut eb = GuiBindings::default();
+        let name = ui
+            .loc
+            .get(item.id)
+            .map(str::to_string)
+            .unwrap_or_else(|| item.fallback_label.to_string());
+        eb.texts.insert("name".into(), name.clone());
+        eb.texts
+            .insert("general_name".into(), item.category.to_string());
+        eb.texts
+            .insert("production_cost".into(), format!("{:.1}", item.base_cost_ic));
+        eb.sprites.insert(
+            "equipment_icon".into(),
+            resolve_equipment_sprite(ui, tag, item.id),
+        );
+        eb.click_ids
+            .insert("equipment_button".into(), format!("prod_add:{}", item.id));
+        eb.tooltips.insert(
+            "equipment_button".into(),
+            (
+                name,
+                vec![
+                    format!("Category: {}", item.category),
+                    format!("Production Cost: {:.1} IC", item.base_cost_ic),
+                    "Click to add military production line".to_string(),
+                ],
+            ),
+        );
+        for hidden in [
+            "outdated_equipment_overlay",
+            "prod_line_glow",
+            "creator_flag",
+            "role_icon",
+            "missions",
+            "equipment_designer",
+            "equipment_designer_can_upgrade",
+            "sub_tech",
+            "carrier_fighter_icon",
+            "variant",
+            "obsolete",
+            "design_invalid",
+            "blueprint_icon",
+        ] {
+            eb.hidden.insert(hidden.into());
+        }
+        entries.push(GridEntrySpec {
+            template: "military_equipment_info_entry".into(),
+            pos_override: None,
+            bindings: eb,
+        });
+    }
+    pb.grid_items.insert("equipments_grid".into(), entries);
+
+    // Compensate for the template's own `show_position = { x=539 y=78 }` so the
+    // stamped picker lands cleanly at `(545, 78)` (or clamped inside narrow viewports).
+    let (tpl_x, tpl_y) = ui
+        .gui
+        .windows
+        .get("production_equipment_window_military")
+        .map(|w| {
+            let ((x, _), (y, _)) = w.position_raw();
+            (x as f32, y as f32)
+        })
+        .unwrap_or((0.0, 0.0));
+    let target_x = 545.0_f32.min((vw - 500.0).max(0.0));
+    let target_y = 78.0_f32.min((vh - 200.0).max(0.0));
+    let target_h = 700.0_f32.min((vh - target_y).max(160.0));
+    let parent_rect = (target_x - tpl_x, target_y - tpl_y, 500.0, target_h);
+    let scissor = Some([0, 0, vw.ceil() as u32, vh.ceil() as u32]);
+
+    screen.stamp_template(
+        ui,
+        "production_equipment_window_military",
+        parent_rect,
+        scissor,
+        view_state,
+        &pb,
+        sink,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -532,230 +611,114 @@ pub fn build_construction_screen(
     sink: &mut impl TextureSink,
 ) -> Screen {
     let (vw, vh) = (viewport.0.max(320.0), viewport.1.max(240.0));
-    let solid = solid_tex(sink);
-    let (mut screen, bounds) = load_or_build_shell(
-        ui,
-        "countryconstructionsview",
-        "CONSTRUCTION",
-        (vw, vh),
-        sink,
-        solid,
-    );
-
-    let (px, py, pw, ph) = bounds;
-    let pad = 14.0;
-    let inner_x = px + pad;
-    let inner_w = (pw - 2.0 * pad).max(160.0);
-
     let country_state = world.countries.get(tag).and_then(|c| c.state.as_ref());
     let queue = country_state
         .map(|s| s.construction_lines.as_slice())
         .unwrap_or(&[]);
 
-    let total_civ = count_country_buildings(world, tag, "industrial_complex");
-    let used_civ = ((queue.len() as i64) * 15).min(total_civ);
-    let avail_civ = (total_civ - used_civ).max(0);
+    if !ui.gui.windows.contains_key("countryconstructionsview") {
+        return build_construction_fallback(queue, (vw, vh));
+    }
 
-    // Civilian factory summary header.
-    let bar_y = py + 52.0;
-    let bar_h = 30.0;
-    push_rect(
-        &mut screen,
-        (inner_x, bar_y),
-        (inner_w, bar_h),
-        [0.09, 0.11, 0.13, 0.90],
-        None,
-        solid,
+    let econ = compute_country_economy(world, tag);
+    let view_state = view_state_for_tag(world, tag);
+    let mut bindings = GuiBindings::default();
+
+    for hidden in [
+        "tutorial_glow",
+        "temp",
+        "expand",
+        "possible_facility_constructions",
+        "factories_sub_5x",
+        "factories_sub_10x",
+        "factories_add_5x",
+        "factories_add_10x",
+    ] {
+        bindings.hidden.insert(hidden.into());
+    }
+
+    // Bind real economy stats.
+    bindings.texts.insert(
+        "available_factories_value".into(),
+        format!("{}/{}", econ.available_civ, econ.total_civ),
     );
-    let civ_summary = format!(
-        "Civilian Factories: {avail_civ} Available / {total_civ} Total  ({} Active Projects)",
-        queue.len()
+    bindings
+        .texts
+        .insert("local_factories_value".into(), econ.total_civ.to_string());
+    bindings
+        .texts
+        .insert("traded_factories_value".into(), "0".into());
+    bindings.texts.insert(
+        "construction_speed_value".into(),
+        format!("{:+.0}%", (econ.construction_speed_mult - 1.0) * 100.0),
     );
-    push_text_bmfont(
-        &mut screen,
-        ui,
-        &["hoi_18mbs", "hoi_16mbs", "hoi_20b"],
-        &civ_summary,
-        (inner_x + 8.0, bar_y + 2.0),
-        (inner_w - 16.0, bar_h - 4.0),
-        "left",
-        "center",
-        false,
-        Some([0.92, 0.90, 0.84, 1.0]),
-        None,
-        sink,
+    bindings
+        .texts
+        .insert("factories_used_txt".into(), "0".into());
+
+    // Populate the 3 real building palettes with `start_construction_entry`.
+    let make_palette = |items: &[(&str, &str, u32)]| -> Vec<GridEntrySpec> {
+        items
+            .iter()
+            .map(|&(kind, fallback, frame)| {
+                let mut eb = GuiBindings::default();
+                let label = ui.loc.get(kind).unwrap_or(fallback).to_string();
+                eb.frames
+                    .insert("start_construction_button".into(), frame);
+                eb.click_ids
+                    .insert("start_construction_button".into(), format!("const_pick:{kind}"));
+                eb.tooltips.insert(
+                    "start_construction_button".into(),
+                    (
+                        label,
+                        vec!["Click any owned state on the map to queue".into()],
+                    ),
+                );
+                if panel.selected_building.as_deref() != Some(kind) {
+                    eb.hidden.insert("start_construction_overlay".into());
+                }
+                GridEntrySpec {
+                    template: "start_construction_entry".into(),
+                    pos_override: None,
+                    bindings: eb,
+                }
+            })
+            .collect()
+    };
+
+    bindings
+        .grid_items
+        .insert("shared_item_grid".into(), make_palette(SHARED_BUILDINGS));
+    bindings.grid_items.insert(
+        "non_shared_item_grid".into(),
+        make_palette(NON_SHARED_BUILDINGS),
     );
+    bindings
+        .grid_items
+        .insert("province_item_grid".into(), make_palette(PROVINCE_BUILDINGS));
 
-    // Building selector palette (2 rows x 4 columns).
-    let pal_y = bar_y + bar_h + 10.0;
-    let cols = 4usize;
-    let gap = 6.0;
-    let cell_w = ((inner_w - (cols - 1) as f32 * gap) / cols as f32).max(60.0);
-    let cell_h = 38.0;
-
-    for (idx, &(b_id, fallback_label)) in BUILDING_PALETTE.iter().enumerate() {
-        let col = idx % cols;
-        let row = idx / cols;
-        let bx = inner_x + col as f32 * (cell_w + gap);
-        let by = pal_y + row as f32 * (cell_h + gap);
-        let selected = panel.selected_building.as_deref() == Some(b_id);
-
-        let bg_col = if selected {
-            [0.34, 0.30, 0.14, 0.98]
-        } else {
-            [0.17, 0.20, 0.24, 0.95]
-        };
-        let border_col = if selected {
-            [0.92, 0.78, 0.32, 1.0]
-        } else {
-            [0.36, 0.40, 0.46, 0.90]
-        };
-        let qi = push_rect(&mut screen, (bx, by), (cell_w, cell_h), bg_col, None, solid);
-        push_border(
-            &mut screen,
-            (bx, by),
-            (cell_w, cell_h),
-            if selected { 2.0 } else { 1.0 },
-            border_col,
-            None,
-            solid,
-        );
-        let label = ui.loc.get(b_id).unwrap_or(fallback_label);
-        push_text_bmfont(
-            &mut screen,
-            ui,
-            &["hoi_16mbs", "hoi_18mbs"],
-            label,
-            (bx + 4.0, by + 2.0),
-            (cell_w - 8.0, cell_h - 4.0),
-            "center",
-            "center",
-            true,
-            Some(if selected {
-                [1.0, 0.95, 0.72, 1.0]
-            } else {
-                [0.88, 0.89, 0.92, 1.0]
-            }),
-            None,
-            sink,
-        );
-        screen.widgets.push(ScreenWidget {
-            name: format!("const_pick:{b_id}"),
-            kind: "buttonType",
-            rect: (bx, by, cell_w, cell_h),
-            quads: vec![qi],
-            frames: 1,
-            frame: 0,
-            frame_dir_y: false,
-            state: 0,
-            is_button: true,
-            always_transparent: false,
-            no_down_effect: false,
-            only_disable: false,
-            click_id: None,
-            tooltip: None,
+    // Populate active construction queue: static consumer goods row + project rows.
+    let mut queue_entries = Vec::with_capacity(queue.len() + 1);
+    {
+        let mut cg = GuiBindings::default();
+        cg.texts
+            .insert("factories".into(), econ.consumer_goods_civ.to_string());
+        queue_entries.push(GridEntrySpec {
+            template: "static_consumer_goods_entry".into(),
+            pos_override: None,
+            bindings: cg,
         });
     }
 
-    // Placement hint strip.
-    let rows_used = BUILDING_PALETTE.len().div_ceil(cols);
-    let hint_y = pal_y + rows_used as f32 * (cell_h + gap) + 4.0;
-    let hint_h = 26.0;
-    let hint_active = panel.selected_building.is_some();
-    push_rect(
-        &mut screen,
-        (inner_x, hint_y),
-        (inner_w, hint_h),
-        if hint_active {
-            [0.24, 0.22, 0.11, 0.92]
-        } else {
-            [0.10, 0.12, 0.14, 0.85]
-        },
-        None,
-        solid,
-    );
-    let hint_text = if let Some(ref b) = panel.selected_building {
-        let bname = building_label(ui, b);
-        format!("Selected: {bname} — Click any owned state on the map to queue")
-    } else {
-        "Click any owned state on the map to queue".to_string()
-    };
-    push_text_bmfont(
-        &mut screen,
-        ui,
-        &["hoi_16mbs", "hoi_18mbs"],
-        &hint_text,
-        (inner_x + 8.0, hint_y + 2.0),
-        (inner_w - 16.0, hint_h - 4.0),
-        "left",
-        "center",
-        false,
-        Some(if hint_active {
-            [0.98, 0.90, 0.52, 1.0]
-        } else {
-            [0.72, 0.74, 0.78, 1.0]
-        }),
-        None,
-        sink,
-    );
-
-    // Scrollable construction queue.
-    let list_y = hint_y + hint_h + 10.0;
-    let list_h = (py + ph - pad - list_y).max(60.0);
-    let scissor = Some(rect_to_scissor((inner_x, list_y, inner_w, list_h), (vw, vh)));
-
-    if queue.is_empty() {
-        push_text_bmfont(
-            &mut screen,
-            ui,
-            &["hoi_18mbs", "hoi_16mbs"],
-            "No active construction projects.",
-            (inner_x + 10.0, list_y + 16.0),
-            (inner_w - 20.0, 32.0),
-            "center",
-            "top",
-            false,
-            Some([0.70, 0.72, 0.76, 1.0]),
-            scissor,
-            sink,
-        );
-    }
-
-    let row_h = 56.0;
-    let row_gap = 6.0;
-    let scroll = panel.scroll_y.max(0.0);
-
+    let mut remaining_civ = econ.available_civ;
     for (i, line) in queue.iter().enumerate() {
-        let ry = list_y + i as f32 * (row_h + row_gap) - scroll;
-        if ry + row_h < list_y || ry > list_y + list_h {
-            continue;
-        }
-        push_rect(
-            &mut screen,
-            (inner_x, ry),
-            (inner_w, row_h),
-            [0.14, 0.16, 0.19, 0.94],
-            scissor,
-            solid,
-        );
-        push_border(
-            &mut screen,
-            (inner_x, ry),
-            (inner_w, row_h),
-            1.0,
-            [0.34, 0.37, 0.42, 0.90],
-            scissor,
-            solid,
-        );
-
+        let assigned = remaining_civ.min(15);
+        remaining_civ = remaining_civ.saturating_sub(assigned);
         let state_name = world
             .states
             .get(&line.state)
             .map(|st| ui.loc.get(&st.name).unwrap_or(&st.name).to_string())
             .unwrap_or_else(|| format!("State {}", line.state));
-        let b_name = building_label(ui, &line.building);
-        let levels = line.level.max(1);
-        let title = format!("{state_name} — {b_name} (x{levels})");
         let ratio = if line.cost > 0.0 {
             (line.progress / line.cost).clamp(0.0, 1.0) as f32
         } else if line.instant_build {
@@ -763,69 +726,68 @@ pub fn build_construction_screen(
         } else {
             0.0
         };
-
-        let text_w = (inner_w - 54.0).max(80.0);
-        push_text_bmfont(
-            &mut screen,
-            ui,
-            &["hoi_18mbs", "hoi_16mbs"],
-            &title,
-            (inner_x + 10.0, ry + 6.0),
-            (text_w, 22.0),
-            "left",
-            "center",
-            false,
-            Some([0.94, 0.93, 0.88, 1.0]),
-            scissor,
-            sink,
-        );
-
-        // Progress bar + percentage.
-        let pbar_x = inner_x + 10.0;
-        let pbar_y = ry + 34.0;
-        let pbar_w = (text_w - 54.0).max(60.0);
-        let pbar_h = 12.0;
-        push_rect(&mut screen, (pbar_x, pbar_y), (pbar_w, pbar_h), [0.06, 0.07, 0.09, 0.95], scissor, solid);
-        if ratio > 0.0 {
-            push_rect(
-                &mut screen,
-                (pbar_x + 1.0, pbar_y + 1.0),
-                ((pbar_w - 2.0) * ratio, pbar_h - 2.0),
-                [0.26, 0.62, 0.84, 0.96],
-                scissor,
-                solid,
-            );
+        let mut eb = GuiBindings::default();
+        eb.texts.insert("location".into(), state_name);
+        eb.frames
+            .insert("picture".into(), building_icon_frame(&line.building));
+        eb.fills.insert("progress".into(), ratio);
+        eb.texts
+            .insert("queued".into(), line.level.max(1).to_string());
+        eb.texts.insert("factories".into(), assigned.to_string());
+        eb.click_ids
+            .insert("close_production_line".into(), format!("const_cancel:{i}"));
+        for hidden in [
+            "repair",
+            "scorched_icon",
+            "new_glow",
+            "ongoing_contruction_anim",
+            "overlay",
+            "relative_flag",
+        ] {
+            eb.hidden.insert(hidden.into());
         }
-        let pct_str = format!("{:.0}%", ratio * 100.0);
-        push_text_bmfont(
-            &mut screen,
-            ui,
-            &["hoi_16mbs", "hoi_18mbs"],
-            &pct_str,
-            (pbar_x + pbar_w + 6.0, pbar_y - 2.0),
-            (44.0, 16.0),
-            "right",
-            "center",
-            false,
-            Some([0.82, 0.88, 0.94, 1.0]),
-            scissor,
-            sink,
-        );
-
-        // Cancel button (`const_cancel:{i}`).
-        push_action_button(
-            &mut screen,
-            ui,
-            &format!("const_cancel:{i}"),
-            "X",
-            (inner_x + inner_w - 36.0, ry + 14.0),
-            (28.0, 28.0),
-            [0.42, 0.18, 0.18, 0.96],
-            scissor,
-            sink,
-            solid,
-        );
+        queue_entries.push(GridEntrySpec {
+            template: "production_building_line_entry".into(),
+            pos_override: None,
+            bindings: eb,
+        });
     }
+    bindings
+        .scroll_offsets
+        .insert("item_grid".into(), (0.0, panel.scroll_y.max(0.0)));
+    bindings
+        .grid_items
+        .insert("item_grid".into(), queue_entries);
+
+    let mut screen = match Screen::load_with_bindings(
+        ui,
+        "countryconstructionsview",
+        (0.0, 0.0, vw, vh),
+        &view_state,
+        &bindings,
+        sink,
+    ) {
+        Ok(s) => s,
+        Err(_) => return build_construction_fallback(queue, (vw, vh)),
+    };
+
+    // Clausewitz stacks `possible_shared_constructions` and `possible_province_constructions`
+    // dynamically below each populated 44px palette row (`y=50`/`y=100` in static `.gui` are
+    // pre-layout placeholders). Shift them downward so the 3 building sections never overlap.
+    shift_subtree_y(
+        &mut screen,
+        "possible_shared_constructions",
+        "possible_province_constructions",
+        56.0,
+        vh,
+    );
+    shift_subtree_y(
+        &mut screen,
+        "possible_province_constructions",
+        "minimize",
+        112.0,
+        vh,
+    );
 
     screen.dirty = true;
     screen
@@ -835,24 +797,133 @@ pub fn build_construction_screen(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn count_country_buildings(world: &cw_world::World, tag: &str, kind: &str) -> i64 {
-    world
-        .states
-        .values()
-        .filter(|st| st.owner.as_deref() == Some(tag))
-        .filter_map(|st| st.buildings.get(kind))
-        .sum()
+fn view_state_for_tag(world: &cw_world::World, tag: &str) -> UiViewState {
+    let mut st = UiViewState::default();
+    st.player_tag = tag.to_string();
+    if let Some(pol) = world
+        .countries
+        .get(tag)
+        .and_then(|c| c.state.as_ref())
+        .and_then(|s| s.politics.as_ref())
+    {
+        if !pol.ruling_party.is_empty() {
+            st.ruling_ideology = pol.ruling_party.clone();
+        }
+    }
+    st
+}
+
+/// Shift all widgets and quads belonging to `start_widget` (up to `end_widget`)
+/// downward by `dy` pixels, updating clip scissors within `[0, vh]`.
+fn shift_subtree_y(screen: &mut Screen, start_widget: &str, end_widget: &str, dy: f32, vh: f32) {
+    let Some(w_start) = screen.widgets.iter().position(|w| w.name == start_widget) else {
+        return;
+    };
+    let w_end = screen.widgets[w_start + 1..]
+        .iter()
+        .position(|w| w.name == end_widget)
+        .map(|rel| w_start + 1 + rel)
+        .unwrap_or(screen.widgets.len());
+
+    let q_start = screen.widgets[w_start..w_end]
+        .iter()
+        .find_map(|w| w.quads.first().copied());
+    let q_end = screen.widgets[w_end..]
+        .iter()
+        .find_map(|w| w.quads.first().copied())
+        .unwrap_or(screen.quads.len());
+
+    for w in &mut screen.widgets[w_start..w_end] {
+        w.rect.1 += dy;
+    }
+    if let Some(qs) = q_start {
+        let vh_u = vh.ceil().max(1.0) as u32;
+        let dy_u = dy.round().max(0.0) as u32;
+        for q in &mut screen.quads[qs..q_end] {
+            q.pos.1 += dy;
+            if let Some(ref mut sc) = q.scissor {
+                sc[1] = sc[1].saturating_add(dy_u).min(vh_u);
+                sc[3] = sc[3].min(vh_u.saturating_sub(sc[1]));
+            }
+        }
+    }
+}
+
+fn resolve_equipment_sprite(ui: &Ui, tag: &str, eq_id: &str) -> String {
+    let tag_u = tag.to_ascii_uppercase();
+    let candidates = [
+        format!("GFX_{tag_u}_{eq_id}_medium"),
+        format!("GFX_{eq_id}_medium"),
+    ];
+    for c in &candidates {
+        if ui.gfx.sprites.contains_key(c.as_str()) {
+            return c.clone();
+        }
+    }
+    if let Some(entry) = EQUIPMENT_CATALOG.iter().find(|e| e.id == eq_id) {
+        let tech_tag = format!("GFX_{tag_u}_{}_medium", entry.sprite_tech_key);
+        if ui.gfx.sprites.contains_key(tech_tag.as_str()) {
+            return tech_tag;
+        }
+        let tech_gen = format!("GFX_{}_medium", entry.sprite_tech_key);
+        if ui.gfx.sprites.contains_key(tech_gen.as_str()) {
+            return tech_gen;
+        }
+    }
+    for fallback in [
+        "GFX_infantry_equipment_1_medium",
+        "GFX_infantry_weapons_medium",
+        "GFX_technology_medium",
+    ] {
+        if ui.gfx.sprites.contains_key(fallback) {
+            return fallback.to_string();
+        }
+    }
+    "GFX_infantry_equipment_1_medium".to_string()
+}
+
+fn equipment_category(eq_id: &str) -> &'static str {
+    if let Some(e) = EQUIPMENT_CATALOG.iter().find(|e| e.id == eq_id) {
+        return e.category;
+    }
+    if eq_id.contains("tank") {
+        "Armor"
+    } else if eq_id.contains("fighter") || eq_id.contains("bomber") || eq_id.contains("CAS") {
+        "Aircraft"
+    } else if eq_id.contains("artillery") || eq_id.contains("anti_") {
+        "Artillery"
+    } else {
+        "Infantry Equipment"
+    }
+}
+
+/// 0-based `GFX_buildings_strip` frame index for a building id (verified from `00_buildings.txt`).
+fn building_icon_frame(kind: &str) -> u32 {
+    for list in [SHARED_BUILDINGS, NON_SHARED_BUILDINGS, PROVINCE_BUILDINGS] {
+        if let Some(&(_, _, frame)) = list.iter().find(|&&(id, _, _)| id == kind) {
+            return frame;
+        }
+    }
+    match kind {
+        "synthetic_refinery" => 9,
+        "rocket_site" => 11,
+        "nuclear_reactor" => 12,
+        "fuel_silo" => 13,
+        "supply_node" => 14,
+        "rail_way" => 15,
+        _ => 0,
+    }
 }
 
 fn unlocked_equipment_list(
     country_state: Option<&cw_world::CountryState>,
-) -> Vec<(&'static str, &'static str)> {
+) -> Vec<&'static EquipmentCatalogEntry> {
     let has_techs = country_state
         .map(|s| !s.technologies.is_empty())
         .unwrap_or(false);
     let mut out = Vec::new();
-    for &(eq_id, label, req_tech) in EQUIPMENT_CATALOG {
-        let unlocked = match (req_tech, country_state) {
+    for entry in EQUIPMENT_CATALOG {
+        let unlocked = match (entry.required_tech, country_state) {
             (None, _) => true,
             (Some(_), None) => true,
             (Some(tech), Some(st)) => {
@@ -860,35 +931,21 @@ fn unlocked_equipment_list(
             }
         };
         if unlocked {
-            out.push((eq_id, label));
+            out.push(entry);
         }
     }
     if out.is_empty() {
-        out.push(("infantry_equipment_1", "Infantry Equipment I"));
+        out.push(&EQUIPMENT_CATALOG[0]);
     }
     out
-}
-
-fn building_label(ui: &Ui, id: &str) -> String {
-    if let Some(loc) = ui.loc.get(id) {
-        return loc.to_string();
-    }
-    for &(bid, label) in BUILDING_PALETTE {
-        if bid == id {
-            return label.to_string();
-        }
-    }
-    pretty_id(id)
 }
 
 fn localize_or_pretty(ui: &Ui, key: &str) -> String {
     if let Some(loc) = ui.loc.get(key) {
         return loc.to_string();
     }
-    for &(eq_id, label, _) in EQUIPMENT_CATALOG {
-        if eq_id == key {
-            return label.to_string();
-        }
+    if let Some(e) = EQUIPMENT_CATALOG.iter().find(|e| e.id == key) {
+        return e.fallback_label.to_string();
     }
     pretty_id(key)
 }
@@ -916,474 +973,150 @@ fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn load_or_build_shell(
-    ui: &Ui,
-    window_name: &str,
-    title: &str,
-    viewport: (f32, f32),
-    sink: &mut impl TextureSink,
-    solid: TexId,
-) -> (Screen, (f32, f32, f32, f32)) {
-    let (vw, vh) = viewport;
-    let default_w = 548.0_f32.min((vw - 16.0).max(280.0));
-    let default_h = (vh - 88.0).clamp(320.0, 720.0);
-    let default_bounds = (0.0, 78.0_f32.min((vh - default_h).max(0.0)), default_w, default_h);
-
-    if ui.gui.windows.contains_key(window_name) {
-        let view_state = UiViewState::default();
-        if let Ok(screen) = Screen::load(ui, window_name, (0.0, 0.0, vw, vh), &view_state, sink) {
-            let bounds = screen
-                .widgets
-                .first()
-                .map(|w| w.rect)
-                .filter(|r| r.2 >= 240.0 && r.3 >= 200.0)
-                .unwrap_or(default_bounds);
-            return (screen, bounds);
-        }
+fn stub_widget(name: String, kind: &'static str, rect: (f32, f32, f32, f32), is_button: bool) -> ScreenWidget {
+    ScreenWidget {
+        name,
+        kind,
+        rect,
+        quads: Vec::new(),
+        frames: 1,
+        frame: 0,
+        frame_dir_y: false,
+        state: 0,
+        is_button,
+        always_transparent: false,
+        no_down_effect: !is_button,
+        only_disable: false,
+        click_id: None,
+        tooltip: None,
     }
+}
 
+/// Headless widget-only fallback used only in unit tests without `HOI4_DIR` (no `.gui` loaded).
+fn build_production_fallback(
+    lines: &[cw_world::runtime::ProductionLine],
+    country_state: Option<&cw_world::CountryState>,
+    panel: &ProductionPanelState,
+    viewport: (f32, f32),
+) -> Screen {
+    let (vw, vh) = viewport;
+    let pw = 548.0_f32.min((vw - 16.0).max(280.0));
+    let ph = (vh - 88.0).clamp(320.0, 720.0).min(vh);
+    let py = 78.0_f32.min((vh - ph).max(0.0));
     let mut screen = Screen {
         quads: Vec::new(),
         widgets: Vec::new(),
         text_quads: 0,
         dirty: true,
     };
-    let (px, py, pw, ph) = default_bounds;
-    let (bg_quads, _, _) = push_sprite_or_fill(
-        &mut screen,
-        ui,
-        &["GFX_tiled_plain_bg"],
-        (px, py),
-        (pw, ph),
-        [0.11, 0.13, 0.16, 0.96],
-        None,
-        sink,
-        solid,
-    );
-    push_border(&mut screen, (px, py), (pw, ph), 2.0, [0.42, 0.44, 0.48, 0.95], None, solid);
-    screen.widgets.push(ScreenWidget {
-        name: window_name.to_string(),
-        kind: "containerWindowType",
-        rect: default_bounds,
-        quads: bg_quads,
-        frames: 1,
-        frame: 0,
-        frame_dir_y: false,
-        state: 0,
-        is_button: false,
-        always_transparent: false,
-        no_down_effect: true,
-        only_disable: false,
-        click_id: None,
-        tooltip: None,
-    });
+    screen
+        .widgets
+        .push(stub_widget("countryproductionlineview".into(), "containerWindowType", (0.0, py, pw, ph), false));
+    screen
+        .widgets
+        .push(stub_widget("close_button".into(), "buttonType", (pw - 38.0, py + 9.0, 28.0, 28.0), true));
+    screen
+        .widgets
+        .push(stub_widget("prod_add_toggle".into(), "buttonType", (pw - 180.0, py + 55.0, 160.0, 28.0), true));
 
-    // Header bar + close button.
-    push_rect(&mut screen, (px + 2.0, py + 2.0), (pw - 4.0, 42.0), [0.07, 0.09, 0.11, 0.95], None, solid);
-    push_text_bmfont(
-        &mut screen,
-        ui,
-        &["hoi_24header", "hoi_20b", "hoi_18mbs"],
-        title,
-        (px + 14.0, py + 6.0),
-        (pw - 64.0, 34.0),
-        "left",
-        "center",
-        false,
-        Some([0.95, 0.91, 0.78, 1.0]),
-        None,
-        sink,
-    );
-    push_action_button(
-        &mut screen,
-        ui,
-        "close_button",
-        "X",
-        (px + pw - 38.0, py + 9.0),
-        (28.0, 28.0),
-        [0.44, 0.18, 0.18, 0.96],
-        None,
-        sink,
-        solid,
-    );
-
-    (screen, default_bounds)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_action_button(
-    screen: &mut Screen,
-    ui: &Ui,
-    name: &str,
-    label: &str,
-    pos: (f32, f32),
-    size: (f32, f32),
-    color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-    sink: &mut impl TextureSink,
-    solid: TexId,
-) {
-    let qi = push_rect(screen, pos, size, color, scissor, solid);
-    push_border(screen, pos, size, 1.0, [0.54, 0.56, 0.60, 0.90], scissor, solid);
-    push_text_bmfont(
-        screen,
-        ui,
-        &["hoi_16mbs", "hoi_18mbs"],
-        label,
-        (pos.0 + 2.0, pos.1 + 1.0),
-        ((size.0 - 4.0).max(4.0), (size.1 - 2.0).max(4.0)),
-        "center",
-        "center",
-        false,
-        Some([0.96, 0.95, 0.92, 1.0]),
-        scissor,
-        sink,
-    );
-    screen.widgets.push(ScreenWidget {
-        name: name.to_string(),
-        kind: "buttonType",
-        rect: (pos.0, pos.1, size.0, size.1),
-        quads: vec![qi],
-        frames: 1,
-        frame: 0,
-        frame_dir_y: false,
-        state: 0,
-        is_button: true,
-        always_transparent: false,
-        no_down_effect: false,
-        only_disable: false,
-        click_id: None,
-        tooltip: None,
-    });
-}
-
-fn solid_tex(sink: &mut impl TextureSink) -> TexId {
-    let key = TexKey::Sprite(SOLID_TEX_KEY.to_string());
-    if let Some((id, _, _)) = sink.get(&key) {
-        return id;
+    let list_y = py + 96.0;
+    let row_h = 66.0;
+    let scroll = panel.scroll_y.max(0.0);
+    for (i, _) in lines.iter().enumerate() {
+        let ry = list_y + i as f32 * (row_h + 6.0) - scroll;
+        if ry < list_y || ry + 46.0 > py + ph {
+            continue;
+        }
+        let dec_x = (pw - 148.0).max(16.0);
+        screen.widgets.push(stub_widget(format!("prod_dec:{i}"), "buttonType", (dec_x, ry + 18.0, 26.0, 28.0), true));
+        screen.widgets.push(stub_widget(format!("prod_inc:{i}"), "buttonType", (dec_x + 70.0, ry + 18.0, 26.0, 28.0), true));
+        screen.widgets.push(stub_widget(format!("prod_del:{i}"), "buttonType", (dec_x + 100.0, ry + 18.0, 26.0, 28.0), true));
     }
-    let rgba = Rgba {
-        width: 1,
-        height: 1,
-        data: vec![255, 255, 255, 255],
-    };
-    sink.upload(key, &rgba).0
-}
 
-fn push_rect(
-    screen: &mut Screen,
-    pos: (f32, f32),
-    size: (f32, f32),
-    color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-    tex: TexId,
-) -> usize {
-    let idx = screen.quads.len();
-    screen.quads.push(ScreenQuad {
-        pos,
-        size,
-        texture: tex,
-        uv: (0.0, 0.0, 1.0, 1.0),
-        color,
-        desat: 0.0,
-        scissor,
-    });
-    idx
-}
-
-fn push_border(
-    screen: &mut Screen,
-    pos: (f32, f32),
-    size: (f32, f32),
-    t: f32,
-    color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-    tex: TexId,
-) {
-    let (x, y) = pos;
-    let (w, h) = size;
-    push_rect(screen, (x, y), (w, t), color, scissor, tex);
-    push_rect(screen, (x, y + h - t), (w, t), color, scissor, tex);
-    push_rect(screen, (x, y + t), (t, (h - 2.0 * t).max(0.0)), color, scissor, tex);
-    push_rect(screen, (x + w - t, y + t), (t, (h - 2.0 * t).max(0.0)), color, scissor, tex);
-}
-
-fn rect_to_scissor(rect: (f32, f32, f32, f32), viewport: (f32, f32)) -> [u32; 4] {
-    let x0 = rect.0.max(0.0).min(viewport.0);
-    let y0 = rect.1.max(0.0).min(viewport.1);
-    let x1 = (rect.0 + rect.2).max(x0).min(viewport.0);
-    let y1 = (rect.1 + rect.3).max(y0).min(viewport.1);
-    [
-        x0.floor() as u32,
-        y0.floor() as u32,
-        (x1 - x0).ceil().max(1.0) as u32,
-        (y1 - y0).ceil().max(1.0) as u32,
-    ]
-}
-
-fn resolve_sprite<'a>(
-    ui: &'a Ui,
-    sprite_name: &str,
-    sink: &mut impl TextureSink,
-) -> Option<((TexId, u32, u32), &'a SpriteDef)> {
-    let def = ui.gfx.sprites.get(sprite_name)?;
-    let rel = def.texture().or_else(|| def.texture_file1())?;
-    let path = normalize_tex_path(&ui.game_dir, rel)?;
-    let key = TexKey::Sprite(path.to_string_lossy().into_owned());
-    let tex = if let Some(hit) = sink.get(&key) {
-        hit
-    } else {
-        let rgba = decode_image_file(&path)?;
-        sink.upload(key, &rgba)
-    };
-    Some((tex, def))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_sprite_or_fill(
-    screen: &mut Screen,
-    ui: &Ui,
-    candidates: &[&str],
-    pos: (f32, f32),
-    size: (f32, f32),
-    fallback_color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-    sink: &mut impl TextureSink,
-    solid: TexId,
-) -> (Vec<usize>, u32, bool) {
-    for &name in candidates {
-        if let Some(((tex_id, tw, th), def)) = resolve_sprite(ui, name, sink) {
-            let frames = def.no_of_frames().max(1);
-            let dir_y = def.frame_dir_y();
-            let mut quads = Vec::new();
-            if def.kind == SpriteKind::CorneredTileSprite {
-                push_nine_slice(screen, pos, size, (tex_id, tw, th), def, scissor, &mut quads);
-            } else {
-                let uv = if frames > 1 {
-                    let step = 1.0 / frames as f32;
-                    if dir_y { (0.0, 0.0, 1.0, step) } else { (0.0, 0.0, step, 1.0) }
-                } else {
-                    (0.0, 0.0, 1.0, 1.0)
-                };
-                quads.push(screen.quads.len());
-                screen.quads.push(ScreenQuad {
-                    pos,
-                    size,
-                    texture: tex_id,
-                    uv,
-                    color: [1.0; 4],
-                    desat: 0.0,
-                    scissor,
-                });
+    if panel.show_add_picker {
+        let picker_w = 276.0_f32.min((vw - 24.0).max(180.0));
+        let picker_x = (pw + 8.0).min((vw - picker_w - 8.0).max(8.0));
+        let picker_y = py + 44.0;
+        let picker_h = (vh - picker_y - 12.0).max(120.0);
+        screen
+            .widgets
+            .push(stub_widget("prod_add_picker".into(), "containerWindowType", (picker_x, picker_y, picker_w, picker_h), false));
+        for (idx, item) in unlocked_equipment_list(country_state).iter().enumerate() {
+            let iy = picker_y + 44.0 + idx as f32 * 38.0;
+            if iy + 34.0 > picker_y + picker_h {
+                break;
             }
-            return (quads, frames, dir_y);
+            screen.widgets.push(stub_widget(
+                format!("prod_add:{}", item.id),
+                "buttonType",
+                (picker_x + 10.0, iy, picker_w - 20.0, 34.0),
+                true,
+            ));
         }
     }
-    let qi = push_rect(screen, pos, size, fallback_color, scissor, solid);
-    (vec![qi], 1, false)
+    screen
 }
 
-fn push_nine_slice(
-    screen: &mut Screen,
-    pos: (f32, f32),
-    size: (f32, f32),
-    tex: (TexId, u32, u32),
-    def: &SpriteDef,
-    scissor: Option<[u32; 4]>,
-    out: &mut Vec<usize>,
-) {
-    let (tex_id, tw_u, th_u) = tex;
-    let (tw, th) = (tw_u as f32, th_u as f32);
-    let (x, y) = pos;
-    let (w, h) = size;
-    if tw <= 0.0 || th <= 0.0 || w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    let (rbw, rbh) = def.border_size().unwrap_or((tw * 0.25, th * 0.25));
-    let bw = rbw.max(0.0).min(tw * 0.5).min(w * 0.5);
-    let bh = rbh.max(0.0).min(th * 0.5).min(h * 0.5);
-    let (ub, vb) = (bw / tw, bh / th);
-    let (ur, vb_bot) = ((tw - bw) / tw, (th - bh) / th);
-    let mut emit = |qx: f32, qy: f32, qw: f32, qh: f32, uv: (f32, f32, f32, f32)| {
-        if qw > 0.0 && qh > 0.0 {
-            out.push(screen.quads.len());
-            screen.quads.push(ScreenQuad {
-                pos: (qx, qy),
-                size: (qw, qh),
-                texture: tex_id,
-                uv,
-                color: [1.0; 4],
-                desat: 0.0,
-                scissor,
-            });
-        }
+/// Headless widget-only fallback used only in unit tests without `HOI4_DIR` (no `.gui` loaded).
+fn build_construction_fallback(
+    queue: &[cw_world::ConstructionLine],
+    viewport: (f32, f32),
+) -> Screen {
+    let (vw, vh) = viewport;
+    let pw = 548.0_f32.min((vw - 16.0).max(280.0));
+    let ph = (vh - 88.0).clamp(320.0, 720.0).min(vh);
+    let py = 78.0_f32.min((vh - ph).max(0.0));
+    let mut screen = Screen {
+        quads: Vec::new(),
+        widgets: Vec::new(),
+        text_quads: 0,
+        dirty: true,
     };
-    let iw = (w - 2.0 * bw).max(0.0);
-    let ih = (h - 2.0 * bh).max(0.0);
-    emit(x, y, bw, bh, (0.0, 0.0, ub, vb));
-    emit(x + w - bw, y, bw, bh, (ur, 0.0, 1.0, vb));
-    emit(x, y + h - bh, bw, bh, (0.0, vb_bot, ub, 1.0));
-    emit(x + w - bw, y + h - bh, bw, bh, (ur, vb_bot, 1.0, 1.0));
-    emit(x + bw, y, iw, bh, (ub, 0.0, ur, vb));
-    emit(x + bw, y + h - bh, iw, bh, (ub, vb_bot, ur, 1.0));
-    emit(x, y + bh, bw, ih, (0.0, vb, ub, vb_bot));
-    emit(x + w - bw, y + bh, bw, ih, (ur, vb, 1.0, vb_bot));
-    emit(x + bw, y + bh, iw, ih, (ub, vb, ur, vb_bot));
-}
+    screen
+        .widgets
+        .push(stub_widget("countryconstructionsview".into(), "containerWindowType", (0.0, py, pw, ph), false));
+    screen
+        .widgets
+        .push(stub_widget("close_button".into(), "buttonType", (pw - 38.0, py + 9.0, 28.0, 28.0), true));
 
-#[allow(clippy::too_many_arguments)]
-fn push_text_bmfont(
-    screen: &mut Screen,
-    ui: &Ui,
-    font_candidates: &[&str],
-    text: &str,
-    pos: (f32, f32),
-    size: (f32, f32),
-    halign: &str,
-    valign: &str,
-    word_wrap: bool,
-    color_override: Option<[f32; 4]>,
-    scissor: Option<[u32; 4]>,
-    sink: &mut impl TextureSink,
-) {
-    if text.is_empty() || size.0 <= 0.0 || size.1 <= 0.0 {
-        return;
-    }
-    let Some((font_name, loaded)) = font_candidates
+    let all_buildings = SHARED_BUILDINGS
         .iter()
-        .find_map(|&n| ui.load_font_uploaded(n, sink).map(|f| (n, f)))
-    else {
-        return;
-    };
-    let font = &loaded.font;
-    let palette = ui.fonts.palette_for(font_name);
-    let base = color_override.unwrap_or([
-        font.color[0] as f32 / 255.0,
-        font.color[1] as f32 / 255.0,
-        font.color[2] as f32 / 255.0,
-        font.color[3] as f32 / 255.0,
-    ]);
-    let lh = font.line_height().max(1) as f32;
-    let lookup = |ch: char| -> Option<(usize, &cw_ui::fnt::Glyph)> {
-        let code = ch as u32;
-        font.sources
-            .iter()
-            .enumerate()
-            .find_map(|(si, src)| src.glyph(code).map(|g| (si, g)))
-    };
-    let space_adv = lookup(' ')
-        .map(|(_, g)| g.xadvance as f32)
-        .unwrap_or((lh / 3.0).max(1.0));
-
-    let mut lines: Vec<Vec<(char, [f32; 4], usize, f32)>> = Vec::new();
-    let mut cur: Vec<(char, [f32; 4], usize, f32)> = Vec::new();
-    let mut cur_w = 0.0f32;
-    let mut word: Vec<(char, [f32; 4], usize, f32)> = Vec::new();
-    let mut word_w = 0.0f32;
-
-    let flush = |lines: &mut Vec<Vec<(char, [f32; 4], usize, f32)>>,
-                 cur: &mut Vec<(char, [f32; 4], usize, f32)>,
-                 cur_w: &mut f32,
-                 word: &mut Vec<(char, [f32; 4], usize, f32)>,
-                 word_w: &mut f32| {
-        if word.is_empty() {
-            return;
-        }
-        if word_wrap && !cur.is_empty() && (*cur_w + *word_w) > size.0 {
-            lines.push(std::mem::take(cur));
-            *cur_w = 0.0;
-        }
-        cur.append(word);
-        *cur_w += *word_w;
-        *word_w = 0.0;
-    };
-
-    for run in styled_runs(text) {
-        let col = run
-            .color
-            .and_then(|k| palette.get(&k))
-            .map(|rgb| [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, base[3]])
-            .unwrap_or(base);
-        for ch in run.text.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            if ch == '\n' {
-                flush(&mut lines, &mut cur, &mut cur_w, &mut word, &mut word_w);
-                lines.push(std::mem::take(&mut cur));
-                cur_w = 0.0;
-            } else if ch == ' ' {
-                flush(&mut lines, &mut cur, &mut cur_w, &mut word, &mut word_w);
-                let (si, adv) = lookup(' ').map(|(s, g)| (s, g.xadvance as f32)).unwrap_or((usize::MAX, space_adv));
-                cur.push((' ', col, si, adv));
-                cur_w += adv;
-            } else {
-                let (si, adv) = lookup(ch).map(|(s, g)| (s, g.xadvance as f32)).unwrap_or((usize::MAX, space_adv));
-                word.push((ch, col, si, adv));
-                word_w += adv;
-            }
+        .chain(NON_SHARED_BUILDINGS.iter())
+        .chain(PROVINCE_BUILDINGS.iter());
+    let cols = 4usize;
+    let inner_x = 14.0;
+    let inner_w = (pw - 28.0).max(160.0);
+    let cell_w = ((inner_w - (cols - 1) as f32 * 6.0) / cols as f32).max(40.0);
+    let cell_h = 34.0;
+    for (idx, &(b_id, _, _)) in all_buildings.enumerate() {
+        let bx = inner_x + (idx % cols) as f32 * (cell_w + 6.0);
+        let by = py + 52.0 + (idx / cols) as f32 * (cell_h + 6.0);
+        if by + cell_h <= py + ph {
+            screen
+                .widgets
+                .push(stub_widget(format!("const_pick:{b_id}"), "buttonType", (bx, by, cell_w, cell_h), true));
         }
     }
-    flush(&mut lines, &mut cur, &mut cur_w, &mut word, &mut word_w);
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
-
-    let max_lines = ((size.1 / lh).floor() as usize).max(1);
-    lines.truncate(max_lines);
-    let total_h = lines.len() as f32 * lh;
-    let y_off = match valign {
-        "center" => ((size.1 - total_h) * 0.5).max(0.0),
-        "bottom" => (size.1 - total_h).max(0.0),
-        _ => 0.0,
-    };
-
-    for (li, line) in lines.iter().enumerate() {
-        let trimmed = line.iter().rposition(|(c, _, _, _)| *c != ' ').map(|i| i + 1).unwrap_or(0);
-        let lw: f32 = line[..trimmed].iter().map(|(_, _, _, a)| *a).sum();
-        let mut pen = match halign {
-            "center" => pos.0 + (size.0 - lw).max(0.0) * 0.5,
-            "right" => pos.0 + (size.0 - lw).max(0.0),
-            _ => pos.0,
-        };
-        let ly = pos.1 + y_off + li as f32 * lh;
-        for &(ch, col, si, adv) in &line[..trimmed] {
-            if si != usize::MAX {
-                if let Some(g) = font.sources[si].glyph(ch as u32) {
-                    if g.w > 0 && g.h > 0 {
-                        if let Some(&(tex_id, pw_u, ph_u)) =
-                            loaded.page_tex.get(si).and_then(|sp| sp.get(g.page as usize))
-                        {
-                            let (pw, ph) = (pw_u as f32, ph_u as f32);
-                            screen.quads.push(ScreenQuad {
-                                pos: (pen + g.xoffset as f32, ly + g.yoffset as f32),
-                                size: (g.w as f32, g.h as f32),
-                                texture: tex_id,
-                                uv: (
-                                    g.x as f32 / pw,
-                                    g.y as f32 / ph,
-                                    (g.x + g.w) as f32 / pw,
-                                    (g.y + g.h) as f32 / ph,
-                                ),
-                                color: col,
-                                desat: 0.0,
-                                scissor,
-                            });
-                            screen.text_quads += 1;
-                        }
-                    }
-                }
-            }
-            pen += adv;
+    let list_y = py + 180.0;
+    for (i, _) in queue.iter().enumerate() {
+        let ry = list_y + i as f32 * 44.0;
+        if ry + 28.0 > py + ph {
+            break;
         }
+        screen
+            .widgets
+            .push(stub_widget(format!("const_cancel:{i}"), "buttonType", (pw - 44.0, ry + 6.0, 28.0, 28.0), true));
     }
+    screen
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screens::{TexId, TexKey};
+    use cw_ui::Rgba;
     use cw_world::runtime::ProductionLine;
-    use cw_world::{Country, CountryState, State, World};
+    use cw_world::{ConstructionLine, Country, CountryState, State, World};
     use std::collections::{BTreeMap, HashMap};
     use std::path::Path;
 
@@ -1417,6 +1150,7 @@ mod tests {
         let mut buildings = BTreeMap::new();
         buildings.insert("industrial_complex".into(), 12);
         buildings.insert("arms_factory".into(), 8);
+        buildings.insert("dockyard".into(), 4);
         world.states.insert(
             64,
             State {
@@ -1437,6 +1171,15 @@ mod tests {
             speed: 14.5,
             cost: 0.5,
         });
+        cs.construction_lines.push(ConstructionLine {
+            building: "arms_factory".into(),
+            state: 64,
+            level: 1,
+            progress: 1800.0,
+            speed: 60.0,
+            cost: 7200.0,
+            instant_build: false,
+        });
         cs.technologies.insert("tech_support".into(), 1);
         world.countries.insert(
             "GER".into(),
@@ -1453,17 +1196,32 @@ mod tests {
     #[test]
     fn production_click_routing_and_picker_toggle() {
         let mut st = ProductionPanelState::default();
-        assert_eq!(handle_production_click("prod_inc:0", &mut st), ProductionAction::ChangeFactories { line: 0, delta: 1 });
-        assert_eq!(handle_production_click("prod_dec:2", &mut st), ProductionAction::ChangeFactories { line: 2, delta: -1 });
-        assert_eq!(handle_production_click("prod_del:1", &mut st), ProductionAction::RemoveLine(1));
-        assert_eq!(handle_production_click("prod_add_toggle", &mut st), ProductionAction::ToggleAddPicker);
+        assert_eq!(
+            handle_production_click("prod_inc:0", &mut st),
+            ProductionAction::ChangeFactories { line: 0, delta: 1 }
+        );
+        assert_eq!(
+            handle_production_click("prod_dec:2", &mut st),
+            ProductionAction::ChangeFactories { line: 2, delta: -1 }
+        );
+        assert_eq!(
+            handle_production_click("prod_del:1", &mut st),
+            ProductionAction::RemoveLine(1)
+        );
+        assert_eq!(
+            handle_production_click("prod_add_toggle", &mut st),
+            ProductionAction::ToggleAddPicker
+        );
         assert!(st.show_add_picker);
         assert_eq!(
             handle_production_click("prod_add:infantry_equipment_1", &mut st),
             ProductionAction::AddLine("infantry_equipment_1".into())
         );
         assert!(!st.show_add_picker);
-        assert_eq!(handle_production_click("close_button", &mut st), ProductionAction::Close);
+        assert_eq!(
+            handle_production_click("close_button", &mut st),
+            ProductionAction::Close
+        );
     }
 
     #[test]
@@ -1471,11 +1229,25 @@ mod tests {
         let ui = empty_ui();
         let world = sample_world();
         let mut sink = MockSink::default();
-        let panel = ProductionPanelState { scroll_y: 0.0, show_add_picker: true };
+        let panel = ProductionPanelState {
+            scroll_y: 0.0,
+            show_add_picker: true,
+        };
         let screen = build_production_screen(&ui, &world, "GER", &panel, (1280.0, 720.0), &mut sink);
 
-        for name in ["prod_add_toggle", "prod_dec:0", "prod_inc:0", "prod_del:0", "prod_add:infantry_equipment_1", "prod_add:support_equipment_1"] {
-            let w = screen.widgets.iter().find(|w| w.name == name).unwrap_or_else(|| panic!("missing {name}"));
+        for name in [
+            "prod_add_toggle",
+            "prod_dec:0",
+            "prod_inc:0",
+            "prod_del:0",
+            "prod_add:infantry_equipment_1",
+            "prod_add:support_equipment_1",
+        ] {
+            let w = screen
+                .widgets
+                .iter()
+                .find(|w| w.action_key() == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
             assert!(w.is_button);
             assert!(w.rect.0 >= 0.0 && w.rect.0 + w.rect.2 <= 1280.0);
             assert!(w.rect.1 >= 0.0 && w.rect.1 + w.rect.3 <= 720.0);
@@ -1490,8 +1262,14 @@ mod tests {
             ConstructionAction::SelectBuilding("arms_factory".into())
         );
         assert_eq!(st.selected_building.as_deref(), Some("arms_factory"));
-        assert_eq!(handle_construction_click("const_cancel:0", &mut st), ConstructionAction::CancelProject(0));
-        assert_eq!(handle_construction_click("close_button", &mut st), ConstructionAction::Close);
+        assert_eq!(
+            handle_construction_click("const_cancel:0", &mut st),
+            ConstructionAction::CancelProject(0)
+        );
+        assert_eq!(
+            handle_construction_click("close_button", &mut st),
+            ConstructionAction::Close
+        );
         assert_eq!(st.selected_building, None);
 
         let ui = empty_ui();
@@ -1499,13 +1277,23 @@ mod tests {
         let mut sink = MockSink::default();
         st.selected_building = Some("industrial_complex".into());
         let screen = build_construction_screen(&ui, &world, "GER", &st, (1280.0, 720.0), &mut sink);
-        for &(b_id, _) in BUILDING_PALETTE {
+        for &(b_id, _, _) in SHARED_BUILDINGS
+            .iter()
+            .chain(NON_SHARED_BUILDINGS.iter())
+            .chain(PROVINCE_BUILDINGS.iter())
+        {
             let name = format!("const_pick:{b_id}");
-            let w = screen.widgets.iter().find(|w| w.name == name).expect("palette button");
+            let w = screen
+                .widgets
+                .iter()
+                .find(|w| w.action_key() == name)
+                .unwrap_or_else(|| panic!("missing palette button {name}"));
             assert!(w.is_button);
             assert!(w.rect.0 >= 0.0 && w.rect.0 + w.rect.2 <= 1280.0);
-            let hit = screen.button_at(w.rect.0 + 4.0, w.rect.1 + 4.0).expect("hit palette");
-            assert_eq!(screen.widgets[hit].name, name);
+            let hit = screen
+                .button_at(w.rect.0 + 4.0, w.rect.1 + 4.0)
+                .expect("hit palette");
+            assert_eq!(screen.widgets[hit].action_key(), name);
         }
     }
 
@@ -1518,29 +1306,238 @@ mod tests {
             &ui,
             &world,
             "GER",
-            &ProductionPanelState { scroll_y: 0.0, show_add_picker: true },
+            &ProductionPanelState {
+                scroll_y: 0.0,
+                show_add_picker: true,
+            },
             (640.0, 480.0),
             &mut sink,
         );
         for w in &prod.widgets {
-            assert!(w.rect.0 >= 0.0 && w.rect.0 + w.rect.2 <= 640.5, "widget {} out of X: {:?}", w.name, w.rect);
-            assert!(w.rect.1 >= 0.0 && w.rect.1 + w.rect.3 <= 480.5, "widget {} out of Y: {:?}", w.name, w.rect);
+            assert!(
+                w.rect.0 >= 0.0 && w.rect.0 + w.rect.2 <= 640.5,
+                "widget {} out of X: {:?}",
+                w.name,
+                w.rect
+            );
+            assert!(
+                w.rect.1 >= 0.0 && w.rect.1 + w.rect.3 <= 480.5,
+                "widget {} out of Y: {:?}",
+                w.name,
+                w.rect
+            );
         }
         let cons = build_construction_screen(
             &ui,
             &world,
             "GER",
-            &ConstructionPanelState { selected_building: Some("bunker".into()), scroll_y: 0.0 },
+            &ConstructionPanelState {
+                selected_building: Some("bunker".into()),
+                scroll_y: 0.0,
+            },
             (640.0, 480.0),
             &mut sink,
         );
         for w in &cons.widgets {
-            assert!(w.rect.0 >= 0.0 && w.rect.0 + w.rect.2 <= 640.5, "widget {} out of X: {:?}", w.name, w.rect);
-            assert!(w.rect.1 >= 0.0 && w.rect.1 + w.rect.3 <= 480.5, "widget {} out of Y: {:?}", w.name, w.rect);
+            assert!(
+                w.rect.0 >= 0.0 && w.rect.0 + w.rect.2 <= 640.5,
+                "widget {} out of X: {:?}",
+                w.name,
+                w.rect
+            );
+            assert!(
+                w.rect.1 >= 0.0 && w.rect.1 + w.rect.3 <= 480.5,
+                "widget {} out of Y: {:?}",
+                w.name,
+                w.rect
+            );
+        }
+    }
+
+    #[test]
+    fn real_hoi4_economy_panels_use_authentic_gui_templates() {
+        let Ok(game_dir) = std::env::var("HOI4_DIR") else {
+            return;
+        };
+        let root = Path::new(&game_dir);
+        if !root.join("interface/countryproductionlineview.gui").is_file() {
+            return;
+        }
+        let ui = Ui::load(root).expect("load real HOI4 UI");
+        let world = sample_world();
+        let mut sink = MockSink::default();
+
+        // 1. Production panel with active line + equipment picker open.
+        let prod_state = ProductionPanelState {
+            scroll_y: 0.0,
+            show_add_picker: true,
+        };
+        let prod = build_production_screen(
+            &ui,
+            &world,
+            "GER",
+            &prod_state,
+            (1280.0, 720.0),
+            &mut sink,
+        );
+        assert!(prod.quads.len() > 20, "expected real .gui quads");
+        assert!(prod.text_quads > 20, "expected real BMFont text quads");
+        for tmpl in [
+            "countryproductionlineview",
+            "production_military_line_entry",
+            "production_equipment_window_military",
+            "military_equipment_info_entry",
+        ] {
+            assert!(
+                prod.widgets.iter().any(|w| w.name == tmpl),
+                "missing real template widget {tmpl}"
+            );
+        }
+        for glow in [
+            "infantry_button_glow",
+            "tank_button_glow",
+            "aircraft_button_glow",
+            "naval_button_glow",
+            "tutorial_glow",
+            "tutorial_glow_2",
+            "outdated_equipment_overlay",
+            "factories_sub_5x",
+            "factories_add_10x",
+        ] {
+            assert!(
+                !prod.widgets.iter().any(|w| w.name == glow),
+                "glow/overlay {glow} should be hidden"
+            );
+        }
+        for key in [
+            "prod_add_toggle",
+            "prod_dec:0",
+            "prod_inc:0",
+            "prod_del:0",
+            "prod_add:infantry_equipment_1",
+            "prod_add:support_equipment_1",
+            "close_button",
+        ] {
+            let w = prod
+                .widgets
+                .iter()
+                .find(|w| w.action_key() == key)
+                .unwrap_or_else(|| panic!("missing production action_key {key}"));
+            assert!(w.is_button, "{key} should be clickable");
+            assert!(w.rect.2 > 0.0 && w.rect.3 > 0.0, "{key} has zero rect");
+            let cx = w.rect.0 + w.rect.2 * 0.5;
+            let cy = w.rect.1 + w.rect.3 * 0.5;
+            let hit = prod
+                .button_at(cx, cy)
+                .unwrap_or_else(|| panic!("button_at missed production {key} at ({cx}, {cy})"));
+            assert_eq!(
+                prod.widgets[hit].action_key(),
+                key,
+                "wrong production button hit for {key} at ({cx}, {cy})"
+            );
+        }
+        // Picker close button routes to prod_add_toggle (not Panel Close).
+        let picker_close = prod
+            .widgets
+            .iter()
+            .find(|w| w.name == "close")
+            .expect("picker close button");
+        assert_eq!(picker_close.action_key(), "prod_add_toggle");
+
+        // 2. Construction panel with selected building + active queue item.
+        let cons_state = ConstructionPanelState {
+            selected_building: Some("arms_factory".into()),
+            scroll_y: 0.0,
+        };
+        let cons = build_construction_screen(
+            &ui,
+            &world,
+            "GER",
+            &cons_state,
+            (1280.0, 720.0),
+            &mut sink,
+        );
+        assert!(cons.quads.len() > 20, "expected real construction .gui quads");
+        assert!(cons.text_quads > 10, "expected real construction BMFont text quads");
+        for tmpl in [
+            "countryconstructionsview",
+            "start_construction_entry",
+            "static_consumer_goods_entry",
+            "production_building_line_entry",
+        ] {
+            assert!(
+                cons.widgets.iter().any(|w| w.name == tmpl),
+                "missing real construction template {tmpl}"
+            );
+        }
+        for hidden in [
+            "tutorial_glow",
+            "temp",
+            "repair",
+            "scorched_icon",
+            "new_glow",
+            "ongoing_contruction_anim",
+        ] {
+            assert!(
+                !cons.widgets.iter().any(|w| w.name == hidden),
+                "construction widget {hidden} should be hidden"
+            );
+        }
+        // Only the selected building keeps `start_construction_overlay` visible.
+        let overlays = cons
+            .widgets
+            .iter()
+            .filter(|w| w.name == "start_construction_overlay")
+            .count();
+        assert_eq!(overlays, 1, "expected exactly 1 selected building overlay");
+
+        // Every palette building button must be hit-testable (non-overlapping sections).
+        for &(b_id, _, expected_frame) in SHARED_BUILDINGS
+            .iter()
+            .chain(NON_SHARED_BUILDINGS.iter())
+            .chain(PROVINCE_BUILDINGS.iter())
+        {
+            let key = format!("const_pick:{b_id}");
+            let w = cons
+                .widgets
+                .iter()
+                .find(|w| w.action_key() == key)
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert!(w.is_button);
+            assert_eq!(w.frame, expected_frame, "wrong GFX_buildings_strip frame for {b_id}");
+            let cx = w.rect.0 + w.rect.2 * 0.5;
+            let cy = w.rect.1 + w.rect.3 * 0.5;
+            let hit = cons
+                .button_at(cx, cy)
+                .unwrap_or_else(|| panic!("button_at missed {key} at ({cx}, {cy})"));
+            assert_eq!(
+                cons.widgets[hit].action_key(),
+                key,
+                "wrong button hit at ({cx}, {cy})"
+            );
+        }
+
+        let cancel = cons
+            .widgets
+            .iter()
+            .find(|w| w.action_key() == "const_cancel:0")
+            .expect("missing const_cancel:0");
+        assert!(cancel.is_button);
+        let cx = cancel.rect.0 + cancel.rect.2 * 0.5;
+        let cy = cancel.rect.1 + cancel.rect.3 * 0.5;
+        let hit = cons
+            .button_at(cx, cy)
+            .expect("button_at missed const_cancel:0");
+        assert_eq!(cons.widgets[hit].action_key(), "const_cancel:0");
+
+        // Zero homebrew solid white textures uploaded.
+        for key in sink.map.keys() {
+            if let TexKey::Sprite(s) = key {
+                assert!(
+                    !s.contains("white_1x1") && !s.contains("solid_white"),
+                    "unexpected homebrew solid texture uploaded: {s}"
+                );
+            }
         }
     }
 }
-
-
-
-
