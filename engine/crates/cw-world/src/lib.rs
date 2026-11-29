@@ -43,6 +43,7 @@ pub mod war_ai;
 pub mod war_loop;
 pub mod supply;
 pub mod fronts;
+pub mod air;
 
 pub use commands::{PendingEvent, PendingEventOption, PlayerCommand, TickOutcome};
 pub use tick::{HistoryRunner, HistoryRunnerState};
