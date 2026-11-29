@@ -1,11 +1,15 @@
 //! Bookmark & Country Selection Lobby overlay over the live 3D map.
 //!
 //! Parses shipped `common/bookmarks/*.txt` via `cw_parser::text::parse`,
-//! renders an interactive HOI4-styled country picker using real medium flags
-//! (`build_flag_rgba`), `GFX_tiled_plain_bg` 9-slice framing, and BMFont
-//! typography, and routes widget clicks into [`LobbyAction`].
+//! renders the authentic shipped Clausewitz `frontendgamesetupview` +
+//! `gamesetup_interesting_countries_window` + `country_entry` `.gui` templates
+//! via [`Screen::load_with_bindings`] and [`Screen::stamp_template`], and routes
+//! widget clicks into [`LobbyAction`].
 
-use crate::screens::{LoadedFont, Screen, ScreenQuad, ScreenWidget, TexId, TexKey, TextureSink, Ui};
+use crate::screens::{
+    GridEntrySpec, GuiBindings, LoadedFont, Screen, ScreenQuad, ScreenWidget, TexId, TexKey,
+    TextureSink, Ui, UiViewState,
+};
 use crate::ui_bind::{build_flag_rgba, decode_image_file, normalize_tex_path};
 use cw_parser::{Doc, Format};
 use cw_ui::loc::styled_runs;
@@ -45,6 +49,7 @@ pub struct LobbyState {
     pub bookmarks: Vec<BookmarkDef>,
     pub bookmark_idx: usize,
     pub selected_tag: String,
+    pub show_countries: bool,
 }
 
 impl LobbyState {
@@ -65,6 +70,7 @@ impl LobbyState {
             bookmarks,
             bookmark_idx: 0,
             selected_tag,
+            show_countries: true,
         }
     }
 
@@ -367,6 +373,23 @@ pub fn handle_lobby_click(widget_name: &str, lobby: &mut LobbyState) -> LobbyAct
     }
 
     match widget_name {
+        "lobby_cycle_bm" => {
+            if lobby.bookmarks.is_empty() {
+                return LobbyAction::None;
+            }
+            let next = (lobby.bookmark_idx + 1) % lobby.bookmarks.len();
+            lobby.bookmark_idx = next;
+            if lobby.selected_tag.is_empty() {
+                if let Some(first) = lobby.bookmarks[next].majors.first() {
+                    lobby.selected_tag = first.tag.clone();
+                }
+            }
+            LobbyAction::SelectBookmark(next)
+        }
+        "lobby_toggle_countries" => {
+            lobby.show_countries = !lobby.show_countries;
+            LobbyAction::SelectCountry(lobby.selected_tag.clone())
+        }
         "lobby_play" => {
             let tag = if lobby.selected_tag.is_empty() {
                 lobby
@@ -392,11 +415,244 @@ pub fn handle_lobby_click(widget_name: &str, lobby: &mut LobbyState) -> LobbyAct
     }
 }
 
-/// Build the centered HOI4-styled country selection lobby overlay [`Screen`].
+/// Build the HOI4 country selection lobby overlay [`Screen`].
 ///
-/// Only the centered modal panel itself registers non-transparent hit rects, so
-/// clicks outside the panel continue to pass through to the live 3D map.
+/// When shipped `.gui` templates are loaded (`"frontendgamesetupview"`), renders
+/// the authentic Clausewitz lobby bars (`frontendgamesetupview`) plus the
+/// centered major-power picker (`gamesetup_interesting_countries_window` +
+/// `country_entry`) with zero homebrew boxes. Falls back to the lightweight
+/// synthetic overlay only when `ui.gui.windows` lacks `"frontendgamesetupview"`
+/// (e.g. headless unit tests with an empty `Ui`).
+///
+/// Clicks outside the lobby panels pass through to the live 3D map.
 pub fn build_lobby_screen(
+    ui: &Ui,
+    lobby: &LobbyState,
+    viewport: (f32, f32),
+    sink: &mut impl TextureSink,
+) -> Screen {
+    if ui.gui.windows.contains_key("frontendgamesetupview") {
+        if let Some(screen) = build_shipped_lobby_screen(ui, lobby, viewport, sink) {
+            return screen;
+        }
+    }
+    build_synthetic_lobby_screen(ui, lobby, viewport, sink)
+}
+
+fn build_shipped_lobby_screen(
+    ui: &Ui,
+    lobby: &LobbyState,
+    viewport: (f32, f32),
+    sink: &mut impl TextureSink,
+) -> Option<Screen> {
+    let (vw, vh) = (viewport.0.max(320.0), viewport.1.max(240.0));
+    let vp_rect = (0.0, 0.0, vw, vh);
+
+    let active_bm = lobby.current_bookmark();
+    let majors: &[BookmarkCountry] = active_bm.map(|b| b.majors.as_slice()).unwrap_or(&[]);
+    let sel_country = majors
+        .iter()
+        .find(|c| c.tag.eq_ignore_ascii_case(&lobby.selected_tag));
+    let sel_ideology = sel_country
+        .map(|c| c.ideology.as_str())
+        .unwrap_or("neutrality");
+    let sel_name = localized_country_name(ui, &lobby.selected_tag, sel_ideology);
+    let sel_ideology_label = localized_ideology(ui, sel_ideology);
+    let bm_title = active_bm
+        .map(|b| localized_bookmark_name(ui, b))
+        .unwrap_or_else(|| "Gathering Storm".to_string());
+    let bm_date = active_bm
+        .map(|b| b.date.as_str())
+        .filter(|d| !d.is_empty())
+        .unwrap_or("1936.1.1.12");
+    let bm_year = bm_date.split('.').next().unwrap_or("1936");
+
+    let view_state = UiViewState {
+        player_tag: lobby.selected_tag.clone(),
+        country_name: sel_name.clone(),
+        ruling_ideology: sel_ideology.to_string(),
+        ..UiViewState::default()
+    };
+
+    // 1. Real shipped `frontendgamesetupview` (top scenario/flag bar + bottom Start/Back bar).
+    let mut fg = GuiBindings::default();
+    // `top/scenario_window`:
+    fg.texts.insert("name".to_string(), bm_title.clone());
+    fg.texts.insert("date".to_string(), bm_date.to_string());
+    fg.click_ids
+        .insert("scenario_button".to_string(), "lobby_cycle_bm".to_string());
+    fg.tooltips.insert(
+        "scenario_button".to_string(),
+        (
+            bm_title.clone(),
+            vec![
+                format!("Scenario date: {bm_date}"),
+                "Click to cycle scenario bookmark.".to_string(),
+            ],
+        ),
+    );
+    fg.hidden.insert("mapmode_button_1_s".to_string());
+    fg.hidden.insert("mapmode_button_2_s".to_string());
+
+    // `top`:
+    fg.flags.insert(
+        "player_shield".to_string(),
+        (lobby.selected_tag.clone(), sel_ideology.to_string()),
+    );
+    fg.texts
+        .insert("selected_nation_label".to_string(), sel_name.clone());
+    fg.click_ids.insert(
+        "interesting_countries_button".to_string(),
+        "lobby_toggle_countries".to_string(),
+    );
+    for h in [
+        "randomize_country_button",
+        "observer_button",
+        "observer_button_overlay",
+        "extended_country_button",
+    ] {
+        fg.hidden.insert(h.to_string());
+    }
+
+    // `bottom`:
+    fg.click_ids
+        .insert("play_button".to_string(), "lobby_play".to_string());
+    fg.click_ids
+        .insert("back_button".to_string(), "lobby_close".to_string());
+    for h in [
+        "play_button_ready",
+        "play_button_checkbox",
+        "enabled_achievement_icons",
+        "load_button",
+        "options_button",
+    ] {
+        fg.hidden.insert(h.to_string());
+    }
+
+    let mut screen =
+        Screen::load_with_bindings(ui, "frontendgamesetupview", vp_rect, &view_state, &fg, sink)
+            .ok()?;
+
+    // 2. Centered `gamesetup_interesting_countries_window` with 7 real `country_entry` cards.
+    if lobby.show_countries
+        && ui
+            .gui
+            .windows
+            .contains_key("gamesetup_interesting_countries_window")
+    {
+        let mut ic = GuiBindings::default();
+        for h in [
+            "countries_medium",
+            "countries_mini",
+            "minor_country_leader",
+            "minor_portrait_overlay",
+        ] {
+            ic.hidden.insert(h.to_string());
+        }
+
+        let mut country_entries = Vec::with_capacity(majors.len());
+        for mc in majors {
+            let selected = mc.tag.eq_ignore_ascii_case(&lobby.selected_tag);
+            let cname = localized_country_name(ui, &mc.tag, &mc.ideology);
+            let cid = format!("lobby_tag:{}", mc.tag);
+            let tip = (
+                cname.clone(),
+                vec![localized_ideology(ui, &mc.ideology)],
+            );
+
+            let mut entry = GuiBindings::default();
+            entry.flags.insert(
+                "country_flag".to_string(),
+                (mc.tag.clone(), mc.ideology.clone()),
+            );
+            entry.texts.insert("country_name".to_string(), cname);
+            entry.click_ids.insert("country".to_string(), cid.clone());
+            entry
+                .click_ids
+                .insert("country_leader".to_string(), cid.clone());
+            entry
+                .frames
+                .insert("country".to_string(), if selected { 1 } else { 0 });
+            entry.tooltips.insert("country".to_string(), tip.clone());
+
+            if let Some(portrait) = major_leader_sprite(&mc.tag, bm_year) {
+                if resolve_sprite_tex(ui, portrait, sink).is_some() {
+                    entry
+                        .sprites
+                        .insert("country_leader".to_string(), portrait.to_string());
+                }
+            }
+
+            if selected {
+                entry.click_ids.insert("country_shine".to_string(), cid);
+                entry.tooltips.insert("country_shine".to_string(), tip);
+            } else {
+                entry.hidden.insert("country_shine".to_string());
+            }
+
+            country_entries.push(GridEntrySpec {
+                template: "country_entry".to_string(),
+                pos_override: None,
+                bindings: entry,
+            });
+        }
+        ic.grid_items
+            .insert("countries_grid".to_string(), country_entries);
+
+        // Details pane bindings.
+        ic.texts.insert("nation_title".to_string(), sel_name);
+        ic.texts.insert(
+            "history".to_string(),
+            selected_country_brief(ui, active_bm, sel_country),
+        );
+        ic.texts
+            .insert("ideology".to_string(), sel_ideology_label.clone());
+        ic.texts.insert(
+            "leader".to_string(),
+            major_leader_name(&lobby.selected_tag, bm_year).to_string(),
+        );
+        ic.texts
+            .insert("government".to_string(), sel_ideology_label);
+        ic.texts.insert(
+            "elections".to_string(),
+            localized_elections(ui, sel_ideology),
+        );
+        ic.texts.insert(
+            "party".to_string(),
+            localized_party_name(ui, &lobby.selected_tag, sel_ideology),
+        );
+        ic.frames.insert(
+            "pol_faction_icon".to_string(),
+            ideology_faction_frame(sel_ideology),
+        );
+        ic.click_ids
+            .insert("select_button".to_string(), "lobby_play".to_string());
+        ic.click_ids
+            .insert("back_button".to_string(), "lobby_close".to_string());
+
+        let ic_quad_start = screen.quads.len();
+        screen.stamp_template(
+            ui,
+            "gamesetup_interesting_countries_window",
+            vp_rect,
+            None,
+            &view_state,
+            &ic,
+            sink,
+        );
+        // `gamesetup_interesting_countries_window` and its `countries` container declare
+        // `clipping = no` with `countries.size.height = 120`, while each `country_entry`
+        // extends to ~280px (portrait, shield at y=188, name at y=247). Clear the
+        // gridbox's implicit 120px scissor so the full major cards render unclipped.
+        for q in &mut screen.quads[ic_quad_start..] {
+            q.scissor = None;
+        }
+    }
+
+    Some(screen)
+}
+
+fn build_synthetic_lobby_screen(
     ui: &Ui,
     lobby: &LobbyState,
     viewport: (f32, f32),
@@ -902,18 +1158,92 @@ pub fn build_lobby_screen(
     screen
 }
 
-fn bookmark_tab_label(ui: &Ui, bm: &BookmarkDef) -> String {
-    let year = bm.date.split('.').next().unwrap_or("1936");
-    let title = ui
-        .loc
+fn localized_bookmark_name(ui: &Ui, bm: &BookmarkDef) -> String {
+    ui.loc
         .get(&bm.name)
         .map(str::to_string)
         .unwrap_or_else(|| match bm.name.as_str() {
             "GATHERING_STORM_NAME" => "Gathering Storm".to_string(),
             "BLITZKRIEG_NAME" => "Blitzkrieg".to_string(),
             other => other.to_string(),
-        });
+        })
+}
+
+fn bookmark_tab_label(ui: &Ui, bm: &BookmarkDef) -> String {
+    let year = bm.date.split('.').next().unwrap_or("1936");
+    let title = localized_bookmark_name(ui, bm);
     format!("{year} — {title}")
+}
+
+fn major_leader_sprite(tag: &str, year: &str) -> Option<&'static str> {
+    match tag {
+        "GER" => Some("GFX_portrait_GER_adolf_hitler"),
+        "ITA" => Some("GFX_portrait_ITA_benito_mussolini"),
+        "JAP" => Some("GFX_portrait_JAP_emperor_hirohito"),
+        "SOV" => Some("GFX_portrait_SOV_iosif_stalin"),
+        "FRA" => Some("GFX_portrait_FRA_edouard_daladier"),
+        "ENG" => {
+            if year >= "1939" {
+                Some("GFX_portrait_ENG_neville_chamberlain")
+            } else {
+                Some("GFX_portrait_ENG_stanley_baldwin")
+            }
+        }
+        "USA" => Some("GFX_portrait_USA_franklin_delano_roosevelt"),
+        _ => None,
+    }
+}
+
+fn major_leader_name(tag: &str, year: &str) -> &'static str {
+    match tag {
+        "GER" => "Adolf Hitler",
+        "ITA" => "Benito Mussolini",
+        "JAP" => "Hirohito",
+        "SOV" => "Joseph Stalin",
+        "FRA" => "Édouard Daladier",
+        "ENG" => {
+            if year >= "1939" {
+                "Neville Chamberlain"
+            } else {
+                "Stanley Baldwin"
+            }
+        }
+        "USA" => "Franklin Delano Roosevelt",
+        _ => "—",
+    }
+}
+
+fn localized_party_name(ui: &Ui, tag: &str, ideology: &str) -> String {
+    if !tag.is_empty() && !ideology.is_empty() {
+        let key = format!("{tag}_{ideology}_party");
+        if let Some(s) = ui.loc.get(&key) {
+            return s.to_string();
+        }
+    }
+    localized_ideology(ui, ideology)
+}
+
+fn localized_elections(ui: &Ui, ideology: &str) -> String {
+    if ideology == "democratic" {
+        ui.loc
+            .get("YES")
+            .map(str::to_string)
+            .unwrap_or_else(|| "Yes".to_string())
+    } else {
+        ui.loc
+            .get("NO")
+            .map(str::to_string)
+            .unwrap_or_else(|| "No".to_string())
+    }
+}
+
+fn ideology_faction_frame(ideology: &str) -> u32 {
+    match ideology {
+        "democratic" => 0,
+        "communism" => 1,
+        "fascism" => 2,
+        _ => 3,
+    }
 }
 
 fn localized_country_name(ui: &Ui, tag: &str, ideology: &str) -> String {
@@ -1605,6 +1935,31 @@ mod tests {
         assert_eq!(lobby.bookmark_idx, 1);
         assert_eq!(handle_lobby_click("lobby_bm:99", &mut lobby), LobbyAction::None);
 
+        // `lobby_cycle_bm` cycles 1 -> 0 -> 1 cleanly.
+        assert_eq!(
+            handle_lobby_click("lobby_cycle_bm", &mut lobby),
+            LobbyAction::SelectBookmark(0)
+        );
+        assert_eq!(lobby.bookmark_idx, 0);
+        assert_eq!(
+            handle_lobby_click("lobby_cycle_bm", &mut lobby),
+            LobbyAction::SelectBookmark(1)
+        );
+        assert_eq!(lobby.bookmark_idx, 1);
+
+        // `lobby_toggle_countries` toggles `show_countries`.
+        assert!(lobby.show_countries);
+        assert_eq!(
+            handle_lobby_click("lobby_toggle_countries", &mut lobby),
+            LobbyAction::SelectCountry("GER".to_string())
+        );
+        assert!(!lobby.show_countries);
+        assert_eq!(
+            handle_lobby_click("lobby_toggle_countries", &mut lobby),
+            LobbyAction::SelectCountry("GER".to_string())
+        );
+        assert!(lobby.show_countries);
+
         assert_eq!(
             handle_lobby_click("lobby_tag:SOV", &mut lobby),
             LobbyAction::SelectCountry("SOV".to_string())
@@ -1653,6 +2008,170 @@ mod tests {
         assert_eq!(screen.widgets[hit].name, "lobby_play");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_shipped_hoi4_lobby_screen_if_available() {
+        let Ok(dir) = std::env::var("HOI4_DIR") else {
+            return;
+        };
+        let path = Path::new(&dir);
+        if !path.join("interface/frontendgamesetupview.gui").is_file() {
+            return;
+        }
+        let ui = Ui::load(path).expect("real HOI4 Ui::load");
+        assert!(ui.gui.windows.contains_key("frontendgamesetupview"));
+        assert!(ui.gui.windows.contains_key("gamesetup_interesting_countries_window"));
+        assert!(ui.gui.windows.contains_key("country_entry"));
+
+        let bms = load_bookmarks(path);
+        let mut lobby = LobbyState::new(bms);
+        let mut sink = DummySink::new();
+        let screen = build_lobby_screen(&ui, &lobby, (1600.0, 900.0), &mut sink);
+
+        // ZERO HOMEBREW UI: no synthetic solid-white or `__white_1x1__` cards!
+        assert!(
+            !sink.map.contains_key(&TexKey::Sprite(SOLID_WHITE_KEY.to_string())),
+            "shipped lobby must not upload synthetic solid-white boxes"
+        );
+        assert!(
+            !sink.map.contains_key(&TexKey::Sprite("__white_1x1__".to_string())),
+            "shipped lobby must not upload __white_1x1__ cards"
+        );
+        assert!(screen.quads.len() > 20, "expected real shipped quads");
+        assert!(screen.text_quads > 20, "expected BMFont glyph quads");
+
+        // `frontendgamesetupview` top + bottom bindings.
+        assert!(screen.widgets.iter().any(|w| {
+            w.name == "scenario_button" && w.action_key() == "lobby_cycle_bm" && w.is_button
+        }));
+        assert!(screen.widgets.iter().any(|w| {
+            w.name == "play_button" && w.action_key() == "lobby_play" && w.is_button
+        }));
+        assert!(screen.widgets.iter().any(|w| {
+            w.name == "back_button" && w.action_key() == "lobby_close" && w.is_button
+        }));
+        assert!(screen.widgets.iter().any(|w| {
+            w.name == "interesting_countries_button"
+                && w.action_key() == "lobby_toggle_countries"
+                && w.is_button
+        }));
+        assert!(screen.widgets.iter().any(|w| w.name == "player_shield"));
+        assert!(screen.widgets.iter().any(|w| w.name == "selected_nation_label"));
+
+        // Hidden distractions must not appear.
+        for hidden in [
+            "play_button_ready",
+            "play_button_checkbox",
+            "enabled_achievement_icons",
+            "countries_medium",
+            "countries_mini",
+            "minor_country_leader",
+            "mapmode_button_1_s",
+            "mapmode_button_2_s",
+        ] {
+            assert!(
+                !screen.widgets.iter().any(|w| w.name == hidden),
+                "widget `{hidden}` should be hidden"
+            );
+        }
+
+        // `gamesetup_interesting_countries_window` + all 7 `country_entry` cards.
+        assert!(screen.widgets.iter().any(|w| w.name == "nation_title"));
+        assert!(screen.widgets.iter().any(|w| w.name == "history"));
+        assert!(screen.widgets.iter().any(|w| w.name == "ideology"));
+        assert!(screen.widgets.iter().any(|w| {
+            w.name == "select_button" && w.action_key() == "lobby_play" && w.is_button
+        }));
+        for tag in ["GER", "ITA", "JAP", "SOV", "FRA", "ENG", "USA"] {
+            let expected = format!("lobby_tag:{tag}");
+            assert!(
+                screen
+                    .widgets
+                    .iter()
+                    .any(|w| w.name == "country" && w.action_key() == expected && w.is_button),
+                "missing major country_entry button for {tag}"
+            );
+        }
+
+        // Only the selected major (`GER`) shows `country_shine`.
+        let shines: Vec<&ScreenWidget> = screen
+            .widgets
+            .iter()
+            .filter(|w| w.name == "country_shine")
+            .collect();
+        assert_eq!(shines.len(), 1);
+        assert_eq!(shines[0].action_key(), "lobby_tag:GER");
+
+        // All 7 major cards carry real flags & leader portraits and are not clipped to 120px.
+        let flags_with_quads = screen
+            .widgets
+            .iter()
+            .filter(|w| w.name == "country_flag" && !w.quads.is_empty())
+            .count();
+        assert_eq!(flags_with_quads, 7, "expected 7 rendered major country_flag shields");
+        let leaders_with_quads = screen
+            .widgets
+            .iter()
+            .filter(|w| w.name == "country_leader" && !w.quads.is_empty())
+            .count();
+        assert_eq!(leaders_with_quads, 7, "expected 7 rendered major leader portraits");
+        let player_shield = screen
+            .widgets
+            .iter()
+            .find(|w| w.name == "player_shield")
+            .unwrap();
+        assert!(!player_shield.quads.is_empty(), "player_shield must render a real flag");
+        assert!(
+            screen.quads.iter().all(|q| q.scissor.is_none()),
+            "gamesetup_interesting_countries_window cards must not be clipped by 120px grid scissor"
+        );
+
+        // Clicks outside the lobby bars & card window pass through to the 3D map.
+        assert!(
+            screen.widget_at(50.0, 450.0).is_none(),
+            "left margin outside gamesetup_interesting_countries_window must pass through to map"
+        );
+        let screen_720 = build_lobby_screen(&ui, &lobby, (1280.0, 720.0), &mut sink);
+        assert!(
+            screen_720.widget_at(5.0, 360.0).is_none(),
+            "left margin at 1280x720 must pass through to map"
+        );
+
+        // Clicking a major card hits its `lobby_tag:{TAG}` button.
+        let sov_btn = screen
+            .widgets
+            .iter()
+            .find(|w| w.name == "country" && w.action_key() == "lobby_tag:SOV")
+            .unwrap();
+        let hit = screen
+            .button_at(
+                sov_btn.rect.0 + sov_btn.rect.2 * 0.5,
+                sov_btn.rect.1 + sov_btn.rect.3 * 0.5,
+            )
+            .expect("SOV country_entry hit");
+        assert_eq!(screen.widgets[hit].action_key(), "lobby_tag:SOV");
+
+        // Toggling `show_countries = false` leaves the entire map center clickable!
+        handle_lobby_click("lobby_toggle_countries", &mut lobby);
+        assert!(!lobby.show_countries);
+        let map_screen = build_lobby_screen(&ui, &lobby, (1280.0, 720.0), &mut sink);
+        assert!(
+            map_screen.widget_at(640.0, 360.0).is_none(),
+            "center map must be unobstructed when interesting_countries window is toggled off"
+        );
+        let scen_btn = map_screen
+            .widgets
+            .iter()
+            .find(|w| w.name == "scenario_button")
+            .unwrap();
+        let hit = map_screen
+            .button_at(
+                scen_btn.rect.0 + scen_btn.rect.2 * 0.5,
+                scen_btn.rect.1 + scen_btn.rect.3 * 0.5,
+            )
+            .expect("scenario_button hit");
+        assert_eq!(map_screen.widgets[hit].action_key(), "lobby_cycle_bm");
     }
 }
 
