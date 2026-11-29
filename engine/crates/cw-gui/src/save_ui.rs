@@ -292,6 +292,8 @@ pub fn build_save_menu_screen(
         always_transparent: false,
         no_down_effect: true,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // 2. Centered modal panel using `GFX_tiled_plain_bg` (or dark slate fallback).
@@ -339,6 +341,8 @@ pub fn build_save_menu_screen(
         always_transparent: false,
         no_down_effect: true,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // 3. Header bar + title ("SAVE GAME" / "LOAD GAME") + close button.
@@ -1093,6 +1097,8 @@ fn push_button_widget(
         always_transparent: false,
         no_down_effect: false,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 }
 

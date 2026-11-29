@@ -300,7 +300,7 @@ pub fn build_hover_tooltip_content(
     // 1. Focus or tech node hover inside the active panel.
     if let Some((panel_name, screen)) = active_panel {
         if let Some(idx) = screen.button_at(cursor.0, cursor.1) {
-            let wname = screen.widgets[idx].name.as_str();
+            let wname = screen.widgets[idx].action_key();
             if panel_name == "focus_tree" {
                 if let Some(fid) = wname.strip_prefix("focus_node:") {
                     let (title, body) = focus_tooltip_lines(&view.world, tag, fid, &ui.loc);

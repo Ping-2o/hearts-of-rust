@@ -248,6 +248,8 @@ pub fn append_politics_interactive(
         always_transparent: false,
         no_down_effect: false,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // 2. National Spirits row (resolved `GFX_idea_*` icons + names).
@@ -420,6 +422,8 @@ pub fn append_politics_interactive(
             always_transparent: false,
             no_down_effect: false,
             only_disable: false,
+            click_id: None,
+            tooltip: None,
         });
     }
 
@@ -495,6 +499,8 @@ fn append_slot_picker(
         always_transparent: false,
         no_down_effect: true,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     let title = POLITICS_SLOTS
@@ -637,6 +643,8 @@ fn append_slot_picker(
             always_transparent: false,
             no_down_effect: false,
             only_disable: false,
+            click_id: None,
+            tooltip: None,
         });
     }
 }
@@ -885,6 +893,8 @@ pub fn build_decisions_screen(
                     always_transparent: false,
                     no_down_effect: false,
                     only_disable: false,
+                    click_id: None,
+                    tooltip: None,
                 });
             }
             cur_y += row_h + 4.0;
@@ -1070,6 +1080,8 @@ fn load_or_build_shell(
         always_transparent: false,
         no_down_effect: true,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
     push_rect(&mut screen, (px + 2.0, py + 2.0), (pw - 4.0, 42.0), [0.07, 0.09, 0.11, 0.95], None, solid);
     push_text_bmfont(
@@ -1144,6 +1156,8 @@ fn push_action_button(
         always_transparent: false,
         no_down_effect: false,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 }
 

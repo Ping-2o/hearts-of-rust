@@ -909,6 +909,8 @@ pub fn build_focus_screen(
         always_transparent: false,
         no_down_effect: true,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // 2. Header bar + title + optional cancel active focus button + close button.
@@ -1004,6 +1006,8 @@ pub fn build_focus_screen(
             always_transparent: false,
             no_down_effect: false,
             only_disable: false,
+            click_id: None,
+            tooltip: None,
         });
 
         let active_label = match active.status {
@@ -1083,6 +1087,8 @@ pub fn build_focus_screen(
         always_transparent: false,
         no_down_effect: false,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // 3. Clipped tree canvas area.
@@ -1409,6 +1415,8 @@ pub fn build_focus_screen(
             always_transparent: false,
             no_down_effect: false,
             only_disable: false,
+            click_id: None,
+            tooltip: None,
         });
     }
 

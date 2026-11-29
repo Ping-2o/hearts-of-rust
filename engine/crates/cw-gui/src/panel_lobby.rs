@@ -465,6 +465,8 @@ pub fn build_lobby_screen(
         always_transparent: false,
         no_down_effect: true,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // 2. Header bar + top-right close button.
@@ -1098,6 +1100,8 @@ fn push_button_widget(
         always_transparent: false,
         no_down_effect: false,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 }
 

@@ -83,6 +83,8 @@ pub fn build_event_popup(
         always_transparent: false,
         no_down_effect: true,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // 2. Centered modal dimensions.
@@ -143,6 +145,8 @@ pub fn build_event_popup(
         always_transparent: false,
         no_down_effect: true,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // 4. Title bar + localized title (`hoi_24header`).
@@ -307,6 +311,8 @@ pub fn build_event_popup(
             always_transparent: false,
             no_down_effect: false,
             only_disable: false,
+            click_id: None,
+            tooltip: None,
         });
     }
 

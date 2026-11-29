@@ -211,6 +211,8 @@ pub fn build_production_screen(
         always_transparent: false,
         no_down_effect: false,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // Scrollable production line rows.
@@ -423,6 +425,8 @@ pub fn build_production_screen(
             always_transparent: false,
             no_down_effect: true,
             only_disable: false,
+            click_id: None,
+            tooltip: None,
         });
 
         push_text_bmfont(
@@ -648,6 +652,8 @@ pub fn build_construction_screen(
             always_transparent: false,
             no_down_effect: false,
             only_disable: false,
+            click_id: None,
+            tooltip: None,
         });
     }
 
@@ -968,6 +974,8 @@ fn load_or_build_shell(
         always_transparent: false,
         no_down_effect: true,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 
     // Header bar + close button.
@@ -1044,6 +1052,8 @@ fn push_action_button(
         always_transparent: false,
         no_down_effect: false,
         only_disable: false,
+        click_id: None,
+        tooltip: None,
     });
 }
 
