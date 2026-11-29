@@ -1,0 +1,8 @@
+[package]
+name = "cw-parser"
+version = "0.1.0"
+edition = "2021"
+description = "Clausewitz binary & text parser (CReader/CToken port), S1 of the engine port"
+
+[dependencies]
+cw-tokens = { path = "../cw-tokens" }

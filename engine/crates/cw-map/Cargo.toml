@@ -1,0 +1,9 @@
+[package]
+name = "cw-map"
+version = "0.1.0"
+edition = "2021"
+description = "Clausewitz map formats (S8): default.map, adjacencies.csv, adjacency_rules, railways, weatherpositions, colors, cities, ambient objects, unitstacks, and the provinces.bmp adjacency engine (color->province assignment + contiguity graph)"
+
+[dependencies]
+cw-parser = { path = "../cw-parser" }
+cw-tokens = { path = "../cw-tokens" }

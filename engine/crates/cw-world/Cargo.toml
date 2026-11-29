@@ -1,0 +1,16 @@
+[package]
+name = "cw-world"
+version = "0.1.0"
+edition = "2021"
+description = "Clausewitz world state (M2): country tags, history states, provinces — the 1936 start"
+
+[dev-dependencies]
+cw-script = { path = "../cw-script" }
+
+[dependencies]
+cw-db = { path = "../cw-db" }
+cw-modifier = { path = "../cw-modifier" }
+cw-parser = { path = "../cw-parser" }
+cw-script = { path = "../cw-script" }
+cw-sim = { path = "../cw-sim" }
+cw-tokens = { path = "../cw-tokens" }

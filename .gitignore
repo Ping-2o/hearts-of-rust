@@ -1,0 +1,22 @@
+# Build outputs
+/target/
+/inject/target/
+
+# Private reverse-engineering artifacts, databases & decompiles (PLAN.md §9)
+/analysis/
+/inject/
+*.bndb
+*.gpr
+*.rep/
+
+# Proprietary game data, saves, profiles & extracted binary token tables
+*.hoi4
+*.pr
+tests/data/career_profile.pr
+engine/crates/cw-tokens/data/hoi4_tokens.txt
+
+# Local worktrees, backups & OS files
+/.worktrees/
+*.bak
+*.log
+.DS_Store

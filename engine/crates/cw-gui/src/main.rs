@@ -1,0 +1,1041 @@
+//! cw-gui — the M4 Clausewitz shell on **wgpu + winit**:
+//! parallel startup, single-pass 6-plane frustum-culled 3D terrain/water/rivers,
+//! hardware-instanced unit markers, retained GPU UI screen meshes with live
+//! 1936 game-state bindings, and on-demand rendering (0% idle GPU).
+//!
+//! Run: `HOI4_DIR=<game dir> cargo run -p cw-gui --release`
+//! `CWGUI_SHOT=<path.bmp>` renders one frame, saves it, and exits.
+
+mod camera;
+mod daynight;
+mod gpu_init;
+mod mapview;
+mod render;
+mod screens;
+mod shot;
+mod terrain;
+mod ui_bind;
+mod ui_gpu;
+mod ui_state;
+
+use camera::Camera;
+use gpu_init::{Gpu, PreloadedMapDds};
+use render::{MarkerInstance, MarkerUniforms, TerrainUniforms};
+use screens::Screen;
+use std::path::PathBuf;
+use ui_gpu::{GpuScreenMesh, GpuTextureCache};
+use ui_state::{DebugFlags, UiAction};
+use winit::{
+    application::ApplicationHandler,
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{KeyCode, ModifiersState, PhysicalKey},
+    window::Window,
+};
+
+fn default_steam_game_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        // macOS Steam default
+        dirs.push(home.join(
+            "Library/Application Support/Steam/steamapps/common/Hearts of Iron IV/hoi4.app/Contents/Game",
+        ));
+        // Linux Steam default
+        dirs.push(home.join(".local/share/Steam/steamapps/common/Hearts of Iron IV"));
+    }
+    // Windows Steam default
+    dirs.push(PathBuf::from(
+        r"C:\Program Files (x86)\Steam\steamapps\common\Hearts of Iron IV",
+    ));
+    dirs
+}
+
+fn resolve_game_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("HOI4_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    for dir in default_steam_game_dirs() {
+        if dir.is_dir() {
+            eprintln!("HOI4_DIR not set — using detected Steam install: {}", dir.display());
+            return Some(dir);
+        }
+    }
+    None
+}
+
+struct PendingInit {
+    preloaded: PreloadedMapDds,
+    terrain_mesh: terrain::TerrainMesh,
+    river_mesh: (Vec<f32>, Vec<u32>),
+    markers: Vec<MarkerInstance>,
+}
+
+fn main() {
+    let flags = DebugFlags::from_env();
+    let Some(dir) = resolve_game_dir() else {
+        eprintln!(
+            "error: Hearts of Iron IV game directory not found.\n\
+             Set HOI4_DIR=/path/to/Hearts of Iron IV (the directory containing `common/` and `map/`)."
+        );
+        std::process::exit(1);
+    };
+
+    // Phase 1: load map, terrain, UI DBs, map DDS textures, and sim DBs in parallel.
+    let (view_res, terr_res, ui_res, dds_res, sim_res) = std::thread::scope(|s| {
+        let h_view = s.spawn(|| mapview::MapView::load(&dir));
+        let h_terr = s.spawn(|| terrain::TerrainData::load(&dir, &[], 0, 0));
+        let h_dds = s.spawn(|| gpu_init::preload_map_dds(&dir));
+        let h_sim = s.spawn(|| cw_world::World::load_sim_dbs(&dir));
+        let ui_res = screens::Ui::load(&dir);
+        (
+            h_view.join().expect("MapView loader panicked"),
+            h_terr.join().expect("TerrainData loader panicked"),
+            ui_res,
+            h_dds.join().expect("DDS preloader panicked"),
+            h_sim.join().expect("SimDbs loader panicked"),
+        )
+    });
+
+    let mut view = match view_res {
+        Ok(v) => v,
+        Err(e) => return eprintln!("map load failed: {e}"),
+    };
+    let mut terr = match terr_res {
+        Ok(t) => t,
+        Err(e) => return eprintln!("terrain load failed: {e}"),
+    };
+    let ui = match ui_res {
+        Ok(u) => u,
+        Err(e) => return eprintln!("interface load failed: {e}"),
+    };
+    let preloaded = match dds_res {
+        Ok(p) => p,
+        Err(e) => return eprintln!("map DDS preload failed: {e}"),
+    };
+
+    // Share centroids computed in MapView::load so TerrainData skips duplicate scan.
+    terr.centroids = std::mem::take(&mut view.centroids);
+
+    // Attach preloaded SimDbs and run 1936 start-state so frame 1 has real stats.
+    match sim_res {
+        Ok(dbs) => {
+            view.apply_sim_dbs(dbs);
+            if let Err(e) = view.ensure_start_state() {
+                eprintln!("start state init failed: {e}");
+            }
+        }
+        Err(e) => eprintln!("sim db load failed: {e}"),
+    }
+
+    // Phase 2: build terrain chunks, river ribbons, and unit marker instances in parallel.
+    let (terrain_mesh, river_res, markers) = std::thread::scope(|s| {
+        let h_mesh = s.spawn(|| terrain::TerrainMesh::build(&terr, 2));
+        let h_rivers = s.spawn(|| mapview::build_river_mesh(&dir));
+        let raw_markers = terrain::unit_markers(&view.world, &terr, &|tag| {
+            view.tag_colors.get(tag).copied().unwrap_or([200, 60, 60])
+        });
+        let markers: Vec<MarkerInstance> = raw_markers
+            .into_iter()
+            .map(|m| MarkerInstance {
+                pos: [m.pos.0, m.pos.1, m.pos.2],
+                color: m.color,
+            })
+            .collect();
+        (
+            h_mesh.join().expect("TerrainMesh builder panicked"),
+            h_rivers.join().expect("river mesh builder panicked"),
+            markers,
+        )
+    });
+    let river_mesh = match river_res {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("river mesh failed: {e}");
+            (Vec::new(), Vec::new())
+        }
+    };
+
+    eprintln!(
+        "loaded: {} countries · {} states · {} provinces · map {}×{} · {} chunks · {} markers",
+        view.world.countries.len(),
+        view.world.states.len(),
+        view.defs.provinces.len(),
+        view.width,
+        view.height,
+        terrain_mesh.chunks.len(),
+        markers.len(),
+    );
+
+    let map_mode = flags.mode.unwrap_or(0).min(2);
+    let hour_offset = flags.hour.unwrap_or(0).clamp(0, 23);
+    let start_hours =
+        daynight::days_from_civil(view.date.y, view.date.m, view.date.d) * 24 + hour_offset;
+    let cam = Camera::new(view.width as f32, view.height as f32);
+
+    let event_loop = EventLoop::new().expect("event loop");
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = App {
+        view,
+        terr,
+        ui,
+        flags,
+        pending_init: Some(PendingInit {
+            preloaded,
+            terrain_mesh,
+            river_mesh,
+            markers,
+        }),
+        window: None,
+        gpu: None,
+        tex_cache: None,
+        cam,
+        daynight: daynight::DayNight::new(start_hours),
+        hour_offset,
+        last_frame: None,
+        elapsed: 0.0,
+        map_mode,
+        paused: true,
+        speed: 3,
+        music_open: false,
+        army_tab: 0,
+        selected_pid: 0,
+        modifiers: ModifiersState::empty(),
+        cursor: (0.0, 0.0),
+        drag: None,
+        rotate: None,
+        topbar: None,
+        mapmodes: None,
+        active_panel: None,
+        modal: None,
+        hovered: None,
+        pressed: None,
+    };
+    event_loop.run_app(&mut app).expect("run_app");
+}
+
+struct App {
+    view: mapview::MapView,
+    terr: terrain::TerrainData,
+    ui: screens::Ui,
+    flags: DebugFlags,
+    pending_init: Option<PendingInit>,
+    window: Option<&'static Window>,
+    gpu: Option<Gpu>,
+    tex_cache: Option<GpuTextureCache>,
+    cam: Camera,
+    daynight: daynight::DayNight,
+    hour_offset: i64,
+    last_frame: Option<std::time::Instant>,
+    elapsed: f32,
+    map_mode: u32,
+    paused: bool,
+    speed: u8,
+    music_open: bool,
+    army_tab: u8,
+    selected_pid: u32,
+    modifiers: ModifiersState,
+    cursor: (f64, f64),
+    drag: Option<(f64, f64, f64, f64)>,
+    rotate: Option<(f64, f64, f32, f32)>,
+    topbar: Option<(Screen, GpuScreenMesh)>,
+    mapmodes: Option<(Screen, GpuScreenMesh)>,
+    active_panel: Option<(String, Screen, GpuScreenMesh)>,
+    modal: Option<(String, Screen, GpuScreenMesh)>,
+    hovered: Option<(u8, usize)>,
+    pressed: Option<(u8, usize)>,
+}
+
+impl App {
+    fn viewport(&self) -> (f32, f32, f32, f32) {
+        self.window
+            .map(|w| {
+                let s = w.inner_size();
+                (0.0, 0.0, s.width as f32, s.height as f32)
+            })
+            .unwrap_or((0.0, 0.0, 1280.0, 720.0))
+    }
+
+    fn ui_view_state(&self) -> screens::UiViewState {
+        ui_state::build_ui_view_state(
+            &self.view,
+            self.hour_offset,
+            self.paused,
+            self.speed,
+            self.music_open,
+            self.map_mode,
+            self.army_tab,
+            self.selected_pid,
+        )
+    }
+
+    fn build_slot(&mut self, name: &str) -> Option<(Screen, GpuScreenMesh)> {
+        let vp = self.viewport();
+        let state = self.ui_view_state();
+        let cache = self.tex_cache.as_mut()?;
+        match Screen::load(&self.ui, name, vp, &state, cache) {
+            Ok(screen) => Some((screen, GpuScreenMesh::new())),
+            Err(e) => {
+                eprintln!("screen '{name}' load failed: {e}");
+                None
+            }
+        }
+    }
+
+    fn clear_slot_focus(&mut self, slot: u8) {
+        if self.hovered.map(|(s, _)| s) == Some(slot) {
+            self.hovered = None;
+        }
+        if self.pressed.map(|(s, _)| s) == Some(slot) {
+            self.pressed = None;
+        }
+    }
+
+    fn rebuild_topbar(&mut self) {
+        self.clear_slot_focus(0);
+        self.topbar = self.build_slot("topbar");
+    }
+
+    fn rebuild_mapmodes(&mut self) {
+        self.clear_slot_focus(1);
+        self.mapmodes = self.build_slot("MapmodesInterface_Ingame");
+    }
+
+    fn rebuild_active_panel(&mut self) {
+        if let Some((name, _, _)) = self.active_panel.take() {
+            self.clear_slot_focus(2);
+            if let Some((s, m)) = self.build_slot(&name) {
+                self.active_panel = Some((name, s, m));
+            }
+        }
+    }
+
+    fn rebuild_all_screens(&mut self) {
+        self.hovered = None;
+        self.pressed = None;
+        self.topbar = self.build_slot("topbar");
+        self.mapmodes = self.build_slot("MapmodesInterface_Ingame");
+        if let Some((name, _, _)) = self.active_panel.take() {
+            if let Some((s, m)) = self.build_slot(&name) {
+                self.active_panel = Some((name, s, m));
+            }
+        }
+        if let Some((name, _, _)) = self.modal.take() {
+            if let Some((s, m)) = self.build_slot(&name) {
+                self.modal = Some((name, s, m));
+            }
+        }
+    }
+
+    fn open_window(&mut self, name: &str) {
+        let is_modal = matches!(name, "ingamemenu" | "world_tension_popup");
+        if let Some((s, m)) = self.build_slot(name) {
+            if is_modal {
+                self.clear_slot_focus(3);
+                self.modal = Some((name.to_string(), s, m));
+            } else {
+                self.clear_slot_focus(2);
+                self.active_panel = Some((name.to_string(), s, m));
+            }
+        }
+    }
+
+    fn screen_ref(&self, slot: u8) -> Option<&Screen> {
+        match slot {
+            0 => self.topbar.as_ref().map(|(s, _)| s),
+            1 => self.mapmodes.as_ref().map(|(s, _)| s),
+            2 => self.active_panel.as_ref().map(|(_, s, _)| s),
+            3 => self.modal.as_ref().map(|(_, s, _)| s),
+            _ => None,
+        }
+    }
+
+    fn screen_mut(&mut self, slot: u8) -> Option<&mut Screen> {
+        match slot {
+            0 => self.topbar.as_mut().map(|(s, _)| s),
+            1 => self.mapmodes.as_mut().map(|(s, _)| s),
+            2 => self.active_panel.as_mut().map(|(_, s, _)| s),
+            3 => self.modal.as_mut().map(|(_, s, _)| s),
+            _ => None,
+        }
+    }
+
+    fn set_widget_state(&mut self, target: Option<(u8, usize)>, state: u32) {
+        if let Some((slot, idx)) = target {
+            if let Some(screen) = self.screen_mut(slot) {
+                screen.set_widget_state(idx, state);
+            }
+        }
+    }
+
+    fn hit_button(&self, x: f32, y: f32) -> Option<(u8, usize)> {
+        for slot in [3u8, 2, 1, 0] {
+            if let Some(screen) = self.screen_ref(slot) {
+                if let Some(idx) = screen.button_at(x, y) {
+                    return Some((slot, idx));
+                }
+                if screen.widget_at(x, y).is_some() {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    fn hit_any_ui(&self, x: f32, y: f32) -> bool {
+        [3u8, 2, 1, 0]
+            .into_iter()
+            .any(|slot| self.screen_ref(slot).and_then(|s| s.widget_at(x, y)).is_some())
+    }
+
+    fn update_hover(&mut self) -> bool {
+        let new_hover = self.hit_button(self.cursor.0 as f32, self.cursor.1 as f32);
+        if new_hover == self.hovered {
+            return false;
+        }
+        let old = self.hovered;
+        self.hovered = new_hover;
+        if old != self.pressed {
+            self.set_widget_state(old, 0);
+        }
+        if new_hover != self.pressed {
+            self.set_widget_state(new_hover, 3);
+        }
+        true
+    }
+
+    fn handle_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) -> bool {
+        match action {
+            UiAction::TogglePanel(name) => {
+                let same = self
+                    .active_panel
+                    .as_ref()
+                    .map(|(n, _, _)| n == name)
+                    .unwrap_or(false);
+                self.clear_slot_focus(2);
+                if same {
+                    self.active_panel = None;
+                } else if let Some((s, m)) = self.build_slot(name) {
+                    self.active_panel = Some((name.to_string(), s, m));
+                }
+                true
+            }
+            UiAction::ToggleArmyTab(tab) => {
+                let same = self
+                    .active_panel
+                    .as_ref()
+                    .map(|(n, _, _)| n == "countryarmyview")
+                    .unwrap_or(false)
+                    && self.army_tab == tab;
+                self.clear_slot_focus(2);
+                if same {
+                    self.active_panel = None;
+                } else {
+                    self.army_tab = tab;
+                    if let Some((s, m)) = self.build_slot("countryarmyview") {
+                        self.active_panel = Some(("countryarmyview".to_string(), s, m));
+                    }
+                }
+                true
+            }
+            UiAction::ToggleModal(name) => {
+                let same = self
+                    .modal
+                    .as_ref()
+                    .map(|(n, _, _)| n == name)
+                    .unwrap_or(false);
+                self.clear_slot_focus(3);
+                if same {
+                    self.modal = None;
+                } else if let Some((s, m)) = self.build_slot(name) {
+                    self.modal = Some((name.to_string(), s, m));
+                }
+                true
+            }
+            UiAction::ToggleMusic => {
+                self.music_open = !self.music_open;
+                self.rebuild_topbar();
+                true
+            }
+            UiAction::TogglePause => {
+                self.paused = !self.paused;
+                self.rebuild_topbar();
+                true
+            }
+            UiAction::SpeedDelta(delta) => {
+                let next = (self.speed as i16 + delta as i16).clamp(1, 5) as u8;
+                if next == self.speed {
+                    return false;
+                }
+                self.speed = next;
+                self.rebuild_topbar();
+                true
+            }
+            UiAction::SetSpeed(spd) => {
+                let next = spd.clamp(1, 5);
+                if next == self.speed {
+                    return false;
+                }
+                self.speed = next;
+                self.rebuild_topbar();
+                true
+            }
+            UiAction::SetMapMode(mode) => {
+                let next = mode.min(2);
+                if next == self.map_mode {
+                    return false;
+                }
+                self.map_mode = next;
+                self.rebuild_mapmodes();
+                true
+            }
+            UiAction::CloseTop => {
+                if self.modal.is_some() {
+                    self.clear_slot_focus(3);
+                    self.modal = None;
+                    true
+                } else if self.active_panel.is_some() {
+                    self.clear_slot_focus(2);
+                    self.active_panel = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            UiAction::Quit => {
+                event_loop.exit();
+                false
+            }
+            UiAction::None => false,
+        }
+    }
+
+    fn pick_province(&mut self, px: f64, py: f64) -> bool {
+        let (_, _, sw, sh) = self.viewport();
+        let (origin, dir) = self.cam.ray(px as f32, py as f32, sw, sh);
+        let Some((tx, tz)) = camera::pick_heightfield(origin, dir, &self.terr) else {
+            return false;
+        };
+        self.view.select(tx, tz);
+        self.selected_pid = self.view.selected_pid;
+        eprintln!(
+            "{:04}-{:02}-{:02} — {}",
+            self.view.date.y, self.view.date.m, self.view.date.d, self.view.last_report
+        );
+        if self.modifiers.shift_key() {
+            if let Some(owner) = self.view.selected_owner().map(str::to_string) {
+                self.view.set_player_tag(owner);
+                self.rebuild_topbar();
+            }
+        }
+        if self.selected_pid != 0 && self.view.state_info_for_province(self.selected_pid).is_some()
+        {
+            self.open_window("countrystateview");
+        }
+        true
+    }
+}
+
+fn dump_screen(name: &str, screen: &Screen, cache_len: usize) {
+    eprintln!(
+        "dump {name}: {} widgets, {} quads ({} text), {} cached gpu textures",
+        screen.widgets.len(),
+        screen.quads.len(),
+        screen.text_quads,
+        cache_len,
+    );
+    for w in screen.widgets.iter().take(40) {
+        let (x, y, ww, wh) = w.rect;
+        eprintln!(
+            "  w {:<28} {:<20} rect({:.0},{:.0},{:.0},{:.0}) quads={} frames={}",
+            w.name, w.kind, x, y, ww, wh, w.quads.len(), w.frames
+        );
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let window: &'static Window = Box::leak(Box::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes().with_title("cw-gui — clausewitz-rs"),
+                )
+                .expect("create window"),
+        ));
+        self.window = Some(window);
+
+        let pending = self.pending_init.take().expect("pending GPU init");
+        let (gpu, tex_cache) = gpu_init::init_gpu(
+            window,
+            &mut self.view,
+            &mut self.terr,
+            &pending.markers,
+            pending.preloaded,
+            pending.terrain_mesh,
+            pending.river_mesh,
+        )
+        .expect("gpu init");
+        self.gpu = Some(gpu);
+        self.tex_cache = Some(tex_cache);
+
+        self.rebuild_all_screens();
+        if let Some(win_name) = self.flags.window.clone() {
+            self.open_window(&win_name);
+        }
+        if self.flags.dump {
+            let ntex = self.tex_cache.as_ref().map(|c| c.len()).unwrap_or(0);
+            if let Some((s, _)) = &self.topbar {
+                dump_screen("topbar", s, ntex);
+            }
+            if let Some((name, s, _)) = &self.active_panel {
+                dump_screen(name, s, ntex);
+            }
+            if let Some((name, s, _)) = &self.modal {
+                dump_screen(name, s, ntex);
+            }
+        }
+        window.request_redraw();
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.resize(size);
+                }
+                self.rebuild_all_screens();
+                if let Some(w) = self.window {
+                    w.request_redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x, position.y);
+                let mut moved_cam = false;
+                if let Some((sx, sy, lx, ly)) = self.drag {
+                    let (dx, dy) = (position.x - lx, position.y - ly);
+                    let f = self.cam.flat_fwd();
+                    let r = [-f[1], f[0]];
+                    let s = 0.6 * self.cam.zoomlevel() + 0.08;
+                    self.cam.pos[0] -= (dx as f32 * r[0] + dy as f32 * f[0]) * s;
+                    self.cam.pos[2] -= (dx as f32 * r[1] + dy as f32 * f[1]) * s;
+                    let gh = self
+                        .terr
+                        .height_at(self.cam.pos[0] as u32, self.cam.pos[2] as u32);
+                    self.cam.clamp_to_map(gh);
+                    self.drag = Some((sx, sy, position.x, position.y));
+                    moved_cam = true;
+                }
+                if let Some((lx, ly, yaw0, pitch0)) = self.rotate {
+                    self.cam.yaw = yaw0 + ((position.x - lx) as f32) * 0.005;
+                    self.cam.pitch =
+                        (pitch0 + ((position.y - ly) as f32) * 0.004).clamp(0.12, 1.5);
+                    moved_cam = true;
+                }
+                if moved_cam || self.update_hover() {
+                    if let Some(w) = self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
+                (MouseButton::Left, ElementState::Pressed) => {
+                    let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                    if let Some(hit) = self.hit_button(x, y) {
+                        self.pressed = Some(hit);
+                        self.set_widget_state(Some(hit), 2);
+                        if let Some(w) = self.window {
+                            w.request_redraw();
+                        }
+                    } else if !self.hit_any_ui(x, y) {
+                        self.drag = Some((self.cursor.0, self.cursor.1, self.cursor.0, self.cursor.1));
+                    }
+                }
+                (MouseButton::Left, ElementState::Released) => {
+                    let mut redraw = false;
+                    if let Some((slot, idx)) = self.pressed.take() {
+                        let still_over = self.hit_button(self.cursor.0 as f32, self.cursor.1 as f32)
+                            == Some((slot, idx));
+                        self.set_widget_state(Some((slot, idx)), if still_over { 3 } else { 0 });
+                        if still_over {
+                            if let Some(name) = self
+                                .screen_ref(slot)
+                                .and_then(|s| s.widgets.get(idx))
+                                .map(|w| w.name.clone())
+                            {
+                                let action = ui_state::route_button_click(&name);
+                                self.handle_action(action, event_loop);
+                            }
+                        }
+                        redraw = true;
+                    } else if let Some((sx, sy, _, _)) = self.drag.take() {
+                        if (self.cursor.0 - sx).hypot(self.cursor.1 - sy) < 5.0 {
+                            redraw = self.pick_province(self.cursor.0, self.cursor.1);
+                        }
+                    }
+                    if redraw {
+                        if let Some(w) = self.window {
+                            w.request_redraw();
+                        }
+                    }
+                }
+                (MouseButton::Right | MouseButton::Middle, ElementState::Pressed) => {
+                    self.rotate = Some((
+                        self.cursor.0,
+                        self.cursor.1,
+                        self.cam.yaw,
+                        self.cam.pitch,
+                    ));
+                }
+                (MouseButton::Right | MouseButton::Middle, ElementState::Released) => {
+                    self.rotate = None;
+                }
+                _ => {}
+            },
+            WindowEvent::MouseWheel { delta, .. } => {
+                let d = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                self.cam.wheel_zoom(-d * 0.12, 0.016);
+                let gh = self
+                    .terr
+                    .height_at(self.cam.pos[0] as u32, self.cam.pos[2] as u32);
+                self.cam.clamp_to_map(gh);
+                if let Some(w) = self.window {
+                    w.request_redraw();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                let shift = self.modifiers.shift_key();
+                let ctrl = self.modifiers.control_key();
+                let changed = if code == KeyCode::Escape {
+                    if self.modal.is_some() {
+                        self.clear_slot_focus(3);
+                        self.modal = None;
+                        true
+                    } else if self.active_panel.is_some() {
+                        self.clear_slot_focus(2);
+                        self.active_panel = None;
+                        true
+                    } else {
+                        self.open_window("ingamemenu");
+                        true
+                    }
+                } else if let Some(action) = ui_state::route_key_shortcut(code, shift, ctrl) {
+                    self.handle_action(action, event_loop)
+                } else {
+                    match code {
+                        KeyCode::ArrowRight => {
+                            self.view.tick_days(1);
+                            self.rebuild_topbar();
+                            self.rebuild_active_panel();
+                            true
+                        }
+                        KeyCode::ArrowLeft => {
+                            self.view.tick_days(-1);
+                            self.rebuild_topbar();
+                            self.rebuild_active_panel();
+                            true
+                        }
+                        KeyCode::Period => {
+                            self.view.tick_days(7);
+                            self.rebuild_topbar();
+                            self.rebuild_active_panel();
+                            true
+                        }
+                        KeyCode::Comma => {
+                            self.view.tick_days(30);
+                            self.rebuild_topbar();
+                            self.rebuild_active_panel();
+                            true
+                        }
+                        KeyCode::BracketRight => {
+                            self.hour_offset = (self.hour_offset + 1).rem_euclid(24);
+                            self.rebuild_topbar();
+                            true
+                        }
+                        KeyCode::BracketLeft => {
+                            self.hour_offset = (self.hour_offset - 1).rem_euclid(24);
+                            self.rebuild_topbar();
+                            true
+                        }
+                        KeyCode::Digit1 => self.handle_action(UiAction::SetSpeed(1), event_loop),
+                        KeyCode::Digit2 => self.handle_action(UiAction::SetSpeed(2), event_loop),
+                        KeyCode::Digit3 => self.handle_action(UiAction::SetSpeed(3), event_loop),
+                        KeyCode::Digit4 => self.handle_action(UiAction::SetSpeed(4), event_loop),
+                        KeyCode::Digit5 => self.handle_action(UiAction::SetSpeed(5), event_loop),
+                        KeyCode::Home => {
+                            self.cam = Camera::new(self.view.width as f32, self.view.height as f32);
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if changed {
+                    if let Some(w) = self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if self.window.is_none() {
+                    return;
+                }
+                let (shot_saved, game_hours) = draw(self);
+                if shot_saved {
+                    event_loop.exit();
+                } else if !self.daynight.is_settled(game_hours) {
+                    if let Some(w) = self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct WaterUniforms {
+    view_proj: [[f32; 4]; 4],
+    cam_pos: [f32; 4],
+    hour_sun: [f32; 4],
+    sun_pos: [f32; 4],
+    map_size: [f32; 4],
+    time: [f32; 4],
+    sun_diffuse: [f32; 4],
+    moon_diffuse: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct RiverUniforms {
+    view_proj: [[f32; 4]; 4],
+    cam_pos: [f32; 4],
+    hour_sun: [f32; 4],
+    map_size: [f32; 4],
+    time: [f32; 4],
+}
+
+/// Render one frame inside a single render pass.
+/// Returns `(shot_saved, game_hours)`.
+fn draw(app: &mut App) -> (bool, i64) {
+    let game_hours =
+        daynight::days_from_civil(app.view.date.y, app.view.date.m, app.view.date.d) * 24
+            + app.hour_offset;
+    let (Some(gpu), Some(window)) = (app.gpu.as_ref(), app.window) else {
+        return (false, game_hours);
+    };
+    let size = window.inner_size();
+    let (sw, sh) = (size.width.max(1), size.height.max(1));
+    let view_proj = app.cam.view_proj(sw as f32 / sh as f32);
+    let vp_cm = view_proj.col_major();
+
+    let now = std::time::Instant::now();
+    let dt = app
+        .last_frame
+        .map(|t| now.duration_since(t).as_secs_f32())
+        .unwrap_or(1.0 / 60.0)
+        .min(camera::MAX_FRAME_DT);
+    app.last_frame = Some(now);
+    app.elapsed += dt;
+    app.daynight.update(dt, game_hours);
+    let hour_sun = app.daynight.hour_sun_dir();
+
+    let map_w = app.view.width as f32;
+    let map_h = app.view.height as f32;
+    let sun_x = (render::GMT_OFFSET + (0.5 - hour_sun[0]) * map_w).rem_euclid(map_w);
+    let moon_x = (sun_x + map_w * 0.5).rem_euclid(map_w);
+    let sun_pos = [sun_x, moon_x, sun_x, moon_x];
+    let eye = app.cam.eye();
+    let cam_pos = [eye[0], eye[1], eye[2], 0.0];
+    let time = [app.elapsed, render::WATER_TIME_SCALE, 0.0, 0.0];
+
+    let terrain_u = TerrainUniforms {
+        view_proj: vp_cm,
+        cam_pos,
+        hour_sun,
+        sun_pos,
+        map_mode_sel: [map_w, map_h, app.map_mode as f32, app.view.selected_pid as f32],
+        mode_params: [
+            app.view.selected_owner_idx() as f32,
+            app.view.selected_state() as f32,
+            terrain::WATER_COLOR_LIGHTNESS,
+            terrain::COLORMAP_OVERLAY_STRENGTH,
+        ],
+        map_params: [
+            app.view.width.next_power_of_two() as f32,
+            app.view.height.next_power_of_two() as f32,
+            terrain::TERRAIN_TILE_FREQ,
+            render::HDR_RANGE,
+        ],
+        sun_diffuse: render::SUN_DIFFUSE,
+        moon_diffuse: render::MOON_DIFFUSE,
+        time,
+    };
+    gpu.queue
+        .write_buffer(&gpu.terrain_buf, 0, bytemuck::bytes_of(&terrain_u));
+
+    let water_u = WaterUniforms {
+        view_proj: vp_cm,
+        cam_pos,
+        hour_sun,
+        sun_pos,
+        map_size: terrain_u.map_mode_sel,
+        time,
+        sun_diffuse: render::SUN_DIFFUSE,
+        moon_diffuse: render::MOON_DIFFUSE,
+    };
+    gpu.queue
+        .write_buffer(&gpu.water_buf, 0, bytemuck::bytes_of(&water_u));
+
+    let river_u = RiverUniforms {
+        view_proj: vp_cm,
+        cam_pos,
+        hour_sun,
+        map_size: terrain_u.map_mode_sel,
+        time,
+    };
+    gpu.queue
+        .write_buffer(&gpu.river_buf, 0, bytemuck::bytes_of(&river_u));
+
+    let f2 = app.cam.flat_fwd();
+    let fl = (f2[0] * f2[0] + f2[1] * f2[1]).sqrt().max(1e-6);
+    let r = [-f2[1] / fl, f2[0] / fl];
+    let marker_s = app.cam.pos[1] * 0.004 + 1.5;
+    let marker_u = MarkerUniforms {
+        view_proj: vp_cm,
+        right_and_size: [r[0], r[1], marker_s, marker_s * 1.4],
+    };
+    gpu.queue
+        .write_buffer(&gpu.marker_buf, 0, bytemuck::bytes_of(&marker_u));
+
+    // Sync any dirty retained UI meshes before beginning the render pass.
+    if let Some((screen, mesh)) = app.topbar.as_mut() {
+        mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
+    }
+    if let Some((screen, mesh)) = app.mapmodes.as_mut() {
+        mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
+    }
+    if let Some((_, screen, mesh)) = app.active_panel.as_mut() {
+        mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
+    }
+    if let Some((_, screen, mesh)) = app.modal.as_mut() {
+        mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
+    }
+
+    let frame = match gpu.surface.get_current_texture() {
+        Ok(f) => f,
+        Err(_) => return (false, game_hours),
+    };
+    let view = frame
+        .texture
+        .create_view(&wgpu::TextureViewDescriptor::default());
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+
+    {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("main pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+
+        if !app.flags.ui_only {
+            let frustum = terrain::Frustum::from_view_proj(vp_cm);
+            pass.set_pipeline(&gpu.terrain_pipeline);
+            pass.set_bind_group(0, &gpu.terrain_bind, &[]);
+            pass.set_vertex_buffer(0, gpu.terrain_vbuf.slice(..));
+            pass.set_index_buffer(gpu.terrain_ibuf.slice(..), wgpu::IndexFormat::Uint16);
+            for c in &gpu.terrain_chunks {
+                if frustum.intersects_aabb(c.min, c.max) {
+                    let range = if c.flat {
+                        terrain::FLAT_INDEX_OFFSET
+                            ..terrain::FLAT_INDEX_OFFSET + terrain::FLAT_INDEX_COUNT
+                    } else {
+                        0..terrain::FULL_INDEX_COUNT
+                    };
+                    pass.draw_indexed(range, c.base_vertex, 0..1);
+                }
+            }
+
+            if !app.flags.no_water && gpu.water_indices > 0 {
+                pass.set_pipeline(&gpu.water_pipeline);
+                pass.set_bind_group(0, &gpu.water_bind, &[]);
+                pass.set_vertex_buffer(0, gpu.water_vbuf.slice(..));
+                pass.set_index_buffer(gpu.water_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..gpu.water_indices, 0, 0..1);
+            }
+
+            if gpu.river_indices > 0 {
+                pass.set_pipeline(&gpu.river_pipeline);
+                pass.set_bind_group(0, &gpu.river_bind, &[]);
+                pass.set_vertex_buffer(0, gpu.river_vbuf.slice(..));
+                pass.set_index_buffer(gpu.river_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..gpu.river_indices, 0, 0..1);
+            }
+
+            if gpu.marker_count > 0 {
+                pass.set_pipeline(&gpu.marker_pipeline);
+                pass.set_bind_group(0, &gpu.marker_bind, &[]);
+                pass.set_vertex_buffer(0, gpu.marker_vbuf.slice(..));
+                pass.draw(0..6, 0..gpu.marker_count);
+            }
+        }
+
+        if !app.flags.no_screen {
+            if let Some(tex_cache) = app.tex_cache.as_ref() {
+                if let Some((_, mesh)) = app.topbar.as_ref() {
+                    mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
+                }
+                if let Some((_, mesh)) = app.mapmodes.as_ref() {
+                    mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
+                }
+                if let Some((_, _, mesh)) = app.active_panel.as_ref() {
+                    mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
+                }
+                if let Some((_, _, mesh)) = app.modal.as_ref() {
+                    mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
+                }
+            }
+        }
+    }
+
+    gpu.queue.submit(Some(enc.finish()));
+
+    let mut shot_saved = false;
+    if let Some(path) = app.flags.shot.as_deref() {
+        match gpu.save_screenshot(&frame.texture, path) {
+            Ok(()) => eprintln!("screenshot saved: {path}"),
+            Err(e) => eprintln!("screenshot failed ({path}): {e}"),
+        }
+        shot_saved = true;
+    }
+    frame.present();
+    (shot_saved, game_hours)
+}

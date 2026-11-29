@@ -1,0 +1,191 @@
+# Script localization scope member indices
+# Format: [ScopeName] followed by index\tmember_name
+
+[Ace]
+0	Owner
+0	GetName
+1	GetSurname
+2	GetCallsign
+3	GetFullName
+4	GetSheHe
+5	GetSheHeCap
+6	GetHerHim
+7	GetHerHimCap
+8	GetHerHis
+9	GetHerHisCap
+10	GetHersHis
+11	GetHersHisCap
+12	GetHerselfHimself
+13	GetHerselfHimselfCap
+14	GetWing
+15	GetWingShort
+16	GetAceType
+17	GetMissionRegion
+
+[Character]
+0	Owner
+0	GetName
+1	GetSheHe
+2	GetSheHeCap
+3	GetHerHim
+4	GetHerHimCap
+5	GetHerHis
+6	GetHerHisCap
+7	GetHersHis
+8	GetHersHisCap
+9	GetHerselfHimself
+10	GetHerselfHimselfCap
+12	GetIdeology
+11	GetIdeologyGroup
+
+[Country]
+0	GetName
+1	GetNameDef
+2	GetNameDefCap
+3	GetAdjective
+4	GetAdjectiveCap
+5	GetOldName
+6	GetOldNameDef
+7	GetOldNameDefCap
+8	GetOldAdjective
+9	GetOldAdjectiveCap
+10	GetLeader
+11	GetRulingParty
+12	GetRulingPartyLong
+13	GetRulingIdeology
+14	GetRulingIdeologyNoun
+15	GetPartySupport
+16	GetLastElection
+17	GetManpower
+18	GetFactionName
+19	GetFlag
+20	GetNameWithFlag
+21	GetCommunistParty
+22	GetDemocraticParty
+23	GetFascistParty
+24	GetNeutralParty
+25	GetAgency
+26	GetTag
+27	GetSheHe
+28	GetSheHeCap
+29	GetHerHim
+30	GetHerHimCap
+31	GetHerHis
+32	GetHerHisCap
+33	GetHersHis
+34	GetHersHisCap
+35	GetHerselfHimself
+36	GetHerselfHimselfCap
+37	GetNonIdeologyName
+38	GetNonIdeologyNameDef
+39	GetNonIdeologyNameDefCap
+40	GetNonIdeologyAdjective
+41	GetNonIdeologyAdjectiveCap
+42	GetCommunistLeader
+43	GetDemocraticLeader
+44	GetFascistLeader
+45	GetNeutralLeader
+46	GetPowerBalanceName
+47	GetPowerBalanceModDesc
+48	GetLeftSideName
+49	GetRightSideName
+50	GetActiveSideName
+51	GetTrendingSideName
+52	GetActiveRangeName
+53	GetActiveRangeModDesc
+54	GetActiveRangeRuleDesc
+55	GetActiveRangeActivationEffect
+56	GetActiveRangeDeactivationEffect
+57	GetChangeRateDesc
+58	GetBopTrendTextIcon
+
+[Country]
+0	Capital
+1	OriginalCapital
+2	Overlord
+3	FactionLeader
+
+[IndustrialOrganisation]
+0	Owner
+0	GetName
+
+[Operation]
+0	Target
+1	Initiator
+2	Operative0
+3	Operative1
+4	Operative2
+5	Operative3
+0	GetName
+
+[SpecialProject]
+0	Owner
+0	GetName
+
+[MULTIPLE]
+0	Owner
+1	Controller
+2	Occupied
+0	GetName
+1	GetID
+2	GetCapitalVictoryPointName
+3	GetContinent
+
+[UnitLeader]
+0	Owner
+0	GetName
+1	GetLeaderSkill
+2	GetRank
+3	GetSheHe
+4	GetSheHeCap
+5	GetHerHim
+6	GetHerHimCap
+7	GetHerHis
+8	GetHerHisCap
+11	GetHerselfHimself
+12	GetHerselfHimselfCap
+13	GetCodeName
+
+[PurchaseContract]
+1	Buyer
+0	Seller
+0	GetDeliveredPayment
+
+[Building]
+0	GetName
+
+[EVENT-SCOPE]
+1	This
+5	State
+6	Country
+7	Character
+8	Combatant
+9	Ace
+10	Operation
+11	Unit
+12	IndustrialOrganisation
+13	PurchaseContract
+14	SpecialProject
+1	THIS
+0	GetDateText
+1	GetDate
+2	GetYear
+3	GetMonth
+
+[Faction]
+0	Leader
+0	GetName
+
+[LocalizationEnvironment]
+1001	Building
+1002	Province
+1003	Terrain
+1004	Faction
+
+[Terrain]
+0	Terrain
+1	Controller
+0	GetName
+
+[Terrain]
+0	GetName

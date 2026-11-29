@@ -1,0 +1,43 @@
+[package]
+name = "hoi4tools"
+version = "0.1.0"
+edition = "2021"
+description = "HOI4 career profile (.pr) and save game (.hoi4) editor — Rust port of hoi4_pr.py / hoi4_pr_editor.py"
+
+[workspace]
+members = ["engine/crates/*"]
+resolver = "2"
+
+[dependencies]
+cw-parser = { path = "engine/crates/cw-parser" }
+cw-tokens = { path = "engine/crates/cw-tokens" }
+clap = { version = "4", features = ["derive"] }
+eframe = "0.29"
+rfd = "0.17.2"
+serde_json = "1"
+
+[dev-dependencies]
+cw-db = { path = "engine/crates/cw-db" }
+cw-defines = { path = "engine/crates/cw-defines" }
+cw-world = { path = "engine/crates/cw-world" }
+
+[[bin]]
+name = "hoi4tools"
+path = "src/main.rs"
+
+[[bin]]
+name = "hoi4gui"
+path = "src/gui.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# The engine's differential tests are compute-bound (multi-year
+# full-world ticks, 58MB save parses) — debug builds were 5-10x
+# slower. Optimize the test profile; keep dev builds untouched.
+[profile.test]
+opt-level = 3
+debug = 0

@@ -1,0 +1,20 @@
+[package]
+name = "cw-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Clausewitz engine port — standalone driver (Mode B, PLAN.md stage 3): loads real HOI4 game data with the ported subsystems"
+
+[dependencies]
+cw-db = { path = "../cw-db" }
+cw-defines = { path = "../cw-defines" }
+cw-map = { path = "../cw-map" }
+cw-modifier = { path = "../cw-modifier" }
+cw-parser = { path = "../cw-parser" }
+cw-script = { path = "../cw-script" }
+cw-sim = { path = "../cw-sim" }
+cw-tokens = { path = "../cw-tokens" }
+cw-world = { path = "../cw-world" }
+
+[[bin]]
+name = "cw-engine"
+path = "src/main.rs"

@@ -1,0 +1,9 @@
+[package]
+name = "cw-ui"
+version = "0.1.0"
+edition = "2021"
+description = "S4: the Clausewitz UI resource layer — .gfx sprite database, .gui screen trees, .dds/.tga texture decode, BMFont bitmap fonts (differentials against ALL shipped interface files)"
+
+[dependencies]
+cw-parser = { path = "../cw-parser" }
+cw-tokens = { path = "../cw-tokens" }

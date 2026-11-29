@@ -1,0 +1,7 @@
+[package]
+name = "cw-defines"
+version = "0.1.0"
+edition = "2021"
+description = "Clausewitz defines loader (S2): parses common/defines/*.lua — Rust port of NDefines::CDefineRegistry's load protocol"
+
+[dependencies]

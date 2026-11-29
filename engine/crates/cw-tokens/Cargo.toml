@@ -1,0 +1,7 @@
+[package]
+name = "cw-tokens"
+version = "0.1.0"
+edition = "2021"
+description = "Clausewitz binary-format lexeme token table (HOI4), S3 of the engine port"
+
+[dependencies]

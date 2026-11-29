@@ -1,0 +1,9 @@
+[package]
+name = "cw-db"
+version = "0.1.0"
+edition = "2021"
+description = "Clausewitz game-item database loader (S5): CGameItemDatabase::LoadFromDirectory protocol in Rust"
+
+[dependencies]
+cw-parser = { path = "../cw-parser" }
+cw-tokens = { path = "../cw-tokens" }

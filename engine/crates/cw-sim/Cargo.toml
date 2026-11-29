@@ -1,0 +1,7 @@
+[package]
+name = "cw-sim"
+version = "0.1.0"
+edition = "2021"
+description = "S9 simulation tick: the engine's hour clock (CGameDate) and the decompiled day-tick phase pipeline (evidence: analysis/decomp/sim/S9_TICK_PIPELINE.md)"
+
+[dependencies]

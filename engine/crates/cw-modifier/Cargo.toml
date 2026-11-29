@@ -1,0 +1,9 @@
+[package]
+name = "cw-modifier"
+version = "0.1.0"
+edition = "2021"
+description = "Clausewitz modifier system (S6): CFixedPoint math, the hardcoded modifier-definition registry (652 entries extracted from the binary), CPdxModifier read semantics, static/dynamic modifier databases"
+
+[dependencies]
+cw-parser = { path = "../cw-parser" }
+cw-tokens = { path = "../cw-tokens" }

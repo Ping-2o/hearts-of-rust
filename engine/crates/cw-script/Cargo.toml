@@ -1,0 +1,7 @@
+[package]
+name = "cw-script"
+version = "0.1.0"
+edition = "2021"
+description = "Clausewitz script-language surface (S7): keyword registry (effects+triggers), scope members, event-scope links — extracted from the engine binary"
+
+[dependencies]

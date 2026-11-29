@@ -1,0 +1,20 @@
+[package]
+name = "cw-gui"
+version = "0.1.0"
+edition = "2021"
+description = "M4 GUI shell on wgpu+winit: the map rendered from provinces.bmp with owner coloring + province-border/selection shading in the shader, keyboard time controls, seven-segment date overlay"
+
+[[bin]]
+name = "cw-gui"
+path = "src/main.rs"
+
+[dependencies]
+wgpu = "22"
+winit = "0.30"
+pollster = "0.3"
+bytemuck = { version = "1", features = ["derive"] }
+cw-map = { path = "../cw-map" }
+cw-world = { path = "../cw-world" }
+cw-ui = { path = "../cw-ui" }
+cw-parser = { path = "../cw-parser" }
+cw-tokens = { path = "../cw-tokens" }
