@@ -172,6 +172,7 @@ pub struct Definition {
 pub struct Registry {
     defs: Vec<Definition>,
     by_name: HashMap<String, u32>,
+    by_type: HashMap<u32, u32>,
     next_type: u32,
 }
 
@@ -181,6 +182,7 @@ impl Registry {
         let mut r = Registry {
             defs: Vec::with_capacity(700),
             by_name: HashMap::new(),
+            by_type: HashMap::new(),
             next_type: 0,
         };
         for line in TABLE.lines() {
@@ -199,7 +201,9 @@ impl Registry {
             let required_dlc = u32::from_str_radix(f[5].trim_start_matches("0x"), 16).unwrap_or(0);
             let name = f[6].to_string();
             let loc_key = f[7].to_string();
-            r.by_name.insert(name.clone(), r.defs.len() as u32);
+            let idx = r.defs.len() as u32;
+            r.by_name.insert(name.clone(), idx);
+            r.by_type.insert(type_id, idx);
             r.defs.push(Definition {
                 token,
                 type_id,
@@ -233,8 +237,22 @@ impl Registry {
         self.by_name.get(name).map(|&i| &self.defs[i as usize])
     }
 
+    pub fn definition_by_type(&self, type_id: u32) -> Option<&Definition> {
+        self.by_type.get(&type_id).map(|&i| &self.defs[i as usize])
+    }
+
+    pub fn name_of(&self, type_id: u32) -> Option<&str> {
+        self.definition_by_type(type_id).map(|d| d.name.as_str())
+    }
+
     pub fn type_of(&self, name: &str) -> Option<u32> {
         self.definition(name).map(|d| d.type_id)
+    }
+
+    /// Case-insensitive type lookup (matching the engine's case-insensitive
+    /// lexer token table, e.g. `army_org_Factor` -> `army_org_factor`).
+    pub fn type_of_ci(&self, name: &str) -> Option<u32> {
+        self.type_of(name).or_else(|| self.type_of(&name.to_ascii_lowercase()))
     }
 
     /// Register a runtime definition (common/modifier_definitions files).
@@ -248,7 +266,9 @@ impl Registry {
     ) -> u32 {
         let type_id = self.next_type;
         self.next_type += 1;
-        self.by_name.insert(name.to_string(), self.defs.len() as u32);
+        let idx = self.defs.len() as u32;
+        self.by_name.insert(name.to_string(), idx);
+        self.by_type.insert(type_id, idx);
         self.defs.push(Definition {
             token: 0,
             type_id,
@@ -272,7 +292,7 @@ impl Registry {
 /// A modifier set: `(ModifierType, CFixedPoint)` pairs kept sorted by type —
 /// the engine's sorted-vector + binary-search insert, faithfully modeled as
 /// a BTreeMap.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModifierSet {
     entries: std::collections::BTreeMap<u32, i64>,
 }
@@ -293,6 +313,11 @@ impl ModifierSet {
         self.get(type_id).unwrap_or(0) as f64 / SCALE as f64
     }
 
+    /// Look up the aggregated float value of a modifier by name (case-insensitive).
+    pub fn value_by_name(&self, name: &str, reg: &Registry) -> f64 {
+        reg.type_of_ci(name).map(|t| self.value(t)).unwrap_or(0.0)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -303,6 +328,47 @@ impl ModifierSet {
 
     pub fn iter(&self) -> impl Iterator<Item = (u32, i64)> + '_ {
         self.entries.iter().map(|(k, v)| (*k, *v))
+    }
+
+    /// Accumulate a fixed-point delta onto `type_id` (`CPdxModifier::AddModifier`
+    /// aggregation semantics across distinct sources in `country.calc_modifier`).
+    pub fn add_delta(&mut self, type_id: u32, delta_fp: i64) {
+        if delta_fp == 0 {
+            return;
+        }
+        let next = self.entries.get(&type_id).copied().unwrap_or(0).saturating_add(delta_fp);
+        if next == 0 {
+            self.entries.remove(&type_id);
+        } else {
+            self.entries.insert(type_id, next);
+        }
+    }
+
+    /// Accumulate a floating-point value onto `type_id` (rounded to 1e-5 fixed point).
+    pub fn add_f64(&mut self, type_id: u32, delta: f64) {
+        if delta == 0.0 || !delta.is_finite() {
+            return;
+        }
+        let fp = (delta * SCALE as f64).round() as i64;
+        self.add_delta(type_id, fp);
+    }
+
+    /// Accumulate every entry of `other` multiplied by `scale`
+    /// (`CPdxModifier::ClearAddedAndMultiply` + `AddModifier` semantics,
+    /// binary-verified at `sub_101132840` / `sub_101132aa0`).
+    pub fn merge_scaled(&mut self, other: &ModifierSet, scale: f64) {
+        if scale == 0.0 || !scale.is_finite() {
+            return;
+        }
+        for (&type_id, &val) in &other.entries {
+            let scaled = ((val as f64) * scale).round() as i64;
+            self.add_delta(type_id, scaled);
+        }
+    }
+
+    /// Accumulate every entry of `other` at scale `1.0`.
+    pub fn merge(&mut self, other: &ModifierSet) {
+        self.merge_scaled(other, 1.0);
     }
 
     /// Sorted insert semantics of ReadModifier's binary search

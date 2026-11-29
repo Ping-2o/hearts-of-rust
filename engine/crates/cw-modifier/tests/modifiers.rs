@@ -303,3 +303,27 @@ fn modifier_blocks_resolve_across_shipped_data() {
         "unresolved modifier names outside the ledger: {unexpected:?} (all unresolved: {unresolved:?})"
     );
 }
+
+#[test]
+fn modifier_set_aggregation_helpers() {
+    let reg = Registry::new();
+    let pp_fac = reg.type_of("political_power_factor").unwrap();
+    let rsf = reg.type_of_ci("RESEARCH_SPEED_FACTOR").unwrap();
+    assert_eq!(reg.name_of(pp_fac), Some("political_power_factor"));
+    assert_eq!(reg.name_of(rsf), Some("research_speed_factor"));
+
+    let mut base = cw_modifier::ModifierSet::default();
+    base.add_f64(pp_fac, 0.15);
+    base.add_f64(rsf, 0.05);
+
+    let mut stab = cw_modifier::ModifierSet::default();
+    stab.add_f64(pp_fac, 0.10);
+    base.merge_scaled(&stab, 0.5);
+
+    assert!((base.value_by_name("political_power_factor", &reg) - 0.20).abs() < 1e-6);
+    assert!((base.value_by_name("research_speed_factor", &reg) - 0.05).abs() < 1e-6);
+
+    // Canceling delta removes entry cleanly
+    base.add_f64(rsf, -0.05);
+    assert_eq!(base.get(rsf), None);
+}
