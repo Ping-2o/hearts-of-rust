@@ -6,13 +6,18 @@
 //! Run: `HOI4_DIR=<game dir> cargo run -p cw-gui --release`
 //! `CWGUI_SHOT=<path.bmp>` renders one frame, saves it, and exits.
 
+mod audio;
 mod camera;
 mod daynight;
 mod gpu_init;
 mod m1_ui;
 mod m2_ui;
+mod m3_ui;
 mod map_units;
 mod mapview;
+mod models_3d;
+mod panel_air;
+mod panel_army;
 mod panel_combat;
 mod panel_deployment;
 mod panel_diplomacy;
@@ -20,8 +25,10 @@ mod panel_economy;
 mod panel_events;
 mod panel_focus;
 mod panel_lobby;
+mod panel_naval;
 mod panel_politics;
 mod panel_tech;
+mod panel_trade_peace;
 mod render;
 mod save_ui;
 mod screens;
@@ -192,10 +199,12 @@ fn main() {
     let mut lobby = panel_lobby::LobbyState::new(bookmarks);
     lobby.active = flags.lobby;
     lobby.selected_tag = view.player_tag().to_string();
+    let audio = audio::AudioEngine::load(&dir);
 
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App {
+        game_dir: dir,
         view,
         terr,
         ui,
@@ -209,7 +218,11 @@ fn main() {
         window: None,
         gpu: None,
         tex_cache: None,
+        models_3d: None,
+        models_3d_dirty: true,
+        audio,
         cam,
+        cam_gliding: false,
         daynight: daynight::DayNight::new(start_hours),
         clock: sim_loop::SimClock::new(),
         last_sim_tick: std::time::Instant::now(),
@@ -232,6 +245,7 @@ fn main() {
         save_menu: None,
         save_screen: None,
         event_modal: None,
+        peace_modal: None,
         lobby,
         lobby_screen: None,
         tooltip: None,
@@ -243,6 +257,7 @@ fn main() {
         dec_panel: panel_politics::DecisionsPanelState::default(),
         deploy_panel: panel_deployment::DeploymentPanelState::default(),
         diplo_panel: panel_diplomacy::DiplomacyPanelState::default(),
+        m3_panels: m3_ui::M3PanelStates::default(),
         unit_sel: map_units::UnitSelection::default(),
         selected_battle: None,
         map_units_screen: None,
@@ -257,6 +272,7 @@ fn main() {
 }
 
 struct App {
+    game_dir: PathBuf,
     view: mapview::MapView,
     terr: terrain::TerrainData,
     ui: screens::Ui,
@@ -265,7 +281,11 @@ struct App {
     window: Option<&'static Window>,
     gpu: Option<Gpu>,
     tex_cache: Option<GpuTextureCache>,
+    models_3d: Option<models_3d::InstancedModelRenderer>,
+    models_3d_dirty: bool,
+    audio: audio::AudioEngine,
     cam: Camera,
+    cam_gliding: bool,
     daynight: daynight::DayNight,
     clock: sim_loop::SimClock,
     last_sim_tick: std::time::Instant,
@@ -288,6 +308,7 @@ struct App {
     save_menu: Option<save_ui::SaveMenuState>,
     save_screen: Option<(Screen, GpuScreenMesh)>,
     event_modal: Option<(Screen, GpuScreenMesh)>,
+    peace_modal: Option<(Screen, GpuScreenMesh)>,
     lobby: panel_lobby::LobbyState,
     lobby_screen: Option<(Screen, GpuScreenMesh)>,
     tooltip: Option<(Screen, GpuScreenMesh)>,
@@ -299,6 +320,7 @@ struct App {
     dec_panel: panel_politics::DecisionsPanelState,
     deploy_panel: panel_deployment::DeploymentPanelState,
     diplo_panel: panel_diplomacy::DiplomacyPanelState,
+    m3_panels: m3_ui::M3PanelStates,
     unit_sel: map_units::UnitSelection,
     selected_battle: Option<u32>,
     map_units_screen: Option<(Screen, GpuScreenMesh)>,
@@ -353,6 +375,8 @@ impl App {
             dec: &mut self.dec_panel,
             deploy: &mut self.deploy_panel,
             diplo: &mut self.diplo_panel,
+            m3: &mut self.m3_panels,
+            army_tab: self.army_tab,
             selected_battle: self.selected_battle,
         };
         match m1_ui::build_panel_screen(name, &self.ui, &self.view, &state, vp, &panels, cache) {
@@ -362,6 +386,28 @@ impl App {
                 None
             }
         }
+    }
+
+    fn rebuild_peace_modal(&mut self) {
+        self.clear_slot_focus(8);
+        if self.view.war.active_peace.is_none() {
+            self.peace_modal = None;
+            return;
+        }
+        let vp = self.viewport();
+        let state = self.ui_view_state();
+        let Some(cache) = self.tex_cache.as_mut() else {
+            return;
+        };
+        self.peace_modal = m3_ui::build_peace_modal(
+            &self.ui,
+            &self.view,
+            &state,
+            &self.m3_panels.peace,
+            vp,
+            cache,
+        )
+        .map(|s| (s, GpuScreenMesh::new()));
     }
 
     fn rebuild_save_screen(&mut self) {
@@ -415,7 +461,7 @@ impl App {
 
         // 1. Check per-widget `GuiBindings.tooltips` on the topmost visible screen.
         let mut dynamic_content: Option<ui_widgets::TooltipContent> = None;
-        for slot in [5u8, 4, 6, 3, 2, 1, 0] {
+        for slot in [8u8, 5, 4, 6, 3, 2, 1, 0] {
             if let Some(screen) = self.screen_ref(slot) {
                 if let Some((title, body)) = screen.hovered_tooltip(cursor.0, cursor.1) {
                     dynamic_content = Some(ui_widgets::TooltipContent::new(
@@ -433,7 +479,8 @@ impl App {
         let content = if let Some(c) = dynamic_content {
             c
         } else {
-            if self.event_modal.is_some()
+            if self.peace_modal.is_some()
+                || self.event_modal.is_some()
                 || self.save_screen.is_some()
                 || self.lobby.active
                 || self.modal.is_some()
@@ -519,6 +566,8 @@ impl App {
         if !self.view.pending_events().is_empty() {
             self.rebuild_event_modal();
         }
+        self.rebuild_peace_modal();
+        self.models_3d_dirty = true;
     }
 
     fn open_window(&mut self, name: &str) {
@@ -544,6 +593,7 @@ impl App {
             5 => self.event_modal.as_ref().map(|(s, _)| s),
             6 => self.lobby_screen.as_ref().map(|(s, _)| s),
             7 => self.map_units_screen.as_ref().map(|(s, _)| s),
+            8 => self.peace_modal.as_ref().map(|(s, _)| s),
             _ => None,
         }
     }
@@ -558,6 +608,7 @@ impl App {
             5 => self.event_modal.as_mut().map(|(s, _)| s),
             6 => self.lobby_screen.as_mut().map(|(s, _)| s),
             7 => self.map_units_screen.as_mut().map(|(s, _)| s),
+            8 => self.peace_modal.as_mut().map(|(s, _)| s),
             _ => None,
         }
     }
@@ -568,6 +619,7 @@ impl App {
                 gpu.upload_owner_lut(&self.view);
             }
             self.map_units_dirty = true;
+            self.models_3d_dirty = true;
         }
     }
 
@@ -634,7 +686,7 @@ impl App {
     }
 
     fn hit_button(&self, x: f32, y: f32) -> Option<(u8, usize)> {
-        for slot in [5u8, 4, 6, 3, 2, 1, 0] {
+        for slot in [8u8, 5, 4, 6, 3, 2, 1, 0] {
             if let Some(screen) = self.screen_ref(slot) {
                 if let Some(idx) = screen.button_at(x, y) {
                     return Some((slot, idx));
@@ -655,7 +707,7 @@ impl App {
     }
 
     fn hit_any_ui(&self, x: f32, y: f32) -> bool {
-        [5u8, 4, 6, 3, 2, 1, 0]
+        [8u8, 5, 4, 6, 3, 2, 1, 0]
             .into_iter()
             .any(|slot| self.screen_ref(slot).and_then(|s| s.widget_at(x, y)).is_some())
     }
@@ -681,7 +733,22 @@ impl App {
     }
 
     fn handle_widget_click(&mut self, slot: u8, name: &str, event_loop: &ActiveEventLoop) {
+        if name.starts_with("diplo_war:") || name.contains("declare_war") {
+            self.audio.play_sfx("declare_war");
+        } else if name.to_ascii_lowercase().contains("close") {
+            self.audio.play_sfx("click_close");
+        } else {
+            self.audio.play_sfx("click_ok");
+        }
         match slot {
+            8 => {
+                if m3_ui::handle_peace_modal_click(name, &mut self.view, &mut self.m3_panels.peace) {
+                    self.sync_war_map_lut();
+                    self.rebuild_peace_modal();
+                    self.rebuild_topbar();
+                    self.rebuild_active_panel();
+                }
+            }
             5 => {
                 if let panel_events::EventPopupAction::ChooseOption {
                     event_idx,
@@ -793,6 +860,8 @@ impl App {
                         dec: &mut self.dec_panel,
                         deploy: &mut self.deploy_panel,
                         diplo: &mut self.diplo_panel,
+                        m3: &mut self.m3_panels,
+                        army_tab: self.army_tab,
                         selected_battle: self.selected_battle,
                     };
                     match m1_ui::handle_active_panel_click(&pname, name, &mut self.view, &mut panels)
@@ -800,6 +869,7 @@ impl App {
                         m1_ui::PanelClickOutcome::Rebuild { rebuild_topbar } => {
                             self.sync_war_map_lut();
                             self.map_units_dirty = true;
+                            self.models_3d_dirty = true;
                             if rebuild_topbar {
                                 self.rebuild_topbar();
                             }
@@ -931,6 +1001,16 @@ impl App {
             }
             UiAction::ToggleMusic => {
                 self.music_open = !self.music_open;
+                self.rebuild_topbar();
+                true
+            }
+            UiAction::MusicTogglePlay => {
+                self.audio.toggle_music();
+                self.rebuild_topbar();
+                true
+            }
+            UiAction::MusicNextTrack => {
+                self.audio.next_track();
                 self.rebuild_topbar();
                 true
             }
@@ -1114,6 +1194,16 @@ impl ApplicationHandler for App {
             pending.river_mesh,
         )
         .expect("gpu init");
+        match models_3d::InstancedModelRenderer::load(
+            &gpu.device,
+            &gpu.queue,
+            gpu.surface_config.format,
+            &self.game_dir,
+        ) {
+            Ok(renderer) => self.models_3d = Some(renderer),
+            Err(e) => eprintln!("models_3d init skipped: {e}"),
+        }
+        self.models_3d_dirty = true;
         self.gpu = Some(gpu);
         self.tex_cache = Some(tex_cache);
 
@@ -1173,6 +1263,8 @@ impl ApplicationHandler for App {
                     let s = 0.6 * self.cam.zoomlevel() + 0.08;
                     self.cam.pos[0] -= (dx as f32 * r[0] + dy as f32 * f[0]) * s;
                     self.cam.pos[2] -= (dx as f32 * r[1] + dy as f32 * f[1]) * s;
+                    self.cam.target_pos[0] = self.cam.pos[0];
+                    self.cam.target_pos[2] = self.cam.pos[2];
                     let gh = self
                         .terr
                         .height_at(self.cam.pos[0] as u32, self.cam.pos[2] as u32);
@@ -1303,6 +1395,8 @@ impl ApplicationHandler for App {
                         dec: &mut self.dec_panel,
                         deploy: &mut self.deploy_panel,
                         diplo: &mut self.diplo_panel,
+                        m3: &mut self.m3_panels,
+                        army_tab: self.army_tab,
                         selected_battle: self.selected_battle,
                     };
                     if m1_ui::handle_panel_wheel(&pname, d, self.modifiers.shift_key(), &mut panels)
@@ -1312,11 +1406,17 @@ impl ApplicationHandler for App {
                     }
                 }
                 if !handled_by_panel {
-                    self.cam.wheel_zoom(-d * 0.12, 0.016);
+                    let (_, _, sw, sh) = self.viewport();
+                    let sw = sw.max(1.0);
+                    let sh = sh.max(1.0);
+                    let ndc_x = (cx / sw) * 2.0 - 1.0;
+                    let ndc_y = 1.0 - (cy / sh) * 2.0;
+                    self.cam.zoom_at(-d * 0.65, ndc_x, ndc_y, sw / sh);
                     let gh = self
                         .terr
                         .height_at(self.cam.pos[0] as u32, self.cam.pos[2] as u32);
                     self.cam.clamp_to_map(gh);
+                    self.cam_gliding = true;
                     self.map_units_dirty = true;
                 }
                 if let Some(w) = self.window {
@@ -1368,6 +1468,7 @@ impl ApplicationHandler for App {
                             self.view.tick_days(1);
                             self.sync_war_map_lut();
                             self.map_units_dirty = true;
+                            self.models_3d_dirty = true;
                             self.rebuild_topbar();
                             self.rebuild_active_panel();
                             if !self.view.pending_events().is_empty() {
@@ -1375,11 +1476,16 @@ impl ApplicationHandler for App {
                                 self.rebuild_event_modal();
                                 self.rebuild_topbar();
                             }
+                            if self.view.war.active_peace.is_some() {
+                                self.clock.set_paused(true);
+                                self.rebuild_peace_modal();
+                            }
                             true
                         }
                         KeyCode::ArrowLeft => {
                             self.view.tick_days(-1);
                             self.map_units_dirty = true;
+                            self.models_3d_dirty = true;
                             self.rebuild_topbar();
                             self.rebuild_active_panel();
                             true
@@ -1388,6 +1494,7 @@ impl ApplicationHandler for App {
                             self.view.tick_days(7);
                             self.sync_war_map_lut();
                             self.map_units_dirty = true;
+                            self.models_3d_dirty = true;
                             self.rebuild_topbar();
                             self.rebuild_active_panel();
                             if !self.view.pending_events().is_empty() {
@@ -1395,18 +1502,27 @@ impl ApplicationHandler for App {
                                 self.rebuild_event_modal();
                                 self.rebuild_topbar();
                             }
+                            if self.view.war.active_peace.is_some() {
+                                self.clock.set_paused(true);
+                                self.rebuild_peace_modal();
+                            }
                             true
                         }
                         KeyCode::Comma => {
                             self.view.tick_days(30);
                             self.sync_war_map_lut();
                             self.map_units_dirty = true;
+                            self.models_3d_dirty = true;
                             self.rebuild_topbar();
                             self.rebuild_active_panel();
                             if !self.view.pending_events().is_empty() {
                                 self.clock.set_paused(true);
                                 self.rebuild_event_modal();
                                 self.rebuild_topbar();
+                            }
+                            if self.view.war.active_peace.is_some() {
+                                self.clock.set_paused(true);
+                                self.rebuild_peace_modal();
                             }
                             true
                         }
@@ -1448,7 +1564,7 @@ impl ApplicationHandler for App {
                 let (shot_saved, game_hours) = draw(self);
                 if shot_saved {
                     event_loop.exit();
-                } else if !self.daynight.is_settled(game_hours) {
+                } else if !self.daynight.is_settled(game_hours) || self.cam_gliding {
                     if let Some(w) = self.window {
                         w.request_redraw();
                     }
@@ -1462,22 +1578,35 @@ impl ApplicationHandler for App {
         let now = std::time::Instant::now();
         let dt = now.duration_since(self.last_sim_tick);
         self.last_sim_tick = now;
+        let dt_secs = dt.as_secs_f32().min(camera::MAX_FRAME_DT);
+
+        self.audio.poll_next_track();
+
+        let mut need_redraw = false;
+        if self.cam_gliding {
+            self.cam_gliding = self.cam.step(dt_secs);
+            self.map_units_dirty = true;
+            need_redraw = true;
+        }
 
         if !self.clock.is_paused() && self.window.is_some() {
+            need_redraw = true;
             match self.clock.advance(dt, &mut self.view) {
                 Ok(report) if report.hours_ticked > 0 => {
                     self.hour_offset = self.view.hour as i64;
                     self.sync_war_map_lut();
                     self.map_units_dirty = true;
+                    self.models_3d_dirty = true;
                     if !self.view.pending_events().is_empty() {
                         self.clock.set_paused(true);
                         self.rebuild_event_modal();
                     }
+                    if self.view.war.active_peace.is_some() && self.peace_modal.is_none() {
+                        self.clock.set_paused(true);
+                        self.rebuild_peace_modal();
+                    }
                     self.rebuild_topbar();
                     self.rebuild_active_panel();
-                    if let Some(w) = self.window {
-                        w.request_redraw();
-                    }
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -1488,9 +1617,19 @@ impl ApplicationHandler for App {
             }
         }
 
-        match self.clock.next_tick_wait() {
-            None => event_loop.set_control_flow(ControlFlow::Wait),
-            Some(wait) => event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait)),
+        if need_redraw {
+            if let Some(w) = self.window {
+                w.request_redraw();
+            }
+        }
+
+        let frame_wait = std::time::Duration::from_millis(16);
+        match (self.clock.next_tick_wait(), self.cam_gliding) {
+            (None, false) => event_loop.set_control_flow(ControlFlow::Wait),
+            (None, true) => event_loop.set_control_flow(ControlFlow::WaitUntil(now + frame_wait)),
+            (Some(wait), _) => {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + wait.min(frame_wait)))
+            }
         }
     }
 }
@@ -1529,6 +1668,13 @@ fn draw(app: &mut App) -> (bool, i64) {
     }
     if app.map_units_dirty {
         app.rebuild_map_units_overlay();
+    }
+    if app.models_3d_dirty {
+        if let (Some(gpu), Some(models)) = (app.gpu.as_ref(), app.models_3d.as_mut()) {
+            let (land, naval) = m3_ui::build_model_instances(&app.view, &app.terr);
+            models.update_instances(&gpu.device, &gpu.queue, &land, &naval);
+        }
+        app.models_3d_dirty = false;
     }
     let (Some(gpu), Some(window)) = (app.gpu.as_ref(), app.window) else {
         return (false, game_hours);
@@ -1644,6 +1790,9 @@ fn draw(app: &mut App) -> (bool, i64) {
     if let Some((screen, mesh)) = app.event_modal.as_mut() {
         mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
     }
+    if let Some((screen, mesh)) = app.peace_modal.as_mut() {
+        mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
+    }
     if let Some((screen, mesh)) = app.tooltip.as_mut() {
         mesh.sync(&gpu.device, &gpu.queue, screen, sw, sh);
     }
@@ -1705,6 +1854,15 @@ fn draw(app: &mut App) -> (bool, i64) {
                 pass.draw_indexed(0..gpu.river_indices, 0, 0..1);
             }
 
+            if let Some(models) = app.models_3d.as_ref() {
+                models.draw(
+                    &mut pass,
+                    &gpu.queue,
+                    vp_cm,
+                    [-hour_sun[1], hour_sun[2].abs().max(0.65), -hour_sun[3]],
+                );
+            }
+
             if gpu.marker_count > 0 {
                 pass.set_pipeline(&gpu.marker_pipeline);
                 pass.set_bind_group(0, &gpu.marker_bind, &[]);
@@ -1739,6 +1897,9 @@ fn draw(app: &mut App) -> (bool, i64) {
                     mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
                 }
                 if let Some((_, mesh)) = app.event_modal.as_ref() {
+                    mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
+                }
+                if let Some((_, mesh)) = app.peace_modal.as_ref() {
                     mesh.draw(&mut pass, &gpu.ui_pipeline, tex_cache, sw, sh);
                 }
                 if let Some((_, mesh)) = app.tooltip.as_ref() {

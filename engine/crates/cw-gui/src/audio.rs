@@ -47,6 +47,7 @@ impl SfxCatalog {
     }
 
     /// Look up a sound effect file path by logical name.
+    #[allow(dead_code)]
     pub fn get(&self, name: &str) -> Option<&PathBuf> {
         self.sounds.get(name)
     }
@@ -153,6 +154,7 @@ impl AudioEngine {
     }
 
     /// Display title of the currently selected track, or `""` when empty.
+    #[allow(dead_code)]
     pub fn current_track_name(&self) -> &str {
         self.playlist
             .get(self.current_index)
@@ -161,27 +163,32 @@ impl AudioEngine {
     }
 
     /// Whether music playback is currently active.
+    #[allow(dead_code)]
     pub fn is_playing(&self) -> bool {
         self.playing
     }
 
     /// Set master volume clamped to `0.0..=1.0`.
+    #[allow(dead_code)]
     pub fn set_volume(&mut self, volume: f32) {
         let v = if volume.is_nan() { 0.0 } else { volume.clamp(0.0, 1.0) };
         self.volume = v;
     }
 
     /// Current master volume in `0.0..=1.0`.
+    #[allow(dead_code)]
     pub fn volume(&self) -> f32 {
         self.volume
     }
 
     /// All loaded playlist entries.
+    #[allow(dead_code)]
     pub fn playlist(&self) -> &[SongEntry] {
         &self.playlist
     }
 
     /// Loaded sound-effect catalog.
+    #[allow(dead_code)]
     pub fn sfx(&self) -> &SfxCatalog {
         &self.sfx
     }

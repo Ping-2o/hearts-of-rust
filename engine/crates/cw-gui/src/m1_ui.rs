@@ -2,6 +2,7 @@
 //! live hover tooltips for `cw-gui`.
 
 use crate::m2_ui;
+use crate::m3_ui::{self, M3PanelStates};
 use crate::mapview::MapView;
 use crate::panel_combat::build_combat_inspector_screen;
 use crate::panel_deployment::{
@@ -35,7 +36,7 @@ use cw_world::economy::compute_country_economy;
 use cw_world::recruit::RecruitmentQueue;
 use cw_world::{GameDate, PendingEvent, PlayerCommand};
 
-/// Mutable bundle of Milestone 1 & 2 panel states passed to panel builders & handlers.
+/// Mutable bundle of Milestone 1, 2 & 3 panel states passed to panel builders & handlers.
 pub struct PanelStates<'a> {
     pub focus: &'a mut FocusPanelState,
     pub tech: &'a mut TechPanelState,
@@ -45,6 +46,8 @@ pub struct PanelStates<'a> {
     pub dec: &'a mut DecisionsPanelState,
     pub deploy: &'a mut DeploymentPanelState,
     pub diplo: &'a mut DiplomacyPanelState,
+    pub m3: &'a mut M3PanelStates,
+    pub army_tab: u8,
     pub selected_battle: Option<u32>,
 }
 
@@ -167,6 +170,13 @@ pub fn build_panel_screen(
         "countrydecisionview" => {
             let rows = decision_rows(ui, view.available_decisions(tag));
             Ok(build_decisions_screen(ui, &rows, panels.dec, vp_size, sink))
+        }
+        "countrytradeview" | "countryarmyview" => {
+            if let Some(s) = m3_ui::build_m3_panel(name, ui, view, state, vp, panels.m3, sink) {
+                Ok(s)
+            } else {
+                Screen::load(ui, name, vp, state, sink)
+            }
         }
         _ => Screen::load(ui, name, vp, state, sink),
     }
@@ -303,6 +313,9 @@ pub fn handle_active_panel_click(
                 PanelClickOutcome::Rebuild { rebuild_topbar: true }
             }
         },
+        "countrytradeview" | "countryarmyview" => {
+            m3_ui::handle_m3_panel_click(panel_name, panels.army_tab, widget_name, view, panels.m3)
+        }
         "landcombatview" => {
             if widget_name.to_ascii_lowercase().contains("close") {
                 PanelClickOutcome::ClosePanel
@@ -360,7 +373,7 @@ pub fn handle_panel_wheel(
             panels.diplo.scroll_y = (panels.diplo.scroll_y + scroll_px).max(0.0);
             true
         }
-        _ => false,
+        other => m3_ui::handle_m3_wheel(other, panels.army_tab, scroll_px, panels.m3),
     }
 }
 

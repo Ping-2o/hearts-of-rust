@@ -339,6 +339,7 @@ impl Camera {
     /// The engine's wheel zoom (HandleInput `sub_1018521c0`): height moves by
     /// `ZOOM_SPEED × dt × zoom_speed_mult(zoomlevel)` in the direction the
     /// wheel scrolls (positive = zoom out), updating the zoom-to-pitch curve.
+    #[allow(dead_code)]
     pub fn wheel_zoom(&mut self, dir: f32, dt: f32) {
         let dt = dt.min(MAX_FRAME_DT);
         let mult = zoom_speed_mult(self.zoomlevel());

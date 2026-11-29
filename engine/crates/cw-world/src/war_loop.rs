@@ -5,10 +5,20 @@
 //! and day rollover so movement, combat, province captures, reinforcement,
 //! deployment, capitulation, peace annexation, and war AI execute as one loop.
 
+use crate::air::{AirManager, AirMission};
 use crate::diplomacy::{DiplomacyState, PeaceReport, VictoryPointMap};
+use crate::fronts::FrontManager;
+use crate::naval::{NavalManager, NavalMission};
+use crate::occupation::OccupationManager;
+use crate::peace::{PeaceConference, WarScoreEntry};
 use crate::recruit::{
     find_template, reinforce_divisions_day, RecruitmentQueue, ReinforceTarget,
 };
+use crate::strategic_ai::{
+    evaluate_strategic_ai, NeighborThreat, StrategicAiDecision, StrategicAiInput,
+};
+use crate::supply::SupplyNetwork;
+use crate::trade::{ResourceKind, TradeState};
 use crate::units::{
     compute_template_stats, Division, UnitManager, MAP_SCALE_PIXEL_TO_KM,
 };
@@ -37,7 +47,8 @@ pub struct WarHourSummary {
     pub ai_orders_issued: usize,
 }
 
-/// Live Milestone 2 military, combat, diplomacy, recruitment, and AI state.
+/// Live Milestone 2 & 3 military, combat, diplomacy, supply, fronts, air, naval,
+/// trade, occupation, peace, recruitment, and AI state.
 #[derive(Clone, Debug)]
 pub struct WarRuntime {
     pub units: UnitManager,
@@ -48,6 +59,15 @@ pub struct WarRuntime {
     pub manpower_pool: HashMap<String, i64>,
     pub adj: Adjacency,
     pub centroids: Vec<(f32, f32)>,
+    /// Milestone 3 subsystems.
+    pub supply: SupplyNetwork,
+    pub fronts: FrontManager,
+    pub air: AirManager,
+    pub naval: NavalManager,
+    pub trade: TradeState,
+    pub occupation: OccupationManager,
+    pub active_peace: Option<PeaceConference>,
+    pub day_counter: u64,
     /// Set `true` whenever a province/state controller or owner changes so GUI
     /// callers refresh the GPU owner LUT live.
     pub map_dirty: bool,
@@ -65,6 +85,16 @@ impl WarRuntime {
         let diplo = DiplomacyState::from_world(world);
         let combat = LandCombatManager::new(19360101);
         let manpower_pool = seed_manpower_pools(world, &units);
+        let supply = SupplyNetwork::from_world(world);
+        let fronts = FrontManager::auto_organize_from_units(world, &units);
+        let air = AirManager::spawn_from_world(world);
+        let naval = NavalManager::spawn_from_world(world);
+        let trade = if !world.game_dir.as_os_str().is_empty() {
+            TradeState::load(&world.game_dir).unwrap_or_else(|_| TradeState::new(HashMap::new()))
+        } else {
+            TradeState::new(HashMap::new())
+        };
+        let occupation = OccupationManager::new();
         Self {
             units,
             combat,
@@ -74,6 +104,14 @@ impl WarRuntime {
             manpower_pool,
             adj,
             centroids,
+            supply,
+            fronts,
+            air,
+            naval,
+            trade,
+            occupation,
+            active_peace: None,
+            day_counter: 0,
             map_dirty: false,
         }
     }
@@ -180,12 +218,72 @@ impl WarRuntime {
         // 2. Hourly combat tick + sync org/strength + retreats/advances.
         self.step_combat_hour(world, &mut summary);
 
-        // 3. Daily war pass (reinforce, recruit, diplomacy/peace, war AI).
+        // 2b. Hourly air warfare & naval warfare ticks (plus amphibious landings).
+        {
+            let diplo = &self.diplo;
+            let _air_regions = self.air.step_air_tick(world, |a, b| diplo.are_at_war(a, b));
+            let naval_rep = self.naval.step_naval_hour(world, |a, b| diplo.are_at_war(a, b));
+            for landing in naval_rep.landings {
+                let mut landed_any = false;
+                for did in landing.div_ids {
+                    if let Some(d) = self.units.division_mut(did) {
+                        d.province = landing.target_prov;
+                        d.path.clear();
+                        d.move_progress_hours = 0.0;
+                        d.move_required_hours = 0.0;
+                        d.retreating = false;
+                        landed_any = true;
+                    }
+                }
+                if landed_any {
+                    let prev = self.units.province_controllers.get(&landing.target_prov).cloned();
+                    if prev.as_deref() != Some(landing.owner.as_str()) {
+                        self.units
+                            .province_controllers
+                            .insert(landing.target_prov, landing.owner.clone());
+                        update_state_controller_for_province(
+                            world,
+                            &mut self.units,
+                            landing.target_prov,
+                        );
+                        summary.provinces_captured += 1;
+                        self.map_dirty = true;
+                    }
+                }
+            }
+        }
+
+        // 3. Daily war pass (reinforce, recruit, supply, fronts, occupation, trade, diplomacy/peace, AI).
         if day_rolled_over {
             self.step_daily_war(world, player_tag, &mut summary);
         }
 
         summary
+    }
+
+    fn combat_modifiers_for(&self, div: &Division, battle_prov: u32, is_attacker: bool) -> UnitStatModifiers {
+        let (cas_bonus, air_def_pen) = self.air.ground_combat_modifiers(battle_prov, &div.owner);
+        let planning = if is_attacker {
+            self.fronts.planning_bonus_for(div.id)
+        } else {
+            0.0
+        };
+        let (lead_att, lead_def) = self.fronts.combat_bonuses_for(div.id);
+        let sup_ratio = self.supply.province_supply_ratio(div.province).clamp(0.0, 1.0);
+        let supply_pen = if sup_ratio < 0.99 {
+            -(1.0 - sup_ratio) * 0.35
+        } else {
+            0.0
+        };
+        let att_mod = (cas_bonus + planning + lead_att + supply_pen).clamp(-0.6, 1.5);
+        let def_mod = (air_def_pen + lead_def + supply_pen).clamp(-0.6, 1.5);
+        UnitStatModifiers {
+            soft_attack_factor: att_mod,
+            hard_attack_factor: att_mod,
+            defense_factor: def_mod,
+            breakthrough_factor: att_mod,
+            ..UnitStatModifiers::default()
+        }
     }
 
     fn trigger_battle(
@@ -201,7 +299,8 @@ impl WarRuntime {
             .get(&(target_prov as i64))
             .map(|p| p.terrain.as_str())
             .unwrap_or("plains");
-        let att_comb = build_combatant(world, &att_div, from_prov);
+        let att_mods = self.combat_modifiers_for(&att_div, target_prov, true);
+        let att_comb = build_combatant_with_mods(world, &att_div, from_prov, &att_mods);
 
         let def_divs: Vec<Division> = self
             .units
@@ -220,7 +319,10 @@ impl WarRuntime {
         let def_ids: Vec<u32> = def_divs.iter().map(|d| d.id).collect();
         let defenders: Vec<ManagerCombatant> = def_divs
             .iter()
-            .map(|d| build_combatant(world, d, target_prov))
+            .map(|d| {
+                let mods = self.combat_modifiers_for(d, target_prov, false);
+                build_combatant_with_mods(world, d, target_prov, &mods)
+            })
             .collect();
 
         let bid = self
@@ -404,7 +506,63 @@ impl WarRuntime {
         player_tag: Option<&str>,
         summary: &mut WarHourSummary,
     ) {
-        // 3a. Daily reinforcement of damaged divisions.
+        self.day_counter = self.day_counter.saturating_add(1);
+
+        // 3a. Daily supply network recompute + fuel/supply attrition.
+        let state_ctrls_u32: HashMap<u32, String> = self
+            .units
+            .state_controllers
+            .iter()
+            .filter(|(&sid, _)| sid > 0)
+            .map(|(&sid, c)| (sid as u32, c.clone()))
+            .collect();
+        self.supply.recompute_supply(
+            world,
+            &self.adj,
+            &self.units.province_controllers,
+            &self.units.divisions,
+        );
+        let mut country_oil: HashMap<String, f32> = HashMap::new();
+        for tag in world.countries.keys() {
+            let bal = self.trade.compute_balance(world, tag, &state_ctrls_u32, [0.0; 6]);
+            let net_oil = bal.net_of(ResourceKind::Oil).max(0.0);
+            if net_oil > 0.0 {
+                country_oil.insert(tag.clone(), net_oil);
+            }
+        }
+        let _supply_statuses =
+            self.supply
+                .step_supply_day(world, &mut self.units.divisions, &country_oil);
+
+        // 3b. Daily frontlines & battleplan orders.
+        let front_orders = {
+            let diplo = &self.diplo;
+            self.fronts.step_frontlines_day(
+                &self.adj,
+                &self.units.province_controllers,
+                &self.units,
+                |a, b| diplo.are_at_war(a, b),
+            )
+        };
+        for (div_id, target_prov) in front_orders {
+            summary.ai_orders_issued += self.order_divisions_move(world, &[div_id], target_prov);
+        }
+
+        // 3c. Daily occupation resistance/compliance tick & hostile trade cancellation.
+        self.occupation.sync_from_world(world, &state_ctrls_u32);
+        {
+            let diplo = &self.diplo;
+            let _sabotage = self.occupation.tick_day(
+                world,
+                &state_ctrls_u32,
+                |tag| diplo.enemies_of(tag).is_empty(),
+                self.day_counter,
+            );
+            self.trade
+                .cancel_hostile_deals(|a, b| diplo.are_at_war(a, b));
+        }
+
+        // 3d. Daily reinforcement of damaged divisions.
         let mut by_tag: HashMap<String, Vec<ReinforceTarget>> = HashMap::new();
         for d in &self.units.divisions {
             if d.strength < 0.999 || d.equipment_fill < 0.999 || d.manpower < d.max_manpower {
@@ -471,7 +629,7 @@ impl WarRuntime {
             }
         }
 
-        // 3c. Daily diplomacy, capitulation, and peace annexation.
+        // 3f. Daily diplomacy, capitulation, and peace annexation.
         let peace = self
             .diplo
             .tick_day(world, &self.vps, &mut self.units.province_controllers);
@@ -485,6 +643,26 @@ impl WarRuntime {
                     }
                     self.map_dirty = true;
                 }
+                if let Some(ptag) = player_tag {
+                    if self.active_peace.is_none()
+                        && (rep.winner == ptag || rep.loser == ptag)
+                    {
+                        let mut conf = PeaceConference::new(
+                            rep.war_id,
+                            rep.war_id,
+                            vec![WarScoreEntry::new(&rep.winner, 100.0)],
+                            vec![rep.loser.clone()],
+                            world,
+                        );
+                        if conf.contested_states.is_empty() && !rep.annexed_states.is_empty() {
+                            conf.contested_states = rep.annexed_states.clone();
+                            conf.finished = false;
+                        }
+                        if !conf.contested_states.is_empty() {
+                            self.active_peace = Some(conf);
+                        }
+                    }
+                }
                 // Disband defeated country's remaining divisions after annexation.
                 self.units.divisions.retain(|d| d.owner != rep.loser);
                 self.combat
@@ -494,7 +672,7 @@ impl WarRuntime {
             summary.peace_reports = peace;
         }
 
-        // 3d. Daily war AI for every warring AI country (skipping player_tag).
+        // 3g. Daily war AI for every warring AI country (skipping player_tag).
         let mut warring_tags: Vec<String> = self
             .diplo
             .wars
@@ -508,8 +686,8 @@ impl WarRuntime {
         warring_tags.dedup();
 
         let ai_cfg = WarAiConfig::default();
-        for tag in warring_tags {
-            let snap = self.build_ai_snapshot(world, &tag);
+        for tag in &warring_tags {
+            let snap = self.build_ai_snapshot(world, tag);
             if snap.enemies.is_empty() || snap.divisions.is_empty() {
                 continue;
             }
@@ -533,6 +711,259 @@ impl WarRuntime {
                     WarAiOrder::PrioritizeEquipment { .. } => {}
                 }
             }
+        }
+
+        // 3h. Daily strategic AI for active AI nations (skipping player_tag).
+        self.step_strategic_ai(world, player_tag, &warring_tags, &state_ctrls_u32, summary);
+    }
+
+    fn step_strategic_ai(
+        &mut self,
+        world: &mut World,
+        player_tag: Option<&str>,
+        warring_tags: &[String],
+        state_ctrls: &HashMap<u32, String>,
+        summary: &mut WarHourSummary,
+    ) {
+        let mut ai_tags: Vec<String> = warring_tags.to_vec();
+        // Also evaluate majors with armies or active justifications on a 7-day cadence.
+        if self.day_counter % 7 == 1 {
+            for major in ["GER", "SOV", "ENG", "FRA", "ITA", "USA", "JAP"] {
+                if Some(major) != player_tag && world.countries.contains_key(major) {
+                    ai_tags.push(major.to_string());
+                }
+            }
+        }
+        ai_tags.sort();
+        ai_tags.dedup();
+
+        for tag in ai_tags {
+            if Some(tag.as_str()) == player_tag {
+                continue;
+            }
+            let input = self.build_strategic_ai_input(world, &tag, state_ctrls);
+            let decisions = evaluate_strategic_ai(&input);
+            for dec in decisions {
+                match dec {
+                    StrategicAiDecision::AssignArmyToFront { army_id, target_tag } => {
+                        if self
+                            .fronts
+                            .create_frontline(
+                                army_id,
+                                &target_tag,
+                                &self.adj,
+                                &self.units.province_controllers,
+                            )
+                            .is_ok()
+                        {
+                            summary.ai_orders_issued += 1;
+                        }
+                    }
+                    StrategicAiDecision::ExecuteBattleplan { army_id, execute } => {
+                        self.fronts.toggle_execute(army_id, execute);
+                        summary.ai_orders_issued += 1;
+                    }
+                    StrategicAiDecision::AssignAirWing {
+                        wing_id,
+                        region_id,
+                        mission,
+                    } => {
+                        let am = match mission {
+                            "air_superiority" => AirMission::AirSuperiority,
+                            "cas" => AirMission::CloseAirSupport,
+                            "interception" => AirMission::Interception,
+                            "strategic_bombing" => AirMission::StrategicBombing,
+                            "naval_strike" => AirMission::NavalStrike,
+                            _ => AirMission::AirSuperiority,
+                        };
+                        if self.air.assign_wing(wing_id, region_id, am).is_ok() {
+                            summary.ai_orders_issued += 1;
+                        }
+                    }
+                    StrategicAiDecision::AssignTaskForce {
+                        tf_id,
+                        region_id,
+                        mission,
+                    } => {
+                        let nm = match mission {
+                            "strike_force" => NavalMission::StrikeForce,
+                            "convoy_raiding" => NavalMission::ConvoyRaiding,
+                            "convoy_escort" => NavalMission::ConvoyEscort,
+                            "naval_invasion_support" => NavalMission::NavalInvasionSupport,
+                            _ => NavalMission::Patrol,
+                        };
+                        self.naval.assign_mission(tf_id, nm, vec![region_id]);
+                        summary.ai_orders_issued += 1;
+                    }
+                    StrategicAiDecision::ImportResource { resource, factories } => {
+                        if let Some(kind) = ResourceKind::from_key(&resource) {
+                            if let Some(exp) = self.find_best_exporter(world, &tag, kind, state_ctrls)
+                            {
+                                self.trade.set_trade_deal(&tag, &exp, kind, factories.max(1));
+                            }
+                        }
+                    }
+                    StrategicAiDecision::QueueConstruction { kind } => {
+                        if let Some(cap) = world.countries.get(&tag).and_then(|c| c.capital) {
+                            if let Some(cs) =
+                                world.countries.get_mut(&tag).and_then(|c| c.state.as_mut())
+                            {
+                                if cs.construction_lines.len() < 4 {
+                                    let cost = if kind == "arms_factory" { 7200.0 } else { 10800.0 };
+                                    cs.construction_lines.push(crate::ConstructionLine {
+                                        building: kind,
+                                        state: cap,
+                                        level: 1,
+                                        progress: 0.0,
+                                        speed: 5.0,
+                                        cost,
+                                        instant_build: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    StrategicAiDecision::DeclareWar(target) => {
+                        let _ = self.diplo.declare_war(world, &tag, &target);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn find_best_exporter(
+        &self,
+        world: &World,
+        importer: &str,
+        kind: ResourceKind,
+        state_ctrls: &HashMap<u32, String>,
+    ) -> Option<String> {
+        let mut best: Option<(String, f32)> = None;
+        for cand in world.countries.keys() {
+            if cand == importer || self.diplo.are_at_war(importer, cand) {
+                continue;
+            }
+            let avail = self.trade.available_for_export(world, cand, state_ctrls)[kind.index()];
+            if avail >= 4.0 && best.as_ref().is_none_or(|(_, b)| avail > *b) {
+                best = Some((cand.clone(), avail));
+            }
+        }
+        best.map(|(t, _)| t)
+    }
+
+    fn build_strategic_ai_input(
+        &self,
+        world: &World,
+        tag: &str,
+        state_ctrls: &HashMap<u32, String>,
+    ) -> StrategicAiInput {
+        let enemies = self.diplo.enemies_of(tag);
+        let at_war = !enemies.is_empty();
+        let cs = world.countries.get(tag).and_then(|c| c.state.as_ref());
+        let ideology = cs
+            .and_then(|s| s.politics.as_ref())
+            .map(|p| p.ruling_party.clone())
+            .unwrap_or_else(|| "neutrality".to_string());
+        let pp = cs.map(|s| s.political_power as f32).unwrap_or(0.0);
+        let active_constructions = cs.map(|s| s.construction_lines.len()).unwrap_or(0);
+        let mut civ = 0u32;
+        let mut mil = 0u32;
+        for st in world.states.values() {
+            if st.owner.as_deref() == Some(tag) {
+                civ += st.buildings.get("industrial_complex").copied().unwrap_or(0).max(0) as u32;
+                mil += st.buildings.get("arms_factory").copied().unwrap_or(0).max(0) as u32;
+            }
+        }
+        let bal = self.trade.compute_balance(world, tag, state_ctrls, [0.0; 6]);
+        let deficits = [
+            ("oil".to_string(), bal.deficit_of(ResourceKind::Oil)),
+            ("aluminium".to_string(), bal.deficit_of(ResourceKind::Aluminium)),
+            ("rubber".to_string(), bal.deficit_of(ResourceKind::Rubber)),
+            ("tungsten".to_string(), bal.deficit_of(ResourceKind::Tungsten)),
+            ("steel".to_string(), bal.deficit_of(ResourceKind::Steel)),
+            ("chromium".to_string(), bal.deficit_of(ResourceKind::Chromium)),
+        ];
+        let neighbors: Vec<NeighborThreat> = enemies
+            .iter()
+            .map(|e| NeighborThreat {
+                tag: e.clone(),
+                ideology: world
+                    .countries
+                    .get(e)
+                    .and_then(|c| c.state.as_ref())
+                    .and_then(|s| s.politics.as_ref())
+                    .map(|p| p.ruling_party.clone())
+                    .unwrap_or_else(|| "neutrality".to_string()),
+                relative_strength: 1.2,
+                at_war: true,
+                has_wargoal: false,
+                is_ally: false,
+            })
+            .collect();
+        let idle_air_wings: Vec<(u32, String)> = self
+            .air
+            .wings_for_country(tag)
+            .into_iter()
+            .filter(|w| w.count > 0 && w.mission == AirMission::None)
+            .map(|w| (w.id, w.role.label().to_ascii_lowercase()))
+            .collect();
+        let mut contested_air_regions: Vec<u32> = self
+            .units
+            .divisions
+            .iter()
+            .filter(|d| enemies.contains(&d.owner))
+            .filter_map(|d| self.air.province_to_region.get(&d.province).copied())
+            .collect();
+        contested_air_regions.sort_unstable();
+        contested_air_regions.dedup();
+        let idle_task_forces: Vec<(u32, u32)> = self
+            .naval
+            .task_forces
+            .iter()
+            .filter(|tf| tf.owner == tag && tf.mission == NavalMission::Hold && !tf.ships.is_empty())
+            .map(|tf| (tf.id, tf.ships.len() as u32))
+            .collect();
+        let contested_sea_regions: Vec<u32> = self
+            .naval
+            .task_forces
+            .iter()
+            .filter(|tf| enemies.contains(&tf.owner))
+            .filter_map(|tf| self.air.province_to_region.get(&tf.location_prov).copied())
+            .collect();
+        let armies = self.fronts.armies_of(tag);
+        let armies_without_front: Vec<u32> = armies
+            .iter()
+            .filter(|a| a.frontline.is_none())
+            .map(|a| a.id)
+            .collect();
+        let armies_with_ready_plan: Vec<u32> = armies
+            .iter()
+            .filter(|a| a.frontline.as_ref().is_some_and(|f| !f.executing))
+            .map(|a| a.id)
+            .collect();
+        StrategicAiInput {
+            tag: tag.to_string(),
+            ideology,
+            year: 1936 + (self.day_counter / 365) as i32,
+            world_tension: self.diplo.world_tension,
+            at_war,
+            pp,
+            manpower: self.manpower_pool.get(tag).copied().unwrap_or(0),
+            civ_factories: civ,
+            mil_factories: mil,
+            available_civ: civ.saturating_sub(bal.civ_paid),
+            enemies,
+            neighbors,
+            resource_deficits: deficits,
+            active_constructions,
+            idle_air_wings,
+            contested_air_regions,
+            idle_task_forces,
+            contested_sea_regions,
+            armies_without_front,
+            armies_with_ready_plan,
+            ..StrategicAiInput::default()
         }
     }
 
@@ -629,7 +1060,17 @@ impl WarRuntime {
 /// Build a [`ManagerCombatant`] for `div` using `cw_combat::calculate_active_unit_stats`
 /// from its division template (or a 9-battalion infantry fallback).
 pub fn build_combatant(world: &World, div: &Division, from_province: u32) -> ManagerCombatant {
-    let stats = compute_division_combat_stats(world, div);
+    build_combatant_with_mods(world, div, from_province, &UnitStatModifiers::default())
+}
+
+/// Build a [`ManagerCombatant`] applying live Milestone 3 air, planning, leader, and supply modifiers.
+pub fn build_combatant_with_mods(
+    world: &World,
+    div: &Division,
+    from_province: u32,
+    mods: &UnitStatModifiers,
+) -> ManagerCombatant {
+    let stats = compute_division_combat_stats_with_mods(world, div, mods);
     let mut c = ManagerCombatant::from_stats(div.id, &div.owner, &div.name, stats, from_province);
     c.org = div.org.clamp(0.0, c.max_org);
     c.strength = (c.max_hp * div.strength.clamp(0.0, 1.0)).max(0.01);
@@ -638,6 +1079,15 @@ pub fn build_combatant(world: &World, div: &Division, from_province: u32) -> Man
 
 /// Compute [`ActiveUnitStats`] for a live division from its template battalions.
 pub fn compute_division_combat_stats(world: &World, div: &Division) -> ActiveUnitStats {
+    compute_division_combat_stats_with_mods(world, div, &UnitStatModifiers::default())
+}
+
+/// Compute [`ActiveUnitStats`] for a live division with explicit [`UnitStatModifiers`].
+pub fn compute_division_combat_stats_with_mods(
+    world: &World,
+    div: &Division,
+    mods: &UnitStatModifiers,
+) -> ActiveUnitStats {
     let battalions: Vec<BattalionSpec> = match find_template(world, &div.owner, &div.template) {
         Some(tpl) if !tpl.regiments.is_empty() || !tpl.support.is_empty() => tpl
             .regiments
@@ -647,12 +1097,7 @@ pub fn compute_division_combat_stats(world: &World, div: &Division) -> ActiveUni
             .collect(),
         _ => vec![default_infantry_battalion(); 9],
     };
-    calculate_active_unit_stats(
-        &battalions,
-        div.strength,
-        div.equipment_fill,
-        &UnitStatModifiers::default(),
-    )
+    calculate_active_unit_stats(&battalions, div.strength, div.equipment_fill, mods)
 }
 
 fn battalion_spec_for(unit_type: &str, is_support: bool) -> BattalionSpec {

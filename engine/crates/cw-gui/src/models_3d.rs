@@ -154,6 +154,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 const INITIAL_INSTANCE_CAPACITY: usize = 64;
 
 /// One GPU mesh + diffuse texture + grow-only hardware instance buffer.
+#[allow(dead_code)]
 pub struct InstancedModelBatch {
     pub mesh_name: String,
     pub from_game_asset: bool,
@@ -167,6 +168,7 @@ pub struct InstancedModelBatch {
     instance_count: u32,
 }
 
+#[allow(dead_code)]
 impl InstancedModelBatch {
     /// Number of vertices in the uploaded mesh.
     pub fn vertex_count(&self) -> u32 {
@@ -547,6 +549,32 @@ fn extract_mesh_geometry(asset: &MeshAsset) -> Option<ExtractedMesh> {
     })
 }
 
+fn normalize_mesh_unit(vertices: &mut [ModelVertex]) {
+    if vertices.is_empty() {
+        return;
+    }
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for v in vertices.iter() {
+        for i in 0..3 {
+            min_p[i] = min_p[i].min(v.pos[i]);
+            max_p[i] = max_p[i].max(v.pos[i]);
+        }
+    }
+    let cx = 0.5 * (min_p[0] + max_p[0]);
+    let cz = 0.5 * (min_p[2] + max_p[2]);
+    let extent = (max_p[0] - min_p[0])
+        .max(max_p[1] - min_p[1])
+        .max(max_p[2] - min_p[2])
+        .max(1e-4);
+    let inv = 1.0 / extent;
+    for v in vertices.iter_mut() {
+        v.pos[0] = (v.pos[0] - cx) * inv;
+        v.pos[1] = (v.pos[1] - min_p[1]) * inv;
+        v.pos[2] = (v.pos[2] - cz) * inv;
+    }
+}
+
 fn load_first_candidate_mesh(
     game_dir: &Path,
     candidates: &[&str],
@@ -578,7 +606,8 @@ fn load_batch_from_candidates(
     fallback_size: [f32; 3],
 ) -> InstancedModelBatch {
     let (mesh_name, from_game_asset, vertices, indices, tex_view) =
-        if let Some((rel, geom)) = load_first_candidate_mesh(game_dir, candidates) {
+        if let Some((rel, mut geom)) = load_first_candidate_mesh(game_dir, candidates) {
+            normalize_mesh_unit(&mut geom.vertices);
             let mesh_dir = Path::new(&rel).parent().unwrap_or(Path::new("gfx/models"));
             let view = upload_diffuse_texture(device, queue, game_dir, mesh_dir, &geom.diffuse_file)
                 .unwrap_or_else(|| make_flat_texture(device, queue, [220, 220, 220, 255]));
