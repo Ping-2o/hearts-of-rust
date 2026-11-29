@@ -1,8 +1,15 @@
 //! Interactive event popup modal (`country_event` / `news_event`) rendered
-//! directly onto a [`Screen`] with HOI4 sprites, BMFont text, and clickable
-//! `event_opt:{event_idx}:{option_idx}` option buttons.
+//! from HOI4's shipped `.gui` templates (`EventWindow`, `EventWindow_News`, and
+//! `event_option_entry` in `interface/eventwindow.gui`) via
+//! [`Screen::load_with_bindings`].
+//!
+//! A lightweight synthetic fallback is used ONLY when `ui.gui.windows` does not
+//! contain `"EventWindow"` (e.g. headless unit tests with an empty [`Ui`]).
 
-use crate::screens::{Screen, ScreenQuad, ScreenWidget, TexId, TexKey, TextureSink, Ui};
+use crate::screens::{
+    GridEntrySpec, GuiBindings, Screen, ScreenQuad, ScreenWidget, TexId, TexKey, TextureSink, Ui,
+    UiViewState,
+};
 use crate::ui_bind::{decode_image_file, normalize_tex_path};
 use cw_ui::loc::styled_runs;
 use cw_ui::{Rgba, SpriteDef, SpriteKind};
@@ -46,7 +53,242 @@ pub fn handle_event_click(widget_name: &str) -> EventPopupAction {
 }
 
 /// Build a centered HOI4 event modal [`Screen`] for `ev`.
+///
+/// Loads the shipped `"EventWindow_News"` (when `ev.is_news`) or `"EventWindow"`
+/// from `interface/eventwindow.gui` via [`Screen::load_with_bindings`] and stamps
+/// real `"event_option_entry"` templates for every choice. Falls back to a
+/// minimal synthetic layout only when `ui.gui.windows` has no `"EventWindow"`.
 pub fn build_event_popup(
+    ui: &Ui,
+    ev: &EventPopupData,
+    viewport: (f32, f32),
+    sink: &mut impl TextureSink,
+) -> Screen {
+    let preferred = if ev.is_news {
+        "EventWindow_News"
+    } else {
+        "EventWindow"
+    };
+    let window_name = if ui.gui.windows.contains_key(preferred) {
+        Some(preferred)
+    } else if ui.gui.windows.contains_key("EventWindow") {
+        Some("EventWindow")
+    } else {
+        None
+    };
+
+    if let Some(win) = window_name {
+        if let Ok(screen) = build_event_popup_gui(ui, win, ev, viewport, sink) {
+            return screen;
+        }
+    }
+
+    build_event_popup_fallback(ui, ev, viewport, sink)
+}
+
+fn resolve_event_picture_sprite(ui: &Ui, picture: &str) -> Option<String> {
+    if picture.is_empty() {
+        return None;
+    }
+    if ui.gfx.sprites.contains_key(picture) {
+        return Some(picture.to_string());
+    }
+    if !picture.starts_with("GFX_") {
+        let prefixed = format!("GFX_{picture}");
+        if ui.gfx.sprites.contains_key(&prefixed) {
+            return Some(prefixed);
+        }
+    }
+    None
+}
+
+fn build_event_popup_gui(
+    ui: &Ui,
+    window_name: &str,
+    ev: &EventPopupData,
+    viewport: (f32, f32),
+    sink: &mut impl TextureSink,
+) -> Result<Screen, String> {
+    let (vw, vh) = (viewport.0.max(320.0), viewport.1.max(240.0));
+    let mut bindings = GuiBindings::default();
+
+    let title_text = localize(ui, &ev.title);
+    let title_display = if title_text.is_empty() {
+        ev.id.as_str()
+    } else {
+        title_text
+    };
+    bindings
+        .texts
+        .insert("Title".to_string(), title_display.to_string());
+
+    let desc_text = localize(ui, &ev.desc);
+    bindings
+        .texts
+        .insert("Description".to_string(), desc_text.to_string());
+
+    if let Some(pic_sprite) = resolve_event_picture_sprite(ui, &ev.picture) {
+        bindings.sprites.insert("event_picture".to_string(), pic_sprite);
+    }
+
+    bindings.hidden.insert("btn_minimize".to_string());
+
+    let fallback_opts = ["OK".to_string()];
+    let opts_slice: &[String] = if ev.options.is_empty() {
+        &fallback_opts
+    } else {
+        &ev.options
+    };
+    let n = opts_slice.len();
+    let is_news_win = window_name == "EventWindow_News";
+
+    // `options_grid` in `eventwindow.gui` declares a placeholder `size = { 300 30 }`
+    // (smaller than a single 352×48 `event_option_entry`), because vanilla HOI4
+    // resizes `options_grid` dynamically in C++. Stamping `event_option_entry`
+    // inside `bottom_Window` with `pos_override` preserves exact `.gui` placement
+    // without `options_grid`'s 30px height clipping/culling options 2+.
+    let mut entries = Vec::with_capacity(n);
+    if is_news_win {
+        let step_y = if n <= 3 {
+            47.0
+        } else {
+            ((145.0 - 48.0) / (n.saturating_sub(1).max(1) as f32)).max(32.0)
+        };
+        let total_h = (n.saturating_sub(1) as f32) * step_y + 48.0;
+        let start_y = (358.0 - total_h).clamp(250.0, 310.0);
+        for (opt_idx, opt_key) in opts_slice.iter().enumerate() {
+            entries.push(make_option_entry(
+                ui,
+                ev.event_idx,
+                opt_idx,
+                opt_key,
+                Some((88.0, start_y + opt_idx as f32 * step_y)),
+            ));
+        }
+    } else {
+        let step_y = if n <= 4 {
+            47.0
+        } else {
+            ((206.0 - 48.0) / (n.saturating_sub(1).max(1) as f32)).max(32.0)
+        };
+        for (opt_idx, opt_key) in opts_slice.iter().enumerate() {
+            entries.push(make_option_entry(
+                ui,
+                ev.event_idx,
+                opt_idx,
+                opt_key,
+                Some((215.0, opt_idx as f32 * step_y)),
+            ));
+        }
+    }
+
+    if ui.gui.windows.contains_key("event_option_entry") {
+        bindings.hidden.insert("options_grid".to_string());
+        bindings.grid_items.insert("bottom_Window".to_string(), entries);
+    }
+
+    let state = UiViewState::default();
+    let mut screen =
+        Screen::load_with_bindings(ui, window_name, (0.0, 0.0, vw, vh), &state, &bindings, sink)?;
+
+    // `hoi4_typewriter22.fnt` / `hoi4_typewriter16.fnt` omit BMFont `page` lines in
+    // vanilla HOI4, so if `cw-ui` loaded their first font source with 0 page textures,
+    // `screens.rs` emits 0 glyphs for `Title` / `Description`. Render those exact `.gui`
+    // text boxes with a loaded HOI4 BMFont in typewriter ink (`0xff000000`) so event
+    // titles and body copy are always readable on the shipped parchment/newspaper art.
+    let font_has_pages = |fname: &str, sink: &mut _| -> bool {
+        ui.load_font_uploaded(fname, sink)
+            .is_some_and(|lf| lf.page_tex.first().is_some_and(|sp| !sp.is_empty()))
+    };
+    if !font_has_pages("hoi4_typewriter22", sink) {
+        if let Some(tw) = screen.widgets.iter().find(|w| w.name == "Title") {
+            let (tx, ty, rw, rh) = tw.rect;
+            let mw = if rw > 1.0 {
+                rw
+            } else if is_news_win {
+                490.0
+            } else {
+                551.0
+            };
+            let mh = if rh > 1.0 { rh } else { 32.0 };
+            push_text_bmfont(
+                &mut screen,
+                ui,
+                &["hoi_24header", "hoi_20b", "hoi_18mbs"],
+                title_display,
+                (tx, ty),
+                (mw, mh),
+                "center",
+                "top",
+                false,
+                Some([0.08, 0.07, 0.06, 1.0]),
+                None,
+                sink,
+            );
+        }
+    }
+    if !font_has_pages("hoi4_typewriter16", sink) {
+        if let Some(dw) = screen.widgets.iter().find(|w| w.name == "Description") {
+            let (dx, dy, rw, rh) = dw.rect;
+            let mw = if rw > 1.0 {
+                rw
+            } else if is_news_win {
+                460.0
+            } else {
+                512.0
+            };
+            let mh = if rh > 1.0 {
+                rh
+            } else if is_news_win {
+                230.0
+            } else {
+                96.0
+            };
+            push_text_bmfont(
+                &mut screen,
+                ui,
+                &["hoi_16mbs", "hoi_18mbs"],
+                desc_text,
+                (dx, dy),
+                (mw, mh),
+                "left",
+                "top",
+                true,
+                Some([0.10, 0.09, 0.08, 1.0]),
+                None,
+                sink,
+            );
+        }
+    }
+
+    Ok(screen)
+}
+
+fn make_option_entry(
+    ui: &Ui,
+    event_idx: usize,
+    opt_idx: usize,
+    opt_key: &str,
+    pos_override: Option<(f32, f32)>,
+) -> GridEntrySpec {
+    let opt_label = localize(ui, opt_key);
+    let opt_display = if opt_label.is_empty() { "OK" } else { opt_label };
+    let mut eb = GuiBindings::default();
+    eb.click_ids.insert(
+        "event_option_background".to_string(),
+        format!("event_opt:{event_idx}:{opt_idx}"),
+    );
+    eb.texts.insert("Name".to_string(), opt_display.to_string());
+    GridEntrySpec {
+        template: "event_option_entry".to_string(),
+        pos_override,
+        bindings: eb,
+    }
+}
+
+/// Synthetic fallback used ONLY when `ui.gui.windows` does not contain `"EventWindow"`
+/// (e.g. headless unit tests running without game assets).
+fn build_event_popup_fallback(
     ui: &Ui,
     ev: &EventPopupData,
     viewport: (f32, f32),
@@ -778,6 +1020,111 @@ mod tests {
         let popup = screen.widgets.iter().find(|w| w.name == "event_popup:test.compact").unwrap();
         assert!(popup.rect.0 >= 0.0 && popup.rect.0 + popup.rect.2 <= 420.5);
         assert!(popup.rect.1 >= 0.0 && popup.rect.1 + popup.rect.3 <= 380.5);
+    }
+
+    #[test]
+    fn real_gui_event_window_and_news_load_shipped_templates() {
+        let Some(dir) = std::env::var_os("HOI4_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+        else {
+            return;
+        };
+        let ui = Ui::load(&dir).expect("Ui::load");
+        assert!(ui.gui.windows.contains_key("EventWindow"));
+        assert!(ui.gui.windows.contains_key("EventWindow_News"));
+        assert!(ui.gui.windows.contains_key("event_option_entry"));
+
+        // 1. Country report event (`EventWindow`) with multiple options.
+        let mut sink = MockSink::default();
+        let country_ev = EventPopupData {
+            event_idx: 4,
+            id: "germany.4".into(),
+            title: "Anschluss of Austria".into(),
+            desc: "Austria has agreed to join the Reich.".into(),
+            picture: "GFX_report_event_german_troops".into(),
+            is_news: false,
+            options: vec!["A great day!".into(), "We must be cautious.".into()],
+        };
+        let screen = build_event_popup(&ui, &country_ev, (1280.0, 720.0), &mut sink);
+        assert!(screen.dirty);
+        assert!(screen.text_quads > 20, "expected real BMFont text quads");
+        assert!(
+            !sink.map.contains_key(&TexKey::Sprite(SOLID_TEX_KEY.to_string())),
+            "real .gui EventWindow must never upload synthetic solid white fallback"
+        );
+        assert!(
+            screen.widgets.iter().any(|w| w.name == "EventWindow"),
+            "missing shipped EventWindow root"
+        );
+        assert!(
+            screen.widgets.iter().any(|w| w.name == "event_picture"),
+            "missing event_picture widget"
+        );
+        assert!(
+            !screen.widgets.iter().any(|w| w.name == "btn_minimize"),
+            "btn_minimize should be hidden"
+        );
+
+        let opt0 = screen
+            .widgets
+            .iter()
+            .find(|w| w.action_key() == "event_opt:4:0")
+            .expect("shipped event_option_entry 0");
+        let opt1 = screen
+            .widgets
+            .iter()
+            .find(|w| w.action_key() == "event_opt:4:1")
+            .expect("shipped event_option_entry 1");
+        assert_eq!(opt0.name, "event_option_background");
+        assert_eq!(opt1.name, "event_option_background");
+        assert!(opt0.is_button && opt1.is_button);
+        assert!(opt1.rect.1 > opt0.rect.1);
+
+        let hit1 = screen
+            .button_at(opt1.rect.0 + 12.0, opt1.rect.1 + 12.0)
+            .expect("hit opt 1");
+        assert_eq!(
+            handle_event_click(screen.widgets[hit1].action_key()),
+            EventPopupAction::ChooseOption {
+                event_idx: 4,
+                option_idx: 1,
+            }
+        );
+
+        // 2. News event (`EventWindow_News`) with fallback OK option.
+        let mut news_sink = MockSink::default();
+        let news_ev = EventPopupData {
+            event_idx: 9,
+            id: "news.36".into(),
+            title: "The Anschluss".into(),
+            desc: "World powers react to the union.".into(),
+            picture: "GFX_news_event_001".into(),
+            is_news: true,
+            options: vec![],
+        };
+        let news_screen = build_event_popup(&ui, &news_ev, (1280.0, 720.0), &mut news_sink);
+        assert!(news_screen.text_quads > 10);
+        assert!(
+            !news_sink
+                .map
+                .contains_key(&TexKey::Sprite(SOLID_TEX_KEY.to_string())),
+            "real .gui EventWindow_News must never upload synthetic solid white fallback"
+        );
+        assert!(
+            news_screen
+                .widgets
+                .iter()
+                .any(|w| w.name == "EventWindow_News"),
+            "missing shipped EventWindow_News root"
+        );
+        let ok = news_screen
+            .widgets
+            .iter()
+            .find(|w| w.action_key() == "event_opt:9:0")
+            .expect("news fallback OK option");
+        assert_eq!(ok.name, "event_option_background");
+        assert!(ok.is_button);
     }
 }
 
