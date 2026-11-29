@@ -23,6 +23,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
+pub mod pathfind;
+pub use pathfind::{
+    compute_province_centroids, find_land_path, find_land_path_scaled, find_shortest_land_path,
+    Adjacency, EdgeKind, PathCostConfig,
+};
+
 // ---------------------------------------------------------------------------
 // Province definitions (map/definition.csv)
 // ---------------------------------------------------------------------------
