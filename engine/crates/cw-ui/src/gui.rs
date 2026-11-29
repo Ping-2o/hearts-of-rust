@@ -88,6 +88,17 @@ impl WidgetKind {
     pub fn is_button(&self) -> bool {
         self.0.eq_ignore_ascii_case("buttonType") || self.0.eq_ignore_ascii_case("guiButtonType")
     }
+
+    /// Is this widget a grid box (`gridBoxType` or `iconGridBoxType`)?
+    pub fn is_gridbox(&self) -> bool {
+        self.0.eq_ignore_ascii_case("gridBoxType")
+            || self.0.eq_ignore_ascii_case("iconGridBoxType")
+    }
+
+    /// Is this widget a scrollbar (`scrollbarType`)?
+    pub fn is_scrollbar(&self) -> bool {
+        self.0.eq_ignore_ascii_case("scrollbarType")
+    }
 }
 
 /// One widget: kind + name + raw properties + children.
@@ -340,6 +351,53 @@ impl Widget {
     /// `borderSize = { x=… y=… }` (case-insensitive, default `(0.0, 0.0)`).
     pub fn border_size(&self) -> (f32, f32) {
         self.xy("borderSize").unwrap_or((0.0, 0.0))
+    }
+
+    /// `slotsize = { width=… height=… }` (or `x=… y=…`) for `gridBoxType`
+    /// (`CGridBoxType+0x124`, `sub_1026b3f30` token `0x26b`). Defaults to `(0.0, 0.0)`.
+    pub fn slot_size(&self) -> (f32, f32) {
+        self.num_pair("slotsize").unwrap_or((0.0, 0.0))
+    }
+
+    /// `max_slots_horizontal = N` (or `max_slots = { x=N … }`) for `gridBoxType`
+    /// (`CGridBoxType+0x188`, `sub_1026b3c80` default `-1` = unbounded -> `0`).
+    pub fn max_slots_horizontal(&self) -> u32 {
+        if let Some(n) = self
+            .scalar_ci("max_slots_horizontal")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            return n.max(0) as u32;
+        }
+        self.num_pair("max_slots")
+            .map(|(x, _)| x.max(0.0) as u32)
+            .unwrap_or(0)
+    }
+
+    /// `max_slots_vertical = N` (or `max_slots = { … y=N }`) for `gridBoxType`
+    /// (`CGridBoxType+0x18c`, `sub_1026b3c80` default `-1` = unbounded -> `0`).
+    pub fn max_slots_vertical(&self) -> u32 {
+        if let Some(n) = self
+            .scalar_ci("max_slots_vertical")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            return n.max(0) as u32;
+        }
+        self.num_pair("max_slots")
+            .map(|(_, y)| y.max(0.0) as u32)
+            .unwrap_or(0)
+    }
+
+    /// `add_horizontal = yes|no` for `gridBoxType`.
+    /// Defaults to `true` (`CGridBoxType::CGridBoxType` at `0x1026b3c80` sets `+0x198 = 1`).
+    pub fn add_horizontal(&self) -> bool {
+        self.scalar_ci("add_horizontal")
+            .map(|v| !v.eq_ignore_ascii_case("no") && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    }
+
+    /// `verticalScrollbar = "<name>"` on scrollable containers (`0x10306e5ed`).
+    pub fn vertical_scrollbar(&self) -> Option<&str> {
+        self.scalar_ci("verticalScrollbar")
     }
 
     /// `margin = { left=… top=… right=… bottom=… }` (sparse, case-insensitive).
@@ -785,5 +843,55 @@ mod tests {
         let inset = win.children.iter().find(|c| c.name() == "inset_child").expect("inset");
         assert_eq!(inset.size_raw((1000, 800)), (980, 702));
         assert_eq!(inset.size_raw((10, 50)), (0, 0));
+    }
+
+    #[test]
+    fn gridbox_and_scrollbar_helpers() {
+        let wins = parse_gui_snippet(
+            r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "list_panel"
+                    verticalScrollbar = "right_vertical_slider"
+
+                    gridBoxType = {
+                        name = "items_grid"
+                        slotsize = { width = 247 height = 69 }
+                        max_slots_horizontal = 2
+                        max_slots_vertical = 5
+                    }
+
+                    gridBoxType = {
+                        name = "vertical_grid"
+                        slotsize = { x = 60 y = 40 }
+                        max_slots = { x = 3 y = 4 }
+                        add_horizontal = no
+                    }
+
+                    scrollbarType = {
+                        name = "right_vertical_slider"
+                    }
+                }
+            }
+            "#,
+        );
+        let panel = wins.get("list_panel").expect("list_panel");
+        assert_eq!(panel.vertical_scrollbar(), Some("right_vertical_slider"));
+
+        let grid = panel.children.iter().find(|c| c.name() == "items_grid").expect("grid");
+        assert!(grid.kind.is_gridbox());
+        assert_eq!(grid.slot_size(), (247.0, 69.0));
+        assert_eq!(grid.max_slots_horizontal(), 2);
+        assert_eq!(grid.max_slots_vertical(), 5);
+        assert!(grid.add_horizontal());
+
+        let vgrid = panel.children.iter().find(|c| c.name() == "vertical_grid").expect("vgrid");
+        assert_eq!(vgrid.slot_size(), (60.0, 40.0));
+        assert_eq!(vgrid.max_slots_horizontal(), 3);
+        assert_eq!(vgrid.max_slots_vertical(), 4);
+        assert!(!vgrid.add_horizontal());
+
+        let sb = panel.children.iter().find(|c| c.name() == "right_vertical_slider").expect("sb");
+        assert!(sb.kind.is_scrollbar());
     }
 }
