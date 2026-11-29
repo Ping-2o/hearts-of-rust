@@ -1,14 +1,11 @@
-//! Interactive Politics overlay (`countrypoliticsview`) and Decisions panel
-//! (`countrydecisionview`) built directly on [`Screen`] with HOI4 sprites,
-//! BMFont text, and clickable action widgets.
+//! Interactive Politics (`countrypoliticsview` + `political_ideas_window`) and
+//! Decisions (`countrydecisionview`) panels rendered exclusively from shipped
+//! Clausewitz `.gui` windows and entry templates via [`Screen::load_with_bindings`],
+//! [`GuiBindings`], [`GridEntrySpec`], and [`Screen::stamp_template`].
 
-use crate::screens::{Screen, ScreenQuad, ScreenWidget, TexId, TexKey, TextureSink, Ui, UiViewState};
-use crate::ui_bind::{decode_image_file, normalize_tex_path};
-use cw_ui::loc::styled_runs;
-use cw_ui::{Rgba, SpriteDef, SpriteKind};
+use crate::screens::{GridEntrySpec, GuiBindings, Screen, TextureSink, Ui, UiViewState};
 use cw_world::runtime::FOCUS_POINT_DAYS;
 
-const SOLID_TEX_KEY: &str = "__cw_solid_white__";
 const LAW_PP_COST: f64 = 150.0;
 
 const ECONOMY_LAWS: &[(&str, &str)] = &[
@@ -48,14 +45,21 @@ const FALLBACK_ADVISORS: &[(&str, &str)] = &[
 ];
 
 const POLITICS_SLOTS: &[(&str, &str)] = &[
-    ("economy", "Economy Law"),
-    ("trade_laws", "Trade Law"),
     ("mobilization_laws", "Conscription Law"),
+    ("trade_laws", "Trade Law"),
+    ("economy", "Economy Law"),
     ("political_advisor", "Political Advisor"),
 ];
 
+const IDEOLOGIES: &[(&str, [f32; 4])] = &[
+    ("democratic", [0.15, 0.42, 0.85, 1.0]),
+    ("communism", [0.78, 0.16, 0.16, 1.0]),
+    ("fascism", [0.80, 0.46, 0.14, 1.0]),
+    ("neutrality", [0.58, 0.58, 0.58, 1.0]),
+];
+
 // ---------------------------------------------------------------------------
-// Politics Panel Additions
+// Politics Panel (`countrypoliticsview` + `political_ideas_window`)
 // ---------------------------------------------------------------------------
 
 /// Transient UI state for interactive overlays on `countrypoliticsview`.
@@ -98,6 +102,7 @@ pub fn handle_politics_click(
             return PoliticsAction::CloseSlotPicker;
         }
         panel.picker_slot = Some(slot.to_string());
+        panel.scroll_y = 0.0;
         return PoliticsAction::OpenSlotPicker(slot.to_string());
     }
     if let Some(rest) = widget_name.strip_prefix("pol_pick:") {
@@ -119,8 +124,43 @@ pub fn handle_politics_click(
     PoliticsAction::None
 }
 
-/// Append interactive National Focus card, National Spirits row, clickable
-/// Law & Advisor slot cards, and optional side Idea Picker onto a rendered
+/// Build the full interactive `countrypoliticsview` [`Screen`] in one
+/// [`Screen::load_with_bindings`] pass (plus stamped `political_ideas_window`
+/// when `panel.picker_slot` is `Some`).
+pub fn build_politics_screen(
+    ui: &Ui,
+    world: &cw_world::World,
+    tag: &str,
+    state: &UiViewState,
+    panel: &PoliticsPanelState,
+    viewport: (f32, f32, f32, f32),
+    sink: &mut impl TextureSink,
+) -> Result<Screen, String> {
+    let bindings = build_politics_bindings(ui, world, tag, state, panel);
+    let mut screen =
+        Screen::load_with_bindings(ui, "countrypoliticsview", viewport, state, &bindings, sink)?;
+    tint_party_color_blocks(&mut screen);
+    if let Some(ref slot) = panel.picker_slot {
+        stamp_political_ideas_window(
+            &mut screen,
+            ui,
+            world,
+            tag,
+            state,
+            slot,
+            panel.scroll_y,
+            (viewport.2, viewport.3),
+            sink,
+        );
+    }
+    screen.dirty = true;
+    Ok(screen)
+}
+
+/// Attach interactive focus click IDs and stamp shipped `.gui` templates for
+/// national spirits (`spirit_idea_entry`), party legend (`political_party_info_entry`),
+/// laws & advisors (`country_politics_idea_category_entry` / `political_idea_entry`),
+/// and optional idea picker (`political_ideas_window`) onto an existing
 /// `countrypoliticsview` [`Screen`].
 pub fn append_politics_interactive(
     screen: &mut Screen,
@@ -132,48 +172,166 @@ pub fn append_politics_interactive(
     sink: &mut impl TextureSink,
 ) {
     let (vw, vh) = (viewport.0.max(320.0), viewport.1.max(240.0));
-    let solid = solid_tex(sink);
-    let default_w = 548.0_f32.min((vw - 16.0).max(280.0));
-    let default_h = (vh - 88.0).clamp(460.0, 740.0);
-    let (px, py, pw, ph) = screen
-        .widgets
-        .first()
-        .map(|w| w.rect)
-        .filter(|r| r.2 >= 260.0 && r.3 >= 240.0)
-        .unwrap_or((0.0, 78.0_f32.min((vh - default_h).max(0.0)), default_w, default_h));
+    let synth_state = synthesize_view_state(ui, world, tag);
+
+    // If the caller supplied an empty Screen and `countrypoliticsview` is loaded,
+    // construct the full window in one clean `Screen::load_with_bindings` pass.
+    if screen.widgets.is_empty() {
+        if let Ok(built) = build_politics_screen(
+            ui,
+            world,
+            tag,
+            &synth_state,
+            panel,
+            (0.0, 0.0, vw, vh),
+            sink,
+        ) {
+            *screen = built;
+        }
+        screen.dirty = true;
+        return;
+    }
 
     let country_state = world.countries.get(tag).and_then(|c| c.state.as_ref());
-    let pp = country_state.map(|s| s.political_power).unwrap_or(0.0);
+    let focus_tip = focus_tooltip(ui, world, country_state);
+    for w in &mut screen.widgets {
+        if w.name == "add_national_goal_button" || w.name == "goal_icon" {
+            w.click_id = Some("pol_open_focus".into());
+            w.is_button = true;
+            w.always_transparent = false;
+            w.tooltip = Some(focus_tip.clone());
+        }
+    }
 
-    // 1. Active National Focus card button (`pol_open_focus`).
-    let focus_w = (pw - 224.0).clamp(180.0, 320.0);
-    let focus_x = px + (pw - focus_w - 14.0).max(14.0);
-    let focus_y = py + 52.0;
-    let focus_h = 68.0;
-    let focus_qi = push_rect(screen, (focus_x, focus_y), (focus_w, focus_h), [0.14, 0.17, 0.21, 0.95], None, solid);
-    push_border(screen, (focus_x, focus_y), (focus_w, focus_h), 1.5, [0.56, 0.52, 0.36, 0.95], None, solid);
+    // Stamp National Spirits into `spirit_grid` if not already populated.
+    if !screen
+        .widgets
+        .iter()
+        .any(|w| w.name == "spirit_idea_entry" || w.name == "idea_entry")
+    {
+        if let Some(grid_rect) = find_widget_rect(screen, "spirit_grid") {
+            let scissor = clamp_scissor(grid_rect, (vw, vh));
+            let entries = build_spirit_entries(ui, world, country_state);
+            for (i, entry) in entries.iter().enumerate() {
+                let slot_rect = (grid_rect.0 + i as f32 * 59.0, grid_rect.1, 59.0, 68.0);
+                screen.stamp_template(
+                    ui,
+                    &entry.template,
+                    slot_rect,
+                    Some(scissor),
+                    &synth_state,
+                    &entry.bindings,
+                    sink,
+                );
+            }
+        }
+    }
 
-    let active_focus = country_state.and_then(|s| s.focus.as_deref());
-    let focus_def = active_focus.and_then(|fid| world.focus_db.focus(fid));
-    let icon_pad = if let Some(icon) = focus_def.and_then(|f| f.icon.as_deref()) {
-        push_sprite_or_fill(
+    // Stamp Party Popularity Legend into `parties_grid` if not already populated.
+    if !screen
+        .widgets
+        .iter()
+        .any(|w| w.name == "political_party_info_entry")
+    {
+        if let Some(grid_rect) = find_widget_rect(screen, "parties_grid") {
+            let scissor = clamp_scissor(grid_rect, (vw, vh));
+            let entries = build_party_entries(ui, world, tag, country_state, &synth_state);
+            for (i, entry) in entries.iter().enumerate() {
+                let slot_rect = (grid_rect.0, grid_rect.1 + i as f32 * 16.0, 230.0, 16.0);
+                screen.stamp_template(
+                    ui,
+                    &entry.template,
+                    slot_rect,
+                    Some(scissor),
+                    &synth_state,
+                    &entry.bindings,
+                    sink,
+                );
+            }
+            tint_party_color_blocks(screen);
+        }
+    }
+
+    // Stamp Laws & Advisors into `idea_categories_grid` if not already populated.
+    if !screen
+        .widgets
+        .iter()
+        .any(|w| w.name == "country_politics_idea_category_entry")
+    {
+        if let Some(grid_rect) = find_widget_rect(screen, "idea_categories_grid") {
+            let scissor = clamp_scissor(grid_rect, (vw, vh));
+            let scroll = if panel.picker_slot.is_none() {
+                panel.scroll_y.max(0.0)
+            } else {
+                0.0
+            };
+            let entries = build_idea_category_entries(ui, world, country_state, panel);
+            for (i, entry) in entries.iter().enumerate() {
+                let slot_rect = (
+                    grid_rect.0,
+                    grid_rect.1 + i as f32 * 106.0 - scroll,
+                    64.0,
+                    106.0,
+                );
+                screen.stamp_template(
+                    ui,
+                    &entry.template,
+                    slot_rect,
+                    Some(scissor),
+                    &synth_state,
+                    &entry.bindings,
+                    sink,
+                );
+            }
+        }
+    }
+
+    // Stamp side Law/Advisor Picker (`political_ideas_window`) when open.
+    if let Some(ref slot) = panel.picker_slot {
+        stamp_political_ideas_window(
             screen,
             ui,
-            &[icon],
-            (focus_x + 8.0, focus_y + 10.0),
-            (48.0, 48.0),
-            [0.20, 0.24, 0.30, 0.92],
-            None,
+            world,
+            tag,
+            &synth_state,
+            slot,
+            panel.scroll_y,
+            (vw, vh),
             sink,
-            solid,
         );
-        64.0
-    } else {
-        12.0
-    };
+    }
 
+    screen.dirty = true;
+}
+
+fn build_politics_bindings(
+    ui: &Ui,
+    world: &cw_world::World,
+    tag: &str,
+    state: &UiViewState,
+    panel: &PoliticsPanelState,
+) -> GuiBindings {
+    let country_state = world.countries.get(tag).and_then(|c| c.state.as_ref());
+    let mut b = GuiBindings::default();
+
+    // 1. Active National Focus (`active_goal`).
+    let tip = focus_tooltip(ui, world, country_state);
+    b.click_ids
+        .insert("add_national_goal_button".into(), "pol_open_focus".into());
+    b.click_ids
+        .insert("goal_icon".into(), "pol_open_focus".into());
+    b.tooltips
+        .insert("add_national_goal_button".into(), tip.clone());
+    b.tooltips.insert("goal_icon".into(), tip);
+
+    let active_focus = country_state.and_then(|s| s.focus.as_deref());
     if let Some(fid) = active_focus {
-        let fname = ui.loc.get(fid).map(str::to_string).unwrap_or_else(|| pretty_id(fid));
+        let focus_def = world.focus_db.focus(fid);
+        let fname = ui
+            .loc
+            .get(fid)
+            .map(str::to_string)
+            .unwrap_or_else(|| pretty_id(fid));
         let cost_days = focus_def
             .and_then(|f| f.cost)
             .unwrap_or(10)
@@ -181,471 +339,429 @@ pub fn append_politics_interactive(
             * FOCUS_POINT_DAYS;
         let progress = country_state.map(|s| s.focus_progress).unwrap_or(0.0);
         let ratio = (progress / cost_days).clamp(0.0, 1.0) as f32;
+        let icon = focus_def
+            .and_then(|f| f.icon.as_deref())
+            .filter(|s| ui.gfx.sprites.contains_key(*s))
+            .unwrap_or("GFX_goal_unknown");
 
-        push_text_bmfont(
-            screen,
-            ui,
-            &["hoi_18mbs", "hoi_16mbs"],
-            &fname,
-            (focus_x + icon_pad, focus_y + 8.0),
-            ((focus_w - icon_pad - 10.0).max(40.0), 22.0),
-            "left",
-            "center",
-            false,
-            Some([0.96, 0.93, 0.80, 1.0]),
-            None,
-            sink,
-        );
-        let prog_str = format!("{progress:.0} / {cost_days:.0} days");
-        push_text_bmfont(
-            screen,
-            ui,
-            &["hoi_16mbs", "hoi_18mbs"],
-            &prog_str,
-            (focus_x + icon_pad, focus_y + 28.0),
-            ((focus_w - icon_pad - 10.0).max(40.0), 16.0),
-            "left",
-            "center",
-            false,
-            Some([0.78, 0.84, 0.74, 1.0]),
-            None,
-            sink,
-        );
-        let bx = focus_x + icon_pad;
-        let bw = (focus_w - icon_pad - 12.0).max(40.0);
-        let by = focus_y + 50.0;
-        push_rect(screen, (bx, by), (bw, 10.0), [0.06, 0.07, 0.09, 0.95], None, solid);
-        if ratio > 0.0 {
-            push_rect(screen, (bx + 1.0, by + 1.0), ((bw - 2.0) * ratio, 8.0), [0.34, 0.70, 0.36, 0.96], None, solid);
-        }
+        b.texts.insert("title".into(), fname);
+        b.sprites.insert("goal_icon".into(), icon.to_string());
+        b.fills.insert("progress".into(), ratio);
+        b.texts
+            .insert("focus_cost".into(), format!("{progress:.0}/{cost_days:.0}"));
+        b.shown.insert("progress".into());
+        b.shown.insert("progress_frame".into());
+        b.shown.insert("focus_cost".into());
+        b.shown.insert("pol_power_icon".into());
     } else {
-        push_text_bmfont(
-            screen,
-            ui,
-            &["hoi_18mbs", "hoi_16mbs"],
-            "Select a National Focus",
-            (focus_x + 10.0, focus_y + 10.0),
-            (focus_w - 20.0, focus_h - 20.0),
-            "center",
-            "center",
-            false,
-            Some([0.96, 0.88, 0.56, 1.0]),
-            None,
-            sink,
-        );
+        b.texts
+            .insert("title".into(), "Select a National Focus".into());
+        b.sprites
+            .insert("goal_icon".into(), "GFX_goal_unknown".into());
+        b.hidden.insert("progress".into());
+        b.hidden.insert("progress_frame".into());
+        b.hidden.insert("focus_cost".into());
+        b.hidden.insert("pol_power_icon".into());
     }
 
-    screen.widgets.push(ScreenWidget {
-        name: "pol_open_focus".into(),
-        kind: "buttonType",
-        rect: (focus_x, focus_y, focus_w, focus_h),
-        quads: vec![focus_qi],
-        frames: 1,
-        frame: 0,
-        frame_dir_y: false,
-        state: 0,
-        is_button: true,
-        always_transparent: false,
-        no_down_effect: false,
-        only_disable: false,
-        click_id: None,
-        tooltip: None,
-    });
-
-    // 2. National Spirits row (resolved `GFX_idea_*` icons + names).
-    let inner_x = px + 14.0;
-    let inner_w = (pw - 28.0).max(200.0);
-    let spirits_y = (py + 224.0).min(py + ph - 210.0);
-    let spirits_h = 74.0;
-    push_rect(screen, (inner_x, spirits_y), (inner_w, spirits_h), [0.10, 0.12, 0.15, 0.90], None, solid);
-    push_border(screen, (inner_x, spirits_y), (inner_w, spirits_h), 1.0, [0.34, 0.36, 0.42, 0.88], None, solid);
-    push_text_bmfont(
-        screen,
-        ui,
-        &["hoi_16mbs", "hoi_18mbs"],
-        "National Spirits",
-        (inner_x + 8.0, spirits_y + 4.0),
-        (inner_w - 16.0, 18.0),
-        "left",
-        "center",
-        false,
-        Some([0.86, 0.82, 0.68, 1.0]),
-        None,
-        sink,
-    );
-
-    let spirits: Vec<&str> = country_state
-        .map(|s| {
-            s.ideas
-                .iter()
-                .map(String::as_str)
-                .filter(|id| !is_law_idea(id))
-                .take(6)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if spirits.is_empty() {
-        push_text_bmfont(
-            screen,
-            ui,
-            &["hoi_16mbs", "hoi_18mbs"],
-            "None",
-            (inner_x + 10.0, spirits_y + 30.0),
-            (inner_w - 20.0, 24.0),
-            "left",
-            "center",
-            false,
-            Some([0.65, 0.68, 0.72, 1.0]),
-            None,
-            sink,
-        );
-    } else {
-        let slot_w = ((inner_w - 16.0) / spirits.len().max(1) as f32).min(124.0);
-        for (idx, spirit_id) in spirits.iter().enumerate() {
-            let sx = inner_x + 8.0 + idx as f32 * slot_w;
-            let sy = spirits_y + 24.0;
-            let gfx_key = format!("GFX_idea_{spirit_id}");
-            push_sprite_or_fill(
-                screen,
-                ui,
-                &[gfx_key.as_str(), "GFX_idea_unknown"],
-                (sx, sy),
-                (36.0, 36.0),
-                [0.22, 0.25, 0.30, 0.94],
-                None,
-                sink,
-                solid,
-            );
-            let sname = ui.loc.get(spirit_id).map(str::to_string).unwrap_or_else(|| pretty_id(spirit_id));
-            push_text_bmfont(
-                screen,
-                ui,
-                &["hoi_16mbs", "hoi_18mbs"],
-                &sname,
-                (sx + 40.0, sy + 2.0),
-                ((slot_w - 44.0).max(24.0), 34.0),
-                "left",
-                "center",
-                true,
-                Some([0.88, 0.89, 0.90, 1.0]),
-                None,
-                sink,
-            );
-        }
+    // Leader portrait override when available in character roster + GFX DB.
+    if let Some(portrait) = resolve_leader_portrait(ui, world, country_state, &state.ruling_ideology)
+    {
+        b.sprites.insert("leader".into(), portrait);
     }
 
-    // 3. Clickable Law & Advisor slot cards (2x2 grid).
-    let slots_y = spirits_y + spirits_h + 12.0;
-    let gap = 8.0;
-    let card_w = ((inner_w - gap) * 0.5).max(110.0);
-    let card_h = 58.0;
-
-    for (idx, &(slot_id, slot_title)) in POLITICS_SLOTS.iter().enumerate() {
-        let col = idx % 2;
-        let row = idx / 2;
-        let cx = inner_x + col as f32 * (card_w + gap);
-        let cy = slots_y + row as f32 * (card_h + gap);
-        let is_open = panel.picker_slot.as_deref() == Some(slot_id);
-
-        let bg = if is_open {
-            [0.28, 0.25, 0.14, 0.96]
-        } else {
-            [0.14, 0.16, 0.20, 0.94]
-        };
-        let border = if is_open {
-            [0.92, 0.78, 0.34, 1.0]
-        } else {
-            [0.38, 0.41, 0.47, 0.92]
-        };
-        let qi = push_rect(screen, (cx, cy), (card_w, card_h), bg, None, solid);
-        push_border(screen, (cx, cy), (card_w, card_h), if is_open { 2.0 } else { 1.0 }, border, None, solid);
-
-        let current_idea = current_idea_for_slot(world, country_state, slot_id);
-        let icon_key = current_idea
-            .as_deref()
-            .map(|id| format!("GFX_idea_{id}"))
-            .unwrap_or_else(|| "GFX_idea_unknown".into());
-        push_sprite_or_fill(
-            screen,
-            ui,
-            &[icon_key.as_str(), "GFX_idea_unknown"],
-            (cx + 8.0, cy + 10.0),
-            (38.0, 38.0),
-            [0.20, 0.22, 0.26, 0.94],
-            None,
-            sink,
-            solid,
-        );
-        push_text_bmfont(
-            screen,
-            ui,
-            &["hoi_16mbs", "hoi_18mbs"],
-            slot_title,
-            (cx + 52.0, cy + 6.0),
-            ((card_w - 58.0).max(40.0), 18.0),
-            "left",
-            "center",
-            false,
-            Some([0.78, 0.76, 0.64, 1.0]),
-            None,
-            sink,
-        );
-        let cur_label = current_idea
-            .as_deref()
-            .map(|id| idea_display_name(ui, id))
-            .unwrap_or_else(|| "Empty".to_string());
-        push_text_bmfont(
-            screen,
-            ui,
-            &["hoi_18mbs", "hoi_16mbs"],
-            &cur_label,
-            (cx + 52.0, cy + 26.0),
-            ((card_w - 58.0).max(40.0), 24.0),
-            "left",
-            "center",
-            false,
-            Some([0.95, 0.94, 0.90, 1.0]),
-            None,
-            sink,
-        );
-        screen.widgets.push(ScreenWidget {
-            name: format!("pol_slot:{slot_id}"),
-            kind: "buttonType",
-            rect: (cx, cy, card_w, card_h),
-            quads: vec![qi],
-            frames: 1,
-            frame: 0,
-            frame_dir_y: false,
-            state: 0,
-            is_button: true,
-            always_transparent: false,
-            no_down_effect: false,
-            only_disable: false,
-            click_id: None,
-            tooltip: None,
-        });
+    // 2. National Spirits (`spirit_grid`, hiding `spirit_grid_over_defined`).
+    b.hidden.insert("spirit_grid_over_defined".into());
+    let spirits = build_spirit_entries(ui, world, country_state);
+    if !spirits.is_empty() {
+        b.grid_items.insert("spirit_grid".into(), spirits);
     }
 
-    // 4. Side Idea/Law Picker when `panel.picker_slot` is `Some(slot)`.
-    if let Some(ref slot) = panel.picker_slot {
-        append_slot_picker(
-            screen,
-            ui,
-            world,
-            country_state,
-            slot,
-            pp,
-            panel.scroll_y,
-            (px, py, pw, ph),
-            (vw, vh),
-            sink,
-            solid,
-        );
+    // 3. Party Popularity Legend (`parties_grid` -> `political_party_info_entry`).
+    let parties = build_party_entries(ui, world, tag, country_state, state);
+    b.grid_items.insert("parties_grid".into(), parties);
+
+    // 4. Laws & Advisors (`idea_categories_grid` -> `country_politics_idea_category_entry`).
+    let categories = build_idea_category_entries(ui, world, country_state, panel);
+    b.grid_items
+        .insert("idea_categories_grid".into(), categories);
+    if panel.picker_slot.is_none() && panel.scroll_y > 0.0 {
+        b.scroll_offsets
+            .insert("idea_categories_grid".into(), (0.0, panel.scroll_y));
     }
 
-    screen.dirty = true;
+    b
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append_slot_picker(
-    screen: &mut Screen,
+fn focus_tooltip(
     ui: &Ui,
     world: &cw_world::World,
     country_state: Option<&cw_world::CountryState>,
+) -> (String, Vec<String>) {
+    if let Some(fid) = country_state.and_then(|s| s.focus.as_deref()) {
+        let focus_def = world.focus_db.focus(fid);
+        let fname = ui
+            .loc
+            .get(fid)
+            .map(str::to_string)
+            .unwrap_or_else(|| pretty_id(fid));
+        let cost_days = focus_def
+            .and_then(|f| f.cost)
+            .unwrap_or(10)
+            .max(1) as f64
+            * FOCUS_POINT_DAYS;
+        let progress = country_state.map(|s| s.focus_progress).unwrap_or(0.0);
+        (
+            fname,
+            vec![
+                format!("Progress: {progress:.0} / {cost_days:.0} days"),
+                "Click to open National Focus tree".into(),
+            ],
+        )
+    } else {
+        (
+            "Select a National Focus".into(),
+            vec!["Click to open National Focus tree".into()],
+        )
+    }
+}
+
+fn build_spirit_entries(
+    ui: &Ui,
+    world: &cw_world::World,
+    country_state: Option<&cw_world::CountryState>,
+) -> Vec<GridEntrySpec> {
+    let Some(st) = country_state else {
+        return Vec::new();
+    };
+    let template = if ui.gui.windows.contains_key("spirit_idea_entry") {
+        "spirit_idea_entry"
+    } else {
+        "idea_entry"
+    };
+    st.ideas
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !is_law_idea(id) && !is_advisor_idea(world, Some(st), id))
+        .take(6)
+        .map(|spirit_id| {
+            let mut eb = GuiBindings::default();
+            let sprite = resolve_idea_sprite(ui, world, Some(st), spirit_id)
+                .unwrap_or_else(|| "GFX_idea_unknown".into());
+            eb.sprites.insert("icon".into(), sprite);
+            let title = idea_display_name(ui, spirit_id);
+            let desc_key = format!("{spirit_id}_desc");
+            let body = match ui.loc.get(&desc_key) {
+                Some(d) if !d.is_empty() => vec![d.to_string()],
+                _ => vec![format!("National Spirit ({spirit_id})")],
+            };
+            eb.tooltips.insert("icon".into(), (title, body));
+            GridEntrySpec {
+                template: template.into(),
+                pos_override: None,
+                bindings: eb,
+            }
+        })
+        .collect()
+}
+
+fn build_party_entries(
+    ui: &Ui,
+    _world: &cw_world::World,
+    tag: &str,
+    country_state: Option<&cw_world::CountryState>,
+    state: &UiViewState,
+) -> Vec<GridEntrySpec> {
+    let ruling = if !state.ruling_ideology.is_empty() {
+        state.ruling_ideology.as_str()
+    } else {
+        country_state
+            .and_then(|s| s.politics.as_ref())
+            .map(|p| p.ruling_party.as_str())
+            .unwrap_or("neutrality")
+    };
+
+    IDEOLOGIES
+        .iter()
+        .map(|&(ideol, _)| {
+            let pct = country_state
+                .and_then(|s| s.popularities.get(ideol).copied())
+                .or_else(|| {
+                    state
+                        .popularities
+                        .iter()
+                        .find(|(k, _)| k == ideol)
+                        .map(|(_, v)| f64::from(*v))
+                })
+                .unwrap_or(0.0);
+            let party_key = format!("{tag}_{ideol}_party");
+            let party_name = ui
+                .loc
+                .get(&party_key)
+                .or_else(|| ui.loc.get(ideol))
+                .map(str::to_string)
+                .unwrap_or_else(|| pretty_id(ideol));
+
+            let mut eb = GuiBindings::default();
+            eb.texts
+                .insert("name".into(), format!("{party_name} ({pct:.0}%)"));
+            if ideol != ruling {
+                eb.hidden.insert("leading_pol_party_bg".into());
+            }
+            GridEntrySpec {
+                template: "political_party_info_entry".into(),
+                pos_override: None,
+                bindings: eb,
+            }
+        })
+        .collect()
+}
+
+fn build_idea_category_entries(
+    ui: &Ui,
+    world: &cw_world::World,
+    country_state: Option<&cw_world::CountryState>,
+    panel: &PoliticsPanelState,
+) -> Vec<GridEntrySpec> {
+    let categories: &[(&str, &str, u32, &[&str])] = &[
+        (
+            "government",
+            "Laws & Government",
+            0,
+            &["mobilization_laws", "trade_laws", "economy"],
+        ),
+        (
+            "political_advisor",
+            "Political Advisors",
+            1,
+            &["political_advisor"],
+        ),
+    ];
+
+    categories
+        .iter()
+        .map(|&(loc_key, fallback_title, icon_frame, slots)| {
+            let mut cat_b = GuiBindings::default();
+            let title = ui
+                .loc
+                .get(loc_key)
+                .map(str::to_string)
+                .unwrap_or_else(|| fallback_title.to_string());
+            cat_b.texts.insert("name".into(), title);
+            cat_b.frames.insert("category_icon".into(), icon_frame);
+
+            let slot_entries: Vec<GridEntrySpec> = slots
+                .iter()
+                .map(|&slot| {
+                    let current = current_idea_for_slot(world, country_state, slot);
+                    let mut sb = GuiBindings::default();
+                    sb.click_ids
+                        .insert("add_idea_button".into(), format!("pol_slot:{slot}"));
+                    if let Some(ref cur_id) = current {
+                        if let Some(sprite) =
+                            resolve_idea_sprite(ui, world, country_state, cur_id)
+                        {
+                            sb.sprites.insert("add_idea_button".into(), sprite);
+                        }
+                    }
+                    // Show glow only when this slot's picker is actively open; hide unused trait overlay.
+                    if panel.picker_slot.as_deref() != Some(slot) {
+                        sb.hidden.insert("idea_alert_glow".into());
+                    }
+                    sb.hidden.insert("idea_traits".into());
+
+                    let slot_title = slot_display_name(ui, slot);
+                    let cur_label = current
+                        .as_deref()
+                        .map(|id| idea_display_name(ui, id))
+                        .unwrap_or_else(|| "Empty".to_string());
+                    sb.tooltips.insert(
+                        "add_idea_button".into(),
+                        (
+                            slot_title,
+                            vec![
+                                format!("Current: {cur_label}"),
+                                format!("Click to change ({LAW_PP_COST:.0} PP)"),
+                            ],
+                        ),
+                    );
+                    GridEntrySpec {
+                        template: "political_idea_entry".into(),
+                        pos_override: None,
+                        bindings: sb,
+                    }
+                })
+                .collect();
+
+            cat_b.grid_items.insert("ideas_grid".into(), slot_entries);
+            GridEntrySpec {
+                template: "country_politics_idea_category_entry".into(),
+                pos_override: None,
+                bindings: cat_b,
+            }
+        })
+        .collect()
+}
+
+fn tint_party_color_blocks(screen: &mut Screen) {
+    let mut party_idx = 0usize;
+    for w in &screen.widgets {
+        if w.name == "color_block" {
+            if let Some(&(_, rgba)) = IDEOLOGIES.get(party_idx) {
+                for &qi in &w.quads {
+                    if let Some(q) = screen.quads.get_mut(qi) {
+                        q.color = rgba;
+                    }
+                }
+            }
+            party_idx += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stamp_political_ideas_window(
+    screen: &mut Screen,
+    ui: &Ui,
+    world: &cw_world::World,
+    tag: &str,
+    state: &UiViewState,
     slot: &str,
-    pp: f64,
     scroll_y: f32,
-    panel_bounds: (f32, f32, f32, f32),
     viewport: (f32, f32),
     sink: &mut impl TextureSink,
-    solid: TexId,
 ) {
-    let (px, py, pw, _) = panel_bounds;
-    let (vw, vh) = viewport;
-    let picker_w = 310.0_f32.min((vw - 20.0).max(200.0));
-    let picker_x = (px + pw + 8.0).min((vw - picker_w - 8.0).max(8.0));
-    let picker_y = py + 48.0;
+    let Some(win) = ui.gui.windows.get("political_ideas_window") else {
+        return;
+    };
+    let (vw, vh) = (viewport.0.max(320.0), viewport.1.max(240.0));
+    let country_state = world.countries.get(tag).and_then(|c| c.state.as_ref());
+    let pp = country_state.map(|s| s.political_power).unwrap_or(0.0);
     let options = options_for_slot(world, country_state, slot);
     let current = current_idea_for_slot(world, country_state, slot);
 
-    let row_h = 44.0;
-    let row_gap = 6.0;
-    let picker_h = (58.0 + options.len() as f32 * (row_h + row_gap) + 12.0)
-        .min((vh - picker_y - 12.0).max(180.0));
+    let mut pb = GuiBindings::default();
+    pb.texts
+        .insert("title".into(), slot_display_name(ui, slot));
+    pb.click_ids
+        .insert("close".into(), "pol_picker_close".into());
+    pb.hidden.insert("box_list".into());
+    if let Some(ref cur_id) = current {
+        pb.texts.insert(
+            "switch".into(),
+            format!("Current: {}", idea_display_name(ui, cur_id)),
+        );
+    } else {
+        pb.hidden.insert("switch".into());
+    }
+    if scroll_y > 0.0 {
+        pb.scroll_offsets
+            .insert("box_grid".into(), (0.0, scroll_y));
+    }
 
-    let (bg_quads, _, _) = push_sprite_or_fill(
-        screen,
-        ui,
-        &["GFX_tiled_plain_bg"],
-        (picker_x, picker_y),
-        (picker_w, picker_h),
-        [0.12, 0.14, 0.17, 0.97],
-        None,
-        sink,
-        solid,
-    );
-    push_border(screen, (picker_x, picker_y), (picker_w, picker_h), 1.5, [0.56, 0.54, 0.40, 0.95], None, solid);
-    screen.widgets.push(ScreenWidget {
-        name: format!("pol_picker:{slot}"),
-        kind: "containerWindowType",
-        rect: (picker_x, picker_y, picker_w, picker_h),
-        quads: bg_quads,
-        frames: 1,
-        frame: 0,
-        frame_dir_y: false,
-        state: 0,
-        is_button: false,
-        always_transparent: false,
-        no_down_effect: true,
-        only_disable: false,
-        click_id: None,
-        tooltip: None,
-    });
-
-    let title = POLITICS_SLOTS
+    let mut unaffordable_ids: Vec<String> = Vec::new();
+    let entries: Vec<GridEntrySpec> = options
         .iter()
-        .find(|(id, _)| *id == slot)
-        .map(|(_, t)| *t)
-        .unwrap_or(slot);
-    push_text_bmfont(
-        screen,
+        .map(|(idea_id, fallback_name)| {
+            let is_active = current.as_deref() == Some(idea_id.as_str());
+            let affordable = pp >= LAW_PP_COST && !is_active;
+            let click_id = format!("pol_pick:{slot}:{idea_id}");
+            if !affordable && !is_active {
+                unaffordable_ids.push(click_id.clone());
+            }
+
+            let label = ui
+                .loc
+                .get(idea_id)
+                .map(str::to_string)
+                .unwrap_or_else(|| fallback_name.clone());
+            let icon = resolve_idea_sprite(ui, world, country_state, idea_id)
+                .unwrap_or_else(|| "GFX_idea_unknown".into());
+            let traits_str = if is_active {
+                "§GActive§!".to_string()
+            } else {
+                advisor_traits_summary(ui, world, country_state, idea_id)
+            };
+            let cost_str = if is_active {
+                "Active".to_string()
+            } else {
+                format!("{LAW_PP_COST:.0}")
+            };
+
+            let mut eb = GuiBindings::default();
+            eb.sprites.insert("icon".into(), icon);
+            eb.texts.insert("name".into(), label.clone());
+            eb.texts.insert("traits".into(), traits_str);
+            eb.texts.insert("cost".into(), cost_str);
+            eb.click_ids.insert("idea_entry_bg".into(), click_id);
+            eb.frames
+                .insert("idea_entry_bg".into(), if is_active { 1 } else { 0 });
+            eb.hidden.insert("stats".into());
+            eb.hidden.insert("idea_traits".into());
+
+            let status_line = if is_active {
+                "Currently active".to_string()
+            } else if affordable {
+                format!("Cost: {LAW_PP_COST:.0} Political Power")
+            } else {
+                format!("Requires {LAW_PP_COST:.0} Political Power (have {pp:.0})")
+            };
+            eb.tooltips
+                .insert("idea_entry_bg".into(), (label, vec![status_line]));
+
+            GridEntrySpec {
+                template: "political_selectable_idea_entry_grid".into(),
+                pos_override: None,
+                bindings: eb,
+            }
+        })
+        .collect();
+    pb.grid_items.insert("box_grid".into(), entries);
+
+    // Position `political_ideas_window` at `(546, 78)` (clamped on narrow viewports),
+    // compensating for the `.gui`'s own `show_position = { x = 540 y = 80 }`.
+    // Ensure `parent_rect.0 + parent_rect.2 >= vw` and `parent_rect.1 + parent_rect.3 >= vh`
+    // so `Screen::stamp_template`'s internal viewport never clips the right column of `box_grid`.
+    let target_x = 546.0_f32.min((vw - 500.0).max(0.0));
+    let target_y = 78.0_f32.min((vh - 590.0).max(0.0));
+    let ((show_x, _), (show_y, _)) = win.position_raw();
+    let ox = target_x - show_x as f32;
+    let oy = target_y - show_y as f32;
+    let parent_rect = (
+        ox,
+        oy,
+        (vw - ox).max(target_x + 500.0 - ox),
+        (vh - oy).max(target_y + 590.0 - oy),
+    );
+    let start_idx = screen.widgets.len();
+    screen.stamp_template(
         ui,
-        &["hoi_20b", "hoi_18mbs"],
-        title,
-        (picker_x + 12.0, picker_y + 10.0),
-        (picker_w - 52.0, 26.0),
-        "left",
-        "center",
-        false,
-        Some([0.96, 0.91, 0.72, 1.0]),
+        "political_ideas_window",
+        parent_rect,
         None,
+        state,
+        &pb,
         sink,
     );
-    push_action_button(
-        screen,
-        ui,
-        "pol_picker_close",
-        "X",
-        (picker_x + picker_w - 34.0, picker_y + 10.0),
-        (24.0, 24.0),
-        [0.42, 0.18, 0.18, 0.96],
-        None,
-        sink,
-        solid,
-    );
 
-    let list_y = picker_y + 44.0;
-    let list_h = (picker_h - 54.0).max(40.0);
-    let clip = Some(rect_to_scissor((picker_x + 8.0, list_y, picker_w - 16.0, list_h), viewport));
-    let scroll = scroll_y.max(0.0);
-
-    for (idx, (idea_id, fallback_name)) in options.iter().enumerate() {
-        let ry = list_y + idx as f32 * (row_h + row_gap) - scroll;
-        if ry + row_h < list_y || ry > list_y + list_h {
-            continue;
+    // Apply HOI4 grayscale disabled state (`state = 4`, `desat = 1.0`) to unaffordable options.
+    if !unaffordable_ids.is_empty() {
+        let to_disable: Vec<usize> = screen
+            .widgets
+            .iter()
+            .enumerate()
+            .skip(start_idx)
+            .filter_map(|(i, w)| {
+                if unaffordable_ids.iter().any(|id| id == w.action_key()) {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for idx in to_disable {
+            screen.set_widget_state(idx, 4);
         }
-        let is_active = current.as_deref() == Some(idea_id.as_str());
-        let affordable = pp >= LAW_PP_COST && !is_active;
-        let bg = if is_active {
-            [0.24, 0.30, 0.20, 0.96]
-        } else if affordable {
-            [0.18, 0.21, 0.25, 0.96]
-        } else {
-            [0.14, 0.15, 0.17, 0.92]
-        };
-        let qi = push_rect(screen, (picker_x + 10.0, ry), (picker_w - 20.0, row_h), bg, clip, solid);
-        push_border(
-            screen,
-            (picker_x + 10.0, ry),
-            (picker_w - 20.0, row_h),
-            1.0,
-            if is_active {
-                [0.46, 0.78, 0.44, 0.95]
-            } else {
-                [0.40, 0.43, 0.48, 0.88]
-            },
-            clip,
-            solid,
-        );
-
-        let icon_key = format!("GFX_idea_{idea_id}");
-        push_sprite_or_fill(
-            screen,
-            ui,
-            &[icon_key.as_str(), "GFX_idea_unknown"],
-            (picker_x + 16.0, ry + 5.0),
-            (34.0, 34.0),
-            [0.22, 0.24, 0.28, 0.92],
-            clip,
-            sink,
-            solid,
-        );
-        let label = ui
-            .loc
-            .get(idea_id)
-            .map(str::to_string)
-            .unwrap_or_else(|| fallback_name.clone());
-        push_text_bmfont(
-            screen,
-            ui,
-            &["hoi_16mbs", "hoi_18mbs"],
-            &label,
-            (picker_x + 56.0, ry + 4.0),
-            ((picker_w - 134.0).max(50.0), row_h - 8.0),
-            "left",
-            "center",
-            true,
-            Some(if affordable || is_active {
-                [0.95, 0.94, 0.88, 1.0]
-            } else {
-                [0.64, 0.65, 0.68, 1.0]
-            }),
-            clip,
-            sink,
-        );
-        let cost_label = if is_active {
-            "Active".to_string()
-        } else {
-            format!("{:.0} PP", LAW_PP_COST)
-        };
-        push_text_bmfont(
-            screen,
-            ui,
-            &["hoi_16mbs", "hoi_18mbs"],
-            &cost_label,
-            (picker_x + picker_w - 74.0, ry + 4.0),
-            (58.0, row_h - 8.0),
-            "right",
-            "center",
-            false,
-            Some(if is_active {
-                [0.54, 0.88, 0.54, 1.0]
-            } else if pp >= LAW_PP_COST {
-                [0.96, 0.86, 0.44, 1.0]
-            } else {
-                [0.86, 0.42, 0.40, 1.0]
-            }),
-            clip,
-            sink,
-        );
-
-        screen.widgets.push(ScreenWidget {
-            name: format!("pol_pick:{slot}:{idea_id}"),
-            kind: "buttonType",
-            rect: (picker_x + 10.0, ry, picker_w - 20.0, row_h),
-            quads: vec![qi],
-            frames: 1,
-            frame: 0,
-            frame_dir_y: false,
-            state: if affordable { 0 } else { 4 },
-            is_button: true,
-            always_transparent: false,
-            no_down_effect: false,
-            only_disable: false,
-            click_id: None,
-            tooltip: None,
-        });
     }
 }
 
@@ -692,8 +808,9 @@ pub fn handle_decisions_click(widget_name: &str) -> DecisionsAction {
     DecisionsAction::None
 }
 
-/// Build the interactive Decisions panel [`Screen`] with category-grouped
-/// scrollable rows, PP cost badges, and clickable `decision_take:{id}` buttons.
+/// Build the interactive Decisions panel [`Screen`] from the real shipped
+/// `countrydecisionview` window, stamping `category_header`, `decision_item`,
+/// and `category_end` entries inside `decision_grid`.
 pub fn build_decisions_screen(
     ui: &Ui,
     rows: &[DecisionRowData],
@@ -702,204 +819,160 @@ pub fn build_decisions_screen(
     sink: &mut impl TextureSink,
 ) -> Screen {
     let (vw, vh) = (viewport.0.max(320.0), viewport.1.max(240.0));
-    let solid = solid_tex(sink);
-    let (mut screen, bounds) = load_or_build_shell(
-        ui,
-        "countrydecisionview",
-        "EVENTS AND DECISIONS",
-        (vw, vh),
-        sink,
-        solid,
-    );
-
-    let (px, py, pw, ph) = bounds;
-    let pad = 14.0;
-    let inner_x = px + pad;
-    let inner_w = (pw - 2.0 * pad).max(180.0);
-    let list_y = py + 54.0;
-    let list_h = (py + ph - pad - list_y).max(80.0);
-    let clip = Some(rect_to_scissor((inner_x, list_y, inner_w, list_h), (vw, vh)));
-
-    if rows.is_empty() {
-        push_text_bmfont(
-            &mut screen,
-            ui,
-            &["hoi_18mbs", "hoi_16mbs"],
-            "No decisions currently available.",
-            (inner_x + 10.0, list_y + 18.0),
-            (inner_w - 20.0, 32.0),
-            "center",
-            "top",
-            false,
-            Some([0.72, 0.74, 0.78, 1.0]),
-            clip,
-            sink,
-        );
-        screen.dirty = true;
-        return screen;
+    let mut bindings = GuiBindings::default();
+    if panel.scroll_y > 0.0 {
+        bindings
+            .scroll_offsets
+            .insert("decision_grid".into(), (0.0, panel.scroll_y));
     }
 
     // Group rows by category while preserving first-seen category order.
     let mut groups: Vec<(&str, Vec<&DecisionRowData>)> = Vec::new();
     for row in rows {
-        if let Some((_, bucket)) = groups.iter_mut().find(|(cat, _)| *cat == row.category.as_str()) {
+        if let Some((_, bucket)) = groups
+            .iter_mut()
+            .find(|(cat, _)| *cat == row.category.as_str())
+        {
             bucket.push(row);
         } else {
             groups.push((row.category.as_str(), vec![row]));
         }
     }
 
-    let mut cur_y = list_y - panel.scroll_y.max(0.0);
-    let cat_h = 28.0;
-    let row_h = 46.0;
+    let mut entries: Vec<GridEntrySpec> = Vec::new();
+    let mut disabled_ids: Vec<String> = Vec::new();
 
     for (cat, items) in groups {
-        if cur_y + cat_h >= list_y && cur_y <= list_y + list_h {
-            push_rect(&mut screen, (inner_x, cur_y), (inner_w, cat_h), [0.18, 0.21, 0.25, 0.95], clip, solid);
-            push_border(&mut screen, (inner_x, cur_y), (inner_w, cat_h), 1.0, [0.46, 0.48, 0.52, 0.90], clip, solid);
-            let cat_label = ui.loc.get(cat).map(str::to_string).unwrap_or_else(|| pretty_id(cat));
-            push_text_bmfont(
-                &mut screen,
-                ui,
-                &["hoi_18mbs", "hoi_16mbs"],
-                &cat_label,
-                (inner_x + 10.0, cur_y + 2.0),
-                (inner_w - 20.0, cat_h - 4.0),
-                "left",
-                "center",
-                false,
-                Some([0.96, 0.90, 0.68, 1.0]),
-                clip,
-                sink,
-            );
+        let mut hdr_b = GuiBindings::default();
+        let cat_label = ui
+            .loc
+            .get(cat)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if cat.contains(' ') || cat.chars().any(|c| c.is_uppercase()) {
+                    cat.to_string()
+                } else {
+                    pretty_id(cat)
+                }
+            });
+        hdr_b.texts.insert("name_text".into(), cat_label);
+        hdr_b.hidden.insert("track_decisions_checkbox".into());
+        let cat_icon = format!("GFX_decision_category_{cat}");
+        if ui.gfx.sprites.contains_key(&cat_icon) {
+            hdr_b.sprites.insert("icon".into(), cat_icon);
         }
-        cur_y += cat_h + 4.0;
+        entries.push(GridEntrySpec {
+            template: "category_header".into(),
+            pos_override: None,
+            bindings: hdr_b,
+        });
 
         for row in items {
-            if cur_y + row_h >= list_y && cur_y <= list_y + list_h {
-                let row_bg = if row.can_take {
-                    [0.13, 0.15, 0.19, 0.94]
-                } else {
-                    [0.11, 0.12, 0.14, 0.88]
-                };
-                push_rect(&mut screen, (inner_x, cur_y), (inner_w, row_h), row_bg, clip, solid);
-                push_border(&mut screen, (inner_x, cur_y), (inner_w, row_h), 1.0, [0.30, 0.33, 0.38, 0.88], clip, solid);
-
-                let dname = ui.loc.get(&row.name).unwrap_or(&row.name);
-                let title_w = (inner_w - 178.0).max(60.0);
-                push_text_bmfont(
-                    &mut screen,
-                    ui,
-                    &["hoi_16mbs", "hoi_18mbs"],
-                    dname,
-                    (inner_x + 10.0, cur_y + 4.0),
-                    (title_w, row_h - 8.0),
-                    "left",
-                    "center",
-                    true,
-                    Some(if row.can_take {
-                        [0.94, 0.93, 0.88, 1.0]
-                    } else {
-                        [0.62, 0.64, 0.68, 1.0]
-                    }),
-                    clip,
-                    sink,
-                );
-
-                // Optional countdown or PP cost badge.
-                let badge_x = inner_x + inner_w - 162.0;
-                let badge_text = if let Some(days) = row.days_left {
-                    format!("{days}d | {:.0} PP", row.pp_cost)
-                } else {
-                    format!("{:.0} PP", row.pp_cost)
-                };
-                push_rect(&mut screen, (badge_x, cur_y + 10.0), (80.0, 26.0), [0.08, 0.09, 0.12, 0.92], clip, solid);
-                push_text_bmfont(
-                    &mut screen,
-                    ui,
-                    &["hoi_16mbs", "hoi_18mbs"],
-                    &badge_text,
-                    (badge_x + 2.0, cur_y + 10.0),
-                    (76.0, 26.0),
-                    "center",
-                    "center",
-                    false,
-                    Some(if row.can_take {
-                        [0.96, 0.86, 0.44, 1.0]
-                    } else {
-                        [0.64, 0.56, 0.44, 1.0]
-                    }),
-                    clip,
-                    sink,
-                );
-
-                // Clickable "Take" button (`decision_take:{id}`), dimmed when `!can_take`.
-                let btn_x = inner_x + inner_w - 76.0;
-                let btn_y = cur_y + 8.0;
-                let btn_w = 68.0;
-                let btn_h = 30.0;
-                let btn_col = if row.can_take {
-                    [0.22, 0.36, 0.24, 0.96]
-                } else {
-                    [0.20, 0.21, 0.22, 0.80]
-                };
-                let qi = push_rect(&mut screen, (btn_x, btn_y), (btn_w, btn_h), btn_col, clip, solid);
-                if !row.can_take {
-                    if let Some(q) = screen.quads.get_mut(qi) {
-                        q.desat = 1.0;
-                    }
-                }
-                push_border(
-                    &mut screen,
-                    (btn_x, btn_y),
-                    (btn_w, btn_h),
-                    1.0,
-                    if row.can_take {
-                        [0.52, 0.72, 0.52, 0.95]
-                    } else {
-                        [0.34, 0.35, 0.36, 0.80]
-                    },
-                    clip,
-                    solid,
-                );
-                push_text_bmfont(
-                    &mut screen,
-                    ui,
-                    &["hoi_16mbs", "hoi_18mbs"],
-                    "Take",
-                    (btn_x + 2.0, btn_y + 2.0),
-                    (btn_w - 4.0, btn_h - 4.0),
-                    "center",
-                    "center",
-                    false,
-                    Some(if row.can_take {
-                        [0.96, 0.96, 0.92, 1.0]
-                    } else {
-                        [0.58, 0.60, 0.62, 0.85]
-                    }),
-                    clip,
-                    sink,
-                );
-                screen.widgets.push(ScreenWidget {
-                    name: format!("decision_take:{}", row.id),
-                    kind: "buttonType",
-                    rect: (btn_x, btn_y, btn_w, btn_h),
-                    quads: vec![qi],
-                    frames: 1,
-                    frame: 0,
-                    frame_dir_y: false,
-                    state: if row.can_take { 0 } else { 4 },
-                    is_button: true,
-                    always_transparent: false,
-                    no_down_effect: false,
-                    only_disable: false,
-                    click_id: None,
-                    tooltip: None,
-                });
+            let mut db = GuiBindings::default();
+            let dname = ui
+                .loc
+                .get(&row.name)
+                .map(str::to_string)
+                .unwrap_or_else(|| row.name.clone());
+            let cost_timer = if let Some(d) = row.days_left {
+                format!("{d}d")
+            } else {
+                format!("{:.0}", row.pp_cost)
+            };
+            let click_id = format!("decision_take:{}", row.id);
+            if !row.can_take {
+                disabled_ids.push(click_id.clone());
             }
-            cur_y += row_h + 4.0;
+
+            db.texts.insert("name_text".into(), dname.clone());
+            db.texts
+                .insert("cost_and_timer_text".into(), cost_timer.clone());
+            db.click_ids.insert("btn_select".into(), click_id);
+            db.frames
+                .insert("btn_select".into(), if row.can_take { 1 } else { 0 });
+            db.frames
+                .insert("btn_bg".into(), if row.days_left.is_some() { 1 } else { 0 });
+
+            let dec_icon = format!("GFX_decision_{}", row.id);
+            if ui.gfx.sprites.contains_key(&dec_icon) {
+                db.sprites.insert("icon".into(), dec_icon);
+            }
+
+            // Show progress bar only when active; hide unused target-flag and track widgets.
+            if let Some(d) = row.days_left {
+                db.shown.insert("btn_progress_good".into());
+                db.fills.insert(
+                    "btn_progress_good".into(),
+                    (1.0 - (d as f32 / 90.0).clamp(0.0, 1.0)).clamp(0.05, 1.0),
+                );
+            } else {
+                db.hidden.insert("btn_progress_good".into());
+            }
+            db.hidden.insert("btn_progress_bad".into());
+            db.hidden.insert("target_flag".into());
+            db.hidden.insert("target_flag_frame".into());
+            db.hidden.insert("track_decision_checkbox".into());
+
+            let status = if let Some(d) = row.days_left {
+                format!("Active ({d} days remaining)")
+            } else if row.can_take {
+                format!("Cost: {:.0} Political Power — Click to enact", row.pp_cost)
+            } else {
+                format!("Unavailable (cost: {:.0} PP)", row.pp_cost)
+            };
+            db.tooltips.insert("btn_select".into(), (dname, vec![status]));
+
+            entries.push(GridEntrySpec {
+                template: "decision_item".into(),
+                pos_override: None,
+                bindings: db,
+            });
         }
-        cur_y += 6.0;
+
+        entries.push(GridEntrySpec {
+            template: "category_end".into(),
+            pos_override: None,
+            bindings: GuiBindings::default(),
+        });
+    }
+
+    if !entries.is_empty() {
+        bindings.grid_items.insert("decision_grid".into(), entries);
+    }
+
+    let state = UiViewState::default();
+    let mut screen = Screen::load_with_bindings(
+        ui,
+        "countrydecisionview",
+        (0.0, 0.0, vw, vh),
+        &state,
+        &bindings,
+        sink,
+    )
+    .unwrap_or(Screen {
+        quads: Vec::new(),
+        widgets: Vec::new(),
+        text_quads: 0,
+        dirty: true,
+    });
+
+    // Apply HOI4 grayscale disabled state (`state = 4`, `desat = 1.0`) to unavailable decisions.
+    if !disabled_ids.is_empty() {
+        let to_disable: Vec<usize> = screen
+            .widgets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| {
+                if disabled_ids.iter().any(|id| id == w.action_key()) {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for idx in to_disable {
+            screen.set_widget_state(idx, 4);
+        }
     }
 
     screen.dirty = true;
@@ -914,6 +987,32 @@ fn is_law_idea(id: &str) -> bool {
     ECONOMY_LAWS.iter().any(|(k, _)| *k == id)
         || TRADE_LAWS.iter().any(|(k, _)| *k == id)
         || MOBILIZATION_LAWS.iter().any(|(k, _)| *k == id)
+}
+
+fn is_advisor_idea(
+    world: &cw_world::World,
+    country_state: Option<&cw_world::CountryState>,
+    id: &str,
+) -> bool {
+    if FALLBACK_ADVISORS.iter().any(|(k, _)| *k == id) {
+        return true;
+    }
+    let Some(st) = country_state else {
+        return false;
+    };
+    for cid in &st.roster {
+        if let Some(ch) = world.characters.get(cid) {
+            for role in &ch.roles {
+                if role.kind == "advisor"
+                    && role.slot.as_deref() == Some("political_advisor")
+                    && role.idea_token.as_deref().unwrap_or(ch.id.as_str()) == id
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn options_for_slot(
@@ -987,6 +1086,118 @@ fn current_idea_for_slot(
     None
 }
 
+fn resolve_idea_sprite(
+    ui: &Ui,
+    world: &cw_world::World,
+    country_state: Option<&cw_world::CountryState>,
+    idea_id: &str,
+) -> Option<String> {
+    let direct = format!("GFX_idea_{idea_id}");
+    if ui.gfx.sprites.contains_key(&direct) {
+        return Some(direct);
+    }
+    if let Some(st) = country_state {
+        for cid in &st.roster {
+            if let Some(ch) = world.characters.get(cid) {
+                let matches_idea = ch.id == idea_id
+                    || ch
+                        .roles
+                        .iter()
+                        .any(|r| r.idea_token.as_deref() == Some(idea_id));
+                if matches_idea {
+                    for role_key in ["civilian", "army", "navy"] {
+                        if let Some(spr) = ch
+                            .portraits
+                            .get(role_key)
+                            .and_then(|m| m.get("small"))
+                            .filter(|s| ui.gfx.sprites.contains_key(*s))
+                        {
+                            return Some(spr.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_leader_portrait(
+    ui: &Ui,
+    world: &cw_world::World,
+    country_state: Option<&cw_world::CountryState>,
+    ruling_ideology: &str,
+) -> Option<String> {
+    let st = country_state?;
+    let mut fallback: Option<String> = None;
+    for cid in &st.roster {
+        let Some(ch) = world.characters.get(cid) else {
+            continue;
+        };
+        let leader_role = ch.roles.iter().find(|r| r.kind == "country_leader");
+        let Some(role) = leader_role else {
+            continue;
+        };
+        let portrait = ch
+            .portraits
+            .get("civilian")
+            .and_then(|m| m.get("large"))
+            .or_else(|| ch.portraits.values().find_map(|m| m.get("large")))
+            .filter(|s| ui.gfx.sprites.contains_key(*s))
+            .cloned();
+        if let Some(p) = portrait {
+            if !ruling_ideology.is_empty()
+                && role
+                    .ideology
+                    .as_deref()
+                    .map(|i| i.contains(ruling_ideology))
+                    .unwrap_or(false)
+            {
+                return Some(p);
+            }
+            if fallback.is_none() {
+                fallback = Some(p);
+            }
+        }
+    }
+    fallback
+}
+
+fn advisor_traits_summary(
+    ui: &Ui,
+    world: &cw_world::World,
+    country_state: Option<&cw_world::CountryState>,
+    idea_id: &str,
+) -> String {
+    let Some(st) = country_state else {
+        return String::new();
+    };
+    for cid in &st.roster {
+        if let Some(ch) = world.characters.get(cid) {
+            for role in &ch.roles {
+                if role.kind == "advisor"
+                    && role.idea_token.as_deref().unwrap_or(ch.id.as_str()) == idea_id
+                    && !role.traits.is_empty()
+                {
+                    return role
+                        .traits
+                        .iter()
+                        .take(2)
+                        .map(|t| {
+                            ui.loc
+                                .get(t)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| pretty_id(t))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 fn idea_display_name(ui: &Ui, idea_id: &str) -> String {
     if let Some(loc) = ui.loc.get(idea_id) {
         return loc.to_string();
@@ -997,6 +1208,77 @@ fn idea_display_name(ui: &Ui, idea_id: &str) -> String {
         }
     }
     pretty_id(idea_id)
+}
+
+fn slot_display_name(ui: &Ui, slot: &str) -> String {
+    if let Some(loc) = ui.loc.get(slot) {
+        return loc.to_string();
+    }
+    POLITICS_SLOTS
+        .iter()
+        .find(|(id, _)| *id == slot)
+        .map(|(_, label)| (*label).to_string())
+        .unwrap_or_else(|| pretty_id(slot))
+}
+
+fn synthesize_view_state(ui: &Ui, world: &cw_world::World, tag: &str) -> UiViewState {
+    let mut state = UiViewState {
+        player_tag: tag.to_string(),
+        ..Default::default()
+    };
+    if let Some(country) = world.countries.get(tag) {
+        state.country_name = country.name.clone();
+        if let Some(cs) = country.state.as_ref() {
+            state.political_power = cs.political_power as f32;
+            if let Some(pol) = cs.politics.as_ref() {
+                state.ruling_ideology = pol.ruling_party.clone();
+                state.elections_text = if pol.elections_allowed == Some(true) {
+                    "Elections allowed".into()
+                } else {
+                    "No elections".into()
+                };
+            }
+            state.popularities = cs
+                .popularities
+                .iter()
+                .map(|(k, v)| (k.clone(), *v as f32))
+                .collect();
+            for cid in &cs.roster {
+                if let Some(ch) = world.characters.get(cid) {
+                    if ch.roles.iter().any(|r| r.kind == "country_leader") {
+                        state.leader_name = ui
+                            .loc
+                            .get(&ch.name)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| ch.name.clone());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    state
+}
+
+fn find_widget_rect(screen: &Screen, name: &str) -> Option<(f32, f32, f32, f32)> {
+    screen
+        .widgets
+        .iter()
+        .find(|w| w.name == name)
+        .map(|w| w.rect)
+}
+
+fn clamp_scissor(rect: (f32, f32, f32, f32), viewport: (f32, f32)) -> [u32; 4] {
+    let x0 = rect.0.max(0.0).min(viewport.0);
+    let y0 = rect.1.max(0.0).min(viewport.1);
+    let x1 = (rect.0 + rect.2.max(0.0)).max(x0).min(viewport.0);
+    let y1 = (rect.1 + rect.3.max(0.0)).max(y0).min(viewport.1);
+    [
+        x0.floor() as u32,
+        y0.floor() as u32,
+        (x1 - x0).ceil().max(1.0) as u32,
+        (y1 - y0).ceil().max(1.0) as u32,
+    ]
 }
 
 fn pretty_id(raw: &str) -> String {
@@ -1022,473 +1304,15 @@ fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-fn load_or_build_shell(
-    ui: &Ui,
-    window_name: &str,
-    title: &str,
-    viewport: (f32, f32),
-    sink: &mut impl TextureSink,
-    solid: TexId,
-) -> (Screen, (f32, f32, f32, f32)) {
-    let (vw, vh) = viewport;
-    let default_w = 548.0_f32.min((vw - 16.0).max(280.0));
-    let default_h = (vh - 88.0).clamp(320.0, 720.0);
-    let default_bounds = (0.0, 78.0_f32.min((vh - default_h).max(0.0)), default_w, default_h);
-
-    if ui.gui.windows.contains_key(window_name) {
-        let view_state = UiViewState::default();
-        if let Ok(screen) = Screen::load(ui, window_name, (0.0, 0.0, vw, vh), &view_state, sink) {
-            let bounds = screen
-                .widgets
-                .first()
-                .map(|w| w.rect)
-                .filter(|r| r.2 >= 240.0 && r.3 >= 200.0)
-                .unwrap_or(default_bounds);
-            return (screen, bounds);
-        }
-    }
-
-    let mut screen = Screen {
-        quads: Vec::new(),
-        widgets: Vec::new(),
-        text_quads: 0,
-        dirty: true,
-    };
-    let (px, py, pw, ph) = default_bounds;
-    let (bg_quads, _, _) = push_sprite_or_fill(
-        &mut screen,
-        ui,
-        &["GFX_tiled_plain_bg"],
-        (px, py),
-        (pw, ph),
-        [0.11, 0.13, 0.16, 0.96],
-        None,
-        sink,
-        solid,
-    );
-    push_border(&mut screen, (px, py), (pw, ph), 2.0, [0.42, 0.44, 0.48, 0.95], None, solid);
-    screen.widgets.push(ScreenWidget {
-        name: window_name.to_string(),
-        kind: "containerWindowType",
-        rect: default_bounds,
-        quads: bg_quads,
-        frames: 1,
-        frame: 0,
-        frame_dir_y: false,
-        state: 0,
-        is_button: false,
-        always_transparent: false,
-        no_down_effect: true,
-        only_disable: false,
-        click_id: None,
-        tooltip: None,
-    });
-    push_rect(&mut screen, (px + 2.0, py + 2.0), (pw - 4.0, 42.0), [0.07, 0.09, 0.11, 0.95], None, solid);
-    push_text_bmfont(
-        &mut screen,
-        ui,
-        &["hoi_24header", "hoi_20b", "hoi_18mbs"],
-        title,
-        (px + 14.0, py + 6.0),
-        (pw - 64.0, 34.0),
-        "left",
-        "center",
-        false,
-        Some([0.95, 0.91, 0.78, 1.0]),
-        None,
-        sink,
-    );
-    push_action_button(
-        &mut screen,
-        ui,
-        "close_button",
-        "X",
-        (px + pw - 38.0, py + 9.0),
-        (28.0, 28.0),
-        [0.44, 0.18, 0.18, 0.96],
-        None,
-        sink,
-        solid,
-    );
-
-    (screen, default_bounds)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_action_button(
-    screen: &mut Screen,
-    ui: &Ui,
-    name: &str,
-    label: &str,
-    pos: (f32, f32),
-    size: (f32, f32),
-    color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-    sink: &mut impl TextureSink,
-    solid: TexId,
-) {
-    let qi = push_rect(screen, pos, size, color, scissor, solid);
-    push_border(screen, pos, size, 1.0, [0.54, 0.56, 0.60, 0.90], scissor, solid);
-    push_text_bmfont(
-        screen,
-        ui,
-        &["hoi_16mbs", "hoi_18mbs"],
-        label,
-        (pos.0 + 2.0, pos.1 + 1.0),
-        ((size.0 - 4.0).max(4.0), (size.1 - 2.0).max(4.0)),
-        "center",
-        "center",
-        false,
-        Some([0.96, 0.95, 0.92, 1.0]),
-        scissor,
-        sink,
-    );
-    screen.widgets.push(ScreenWidget {
-        name: name.to_string(),
-        kind: "buttonType",
-        rect: (pos.0, pos.1, size.0, size.1),
-        quads: vec![qi],
-        frames: 1,
-        frame: 0,
-        frame_dir_y: false,
-        state: 0,
-        is_button: true,
-        always_transparent: false,
-        no_down_effect: false,
-        only_disable: false,
-        click_id: None,
-        tooltip: None,
-    });
-}
-
-fn solid_tex(sink: &mut impl TextureSink) -> TexId {
-    let key = TexKey::Sprite(SOLID_TEX_KEY.to_string());
-    if let Some((id, _, _)) = sink.get(&key) {
-        return id;
-    }
-    let rgba = Rgba {
-        width: 1,
-        height: 1,
-        data: vec![255, 255, 255, 255],
-    };
-    sink.upload(key, &rgba).0
-}
-
-fn push_rect(
-    screen: &mut Screen,
-    pos: (f32, f32),
-    size: (f32, f32),
-    color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-    tex: TexId,
-) -> usize {
-    let idx = screen.quads.len();
-    screen.quads.push(ScreenQuad {
-        pos,
-        size,
-        texture: tex,
-        uv: (0.0, 0.0, 1.0, 1.0),
-        color,
-        desat: 0.0,
-        scissor,
-    });
-    idx
-}
-
-fn push_border(
-    screen: &mut Screen,
-    pos: (f32, f32),
-    size: (f32, f32),
-    t: f32,
-    color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-    tex: TexId,
-) {
-    let (x, y) = pos;
-    let (w, h) = size;
-    push_rect(screen, (x, y), (w, t), color, scissor, tex);
-    push_rect(screen, (x, y + h - t), (w, t), color, scissor, tex);
-    push_rect(screen, (x, y + t), (t, (h - 2.0 * t).max(0.0)), color, scissor, tex);
-    push_rect(screen, (x + w - t, y + t), (t, (h - 2.0 * t).max(0.0)), color, scissor, tex);
-}
-
-fn rect_to_scissor(rect: (f32, f32, f32, f32), viewport: (f32, f32)) -> [u32; 4] {
-    let x0 = rect.0.max(0.0).min(viewport.0);
-    let y0 = rect.1.max(0.0).min(viewport.1);
-    let x1 = (rect.0 + rect.2).max(x0).min(viewport.0);
-    let y1 = (rect.1 + rect.3).max(y0).min(viewport.1);
-    [
-        x0.floor() as u32,
-        y0.floor() as u32,
-        (x1 - x0).ceil().max(1.0) as u32,
-        (y1 - y0).ceil().max(1.0) as u32,
-    ]
-}
-
-fn resolve_sprite<'a>(
-    ui: &'a Ui,
-    sprite_name: &str,
-    sink: &mut impl TextureSink,
-) -> Option<((TexId, u32, u32), &'a SpriteDef)> {
-    let def = ui.gfx.sprites.get(sprite_name)?;
-    let rel = def.texture().or_else(|| def.texture_file1())?;
-    let path = normalize_tex_path(&ui.game_dir, rel)?;
-    let key = TexKey::Sprite(path.to_string_lossy().into_owned());
-    let tex = if let Some(hit) = sink.get(&key) {
-        hit
-    } else {
-        let rgba = decode_image_file(&path)?;
-        sink.upload(key, &rgba)
-    };
-    Some((tex, def))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_sprite_or_fill(
-    screen: &mut Screen,
-    ui: &Ui,
-    candidates: &[&str],
-    pos: (f32, f32),
-    size: (f32, f32),
-    fallback_color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-    sink: &mut impl TextureSink,
-    solid: TexId,
-) -> (Vec<usize>, u32, bool) {
-    for &name in candidates {
-        if let Some(((tex_id, tw, th), def)) = resolve_sprite(ui, name, sink) {
-            let frames = def.no_of_frames().max(1);
-            let dir_y = def.frame_dir_y();
-            let mut quads = Vec::new();
-            if def.kind == SpriteKind::CorneredTileSprite {
-                push_nine_slice(screen, pos, size, (tex_id, tw, th), def, scissor, &mut quads);
-            } else {
-                let uv = if frames > 1 {
-                    let step = 1.0 / frames as f32;
-                    if dir_y { (0.0, 0.0, 1.0, step) } else { (0.0, 0.0, step, 1.0) }
-                } else {
-                    (0.0, 0.0, 1.0, 1.0)
-                };
-                quads.push(screen.quads.len());
-                screen.quads.push(ScreenQuad {
-                    pos,
-                    size,
-                    texture: tex_id,
-                    uv,
-                    color: [1.0; 4],
-                    desat: 0.0,
-                    scissor,
-                });
-            }
-            return (quads, frames, dir_y);
-        }
-    }
-    let qi = push_rect(screen, pos, size, fallback_color, scissor, solid);
-    (vec![qi], 1, false)
-}
-
-fn push_nine_slice(
-    screen: &mut Screen,
-    pos: (f32, f32),
-    size: (f32, f32),
-    tex: (TexId, u32, u32),
-    def: &SpriteDef,
-    scissor: Option<[u32; 4]>,
-    out: &mut Vec<usize>,
-) {
-    let (tex_id, tw_u, th_u) = tex;
-    let (tw, th) = (tw_u as f32, th_u as f32);
-    let (x, y) = pos;
-    let (w, h) = size;
-    if tw <= 0.0 || th <= 0.0 || w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    let (rbw, rbh) = def.border_size().unwrap_or((tw * 0.25, th * 0.25));
-    let bw = rbw.max(0.0).min(tw * 0.5).min(w * 0.5);
-    let bh = rbh.max(0.0).min(th * 0.5).min(h * 0.5);
-    let (ub, vb) = (bw / tw, bh / th);
-    let (ur, vb_bot) = ((tw - bw) / tw, (th - bh) / th);
-    let mut emit = |qx: f32, qy: f32, qw: f32, qh: f32, uv: (f32, f32, f32, f32)| {
-        if qw > 0.0 && qh > 0.0 {
-            out.push(screen.quads.len());
-            screen.quads.push(ScreenQuad {
-                pos: (qx, qy),
-                size: (qw, qh),
-                texture: tex_id,
-                uv,
-                color: [1.0; 4],
-                desat: 0.0,
-                scissor,
-            });
-        }
-    };
-    let iw = (w - 2.0 * bw).max(0.0);
-    let ih = (h - 2.0 * bh).max(0.0);
-    emit(x, y, bw, bh, (0.0, 0.0, ub, vb));
-    emit(x + w - bw, y, bw, bh, (ur, 0.0, 1.0, vb));
-    emit(x, y + h - bh, bw, bh, (0.0, vb_bot, ub, 1.0));
-    emit(x + w - bw, y + h - bh, bw, bh, (ur, vb_bot, 1.0, 1.0));
-    emit(x + bw, y, iw, bh, (ub, 0.0, ur, vb));
-    emit(x + bw, y + h - bh, iw, bh, (ub, vb_bot, ur, 1.0));
-    emit(x, y + bh, bw, ih, (0.0, vb, ub, vb_bot));
-    emit(x + w - bw, y + bh, bw, ih, (ur, vb, 1.0, vb_bot));
-    emit(x + bw, y + bh, iw, ih, (ub, vb, ur, vb_bot));
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_text_bmfont(
-    screen: &mut Screen,
-    ui: &Ui,
-    font_candidates: &[&str],
-    text: &str,
-    pos: (f32, f32),
-    size: (f32, f32),
-    halign: &str,
-    valign: &str,
-    word_wrap: bool,
-    color_override: Option<[f32; 4]>,
-    scissor: Option<[u32; 4]>,
-    sink: &mut impl TextureSink,
-) {
-    if text.is_empty() || size.0 <= 0.0 || size.1 <= 0.0 {
-        return;
-    }
-    let Some((font_name, loaded)) = font_candidates
-        .iter()
-        .find_map(|&n| ui.load_font_uploaded(n, sink).map(|f| (n, f)))
-    else {
-        return;
-    };
-    let font = &loaded.font;
-    let palette = ui.fonts.palette_for(font_name);
-    let base = color_override.unwrap_or([
-        font.color[0] as f32 / 255.0,
-        font.color[1] as f32 / 255.0,
-        font.color[2] as f32 / 255.0,
-        font.color[3] as f32 / 255.0,
-    ]);
-    let lh = font.line_height().max(1) as f32;
-    let lookup = |ch: char| -> Option<(usize, &cw_ui::fnt::Glyph)> {
-        let code = ch as u32;
-        font.sources
-            .iter()
-            .enumerate()
-            .find_map(|(si, src)| src.glyph(code).map(|g| (si, g)))
-    };
-    let space_adv = lookup(' ')
-        .map(|(_, g)| g.xadvance as f32)
-        .unwrap_or((lh / 3.0).max(1.0));
-
-    let mut lines: Vec<Vec<(char, [f32; 4], usize, f32)>> = Vec::new();
-    let mut cur: Vec<(char, [f32; 4], usize, f32)> = Vec::new();
-    let mut cur_w = 0.0f32;
-    let mut word: Vec<(char, [f32; 4], usize, f32)> = Vec::new();
-    let mut word_w = 0.0f32;
-
-    let flush = |lines: &mut Vec<Vec<(char, [f32; 4], usize, f32)>>,
-                 cur: &mut Vec<(char, [f32; 4], usize, f32)>,
-                 cur_w: &mut f32,
-                 word: &mut Vec<(char, [f32; 4], usize, f32)>,
-                 word_w: &mut f32| {
-        if word.is_empty() {
-            return;
-        }
-        if word_wrap && !cur.is_empty() && (*cur_w + *word_w) > size.0 {
-            lines.push(std::mem::take(cur));
-            *cur_w = 0.0;
-        }
-        cur.append(word);
-        *cur_w += *word_w;
-        *word_w = 0.0;
-    };
-
-    for run in styled_runs(text) {
-        let col = run
-            .color
-            .and_then(|k| palette.get(&k))
-            .map(|rgb| [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, base[3]])
-            .unwrap_or(base);
-        for ch in run.text.chars() {
-            if ch == '\r' {
-                continue;
-            }
-            if ch == '\n' {
-                flush(&mut lines, &mut cur, &mut cur_w, &mut word, &mut word_w);
-                lines.push(std::mem::take(&mut cur));
-                cur_w = 0.0;
-            } else if ch == ' ' {
-                flush(&mut lines, &mut cur, &mut cur_w, &mut word, &mut word_w);
-                let (si, adv) = lookup(' ').map(|(s, g)| (s, g.xadvance as f32)).unwrap_or((usize::MAX, space_adv));
-                cur.push((' ', col, si, adv));
-                cur_w += adv;
-            } else {
-                let (si, adv) = lookup(ch).map(|(s, g)| (s, g.xadvance as f32)).unwrap_or((usize::MAX, space_adv));
-                word.push((ch, col, si, adv));
-                word_w += adv;
-            }
-        }
-    }
-    flush(&mut lines, &mut cur, &mut cur_w, &mut word, &mut word_w);
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
-
-    let max_lines = ((size.1 / lh).floor() as usize).max(1);
-    lines.truncate(max_lines);
-    let total_h = lines.len() as f32 * lh;
-    let y_off = match valign {
-        "center" => ((size.1 - total_h) * 0.5).max(0.0),
-        "bottom" => (size.1 - total_h).max(0.0),
-        _ => 0.0,
-    };
-
-    for (li, line) in lines.iter().enumerate() {
-        let trimmed = line.iter().rposition(|(c, _, _, _)| *c != ' ').map(|i| i + 1).unwrap_or(0);
-        let lw: f32 = line[..trimmed].iter().map(|(_, _, _, a)| *a).sum();
-        let mut pen = match halign {
-            "center" => pos.0 + (size.0 - lw).max(0.0) * 0.5,
-            "right" => pos.0 + (size.0 - lw).max(0.0),
-            _ => pos.0,
-        };
-        let ly = pos.1 + y_off + li as f32 * lh;
-        for &(ch, col, si, adv) in &line[..trimmed] {
-            if si != usize::MAX {
-                if let Some(g) = font.sources[si].glyph(ch as u32) {
-                    if g.w > 0 && g.h > 0 {
-                        if let Some(&(tex_id, pw_u, ph_u)) =
-                            loaded.page_tex.get(si).and_then(|sp| sp.get(g.page as usize))
-                        {
-                            let (pw, ph) = (pw_u as f32, ph_u as f32);
-                            screen.quads.push(ScreenQuad {
-                                pos: (pen + g.xoffset as f32, ly + g.yoffset as f32),
-                                size: (g.w as f32, g.h as f32),
-                                texture: tex_id,
-                                uv: (
-                                    g.x as f32 / pw,
-                                    g.y as f32 / ph,
-                                    (g.x + g.w) as f32 / pw,
-                                    (g.y + g.h) as f32 / ph,
-                                ),
-                                color: col,
-                                desat: 0.0,
-                                scissor,
-                            });
-                            screen.text_quads += 1;
-                        }
-                    }
-                }
-            }
-            pen += adv;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cw_world::{Country, CountryState, World};
+    use crate::screens::{TexId, TexKey};
+    use cw_ui::Rgba;
+    use cw_world::{Country, CountryState, PoliticsState, World};
     use std::collections::HashMap;
-    use std::path::Path;
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
 
     #[derive(Default)]
     struct MockSink {
@@ -1511,8 +1335,278 @@ mod tests {
         }
     }
 
-    fn empty_ui() -> Ui {
-        Ui::load(Path::new("/nonexistent_cw_gui_test_dir")).expect("empty Ui::load")
+    fn write_tga(path: &Path, w: u16, h: u16, rgba: [u8; 4]) {
+        let mut buf = vec![
+            0,
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            (w & 0xff) as u8,
+            (w >> 8) as u8,
+            (h & 0xff) as u8,
+            (h >> 8) as u8,
+            32,
+            0x20,
+        ];
+        for _ in 0..(w as usize * h as usize) {
+            buf.extend_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    /// Build a self-contained test `Ui` with faithful mini `.gui`/`.gfx`/BMFont
+    /// definitions for `countrypoliticsview`, `political_ideas_window`, and
+    /// `countrydecisionview` (runs without `HOI4_DIR`).
+    fn make_test_ui(tag: &str) -> (PathBuf, Ui) {
+        let root = std::env::temp_dir().join(format!(
+            "cw_gui_panel_pol_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let iface = root.join("interface");
+        let gfx_dir = root.join("gfx").join("interface");
+        let font_dir = root.join("gfx").join("fonts");
+        std::fs::create_dir_all(&iface).unwrap();
+        std::fs::create_dir_all(&gfx_dir).unwrap();
+        std::fs::create_dir_all(&font_dir).unwrap();
+
+        write_tga(&gfx_dir.join("bg.tga"), 32, 32, [40, 44, 52, 255]);
+        write_tga(&gfx_dir.join("btn.tga"), 53, 53, [80, 90, 100, 255]);
+        write_tga(&gfx_dir.join("strip4.tga"), 120, 24, [180, 160, 80, 255]);
+        write_tga(&gfx_dir.join("strip2.tga"), 462, 74, [70, 80, 90, 255]);
+        write_tga(&gfx_dir.join("pbar_bg.tga"), 237, 6, [30, 30, 30, 255]);
+        write_tga(&gfx_dir.join("pbar_fill.tga"), 237, 6, [60, 180, 70, 255]);
+
+        let mut fnt = String::from(
+            "info face=\"hoi_18mbs\" size=14\ncommon lineHeight=16 base=12\npage id=0 file=\"f.tga\"\nchars count=95\n",
+        );
+        for ch in 32u32..127u32 {
+            let w = if ch == 32 { 0 } else { 6 };
+            let h = if ch == 32 { 0 } else { 10 };
+            let _ = writeln!(
+                &mut fnt,
+                "char id={ch} x=0 y=0 width={w} height={h} xoffset=0 yoffset=0 xadvance=6 page=0"
+            );
+        }
+        std::fs::write(font_dir.join("f.fnt"), fnt).unwrap();
+        write_tga(&font_dir.join("f.tga"), 8, 8, [255, 255, 255, 255]);
+
+        let gfx_src = r#"
+            bitmapfonts = {
+                bitmapfont = { name = "hoi_16mbs" path = "gfx/fonts/f" color = 0xffffffff }
+                bitmapfont = { name = "hoi_18mbs" path = "gfx/fonts/f" color = 0xffffffff }
+                bitmapfont = { name = "hoi_18b"   path = "gfx/fonts/f" color = 0xffffffff }
+                bitmapfont = { name = "hoi_20b"   path = "gfx/fonts/f" color = 0xffffffff }
+                bitmapfont = { name = "hoi_36header" path = "gfx/fonts/f" color = 0xffffffff }
+            }
+            spriteTypes = {
+                corneredTileSpriteType = {
+                    name = "GFX_tiled_plain_bg"
+                    textureFile = "gfx/interface/bg.tga"
+                    borderSize = { x = 4 y = 4 }
+                    size = { x = 32 y = 32 }
+                    tilingCenter = yes
+                }
+                spriteType = { name = "GFX_add_national_goal_button" texturefile = "gfx/interface/btn.tga" }
+                spriteType = { name = "GFX_goal_unknown" texturefile = "gfx/interface/btn.tga" }
+                spriteType = { name = "GFX_idea_unknown" texturefile = "gfx/interface/btn.tga" }
+                spriteType = { name = "GFX_idea_general_staff" texturefile = "gfx/interface/btn.tga" }
+                spriteType = { name = "GFX_idea_partial_economic_mobilisation" texturefile = "gfx/interface/btn.tga" }
+                spriteType = { name = "GFX_add_pol_idea_button" texturefile = "gfx/interface/btn.tga" }
+                spriteType = { name = "GFX_pol_party_colour" texturefile = "gfx/interface/bg.tga" }
+                spriteType = { name = "GFX_leading_pol_party_bg" texturefile = "gfx/interface/bg.tga" }
+                spriteType = { name = "GFX_idea_categories" texturefile = "gfx/interface/strip4.tga" noOfFrames = 4 }
+                spriteType = { name = "GFX_idea_entry_bg_2" texturefile = "gfx/interface/strip2.tga" noOfFrames = 2 }
+                spriteType = { name = "GFX_closebutton" texturefile = "gfx/interface/btn.tga" }
+                spriteType = { name = "GFX_category_header_bg" texturefile = "gfx/interface/bg.tga" }
+                spriteType = { name = "GFX_category_end_bg" texturefile = "gfx/interface/bg.tga" }
+                spriteType = { name = "GFX_decision_item_bg" texturefile = "gfx/interface/strip4.tga" noOfFrames = 3 }
+                spriteType = { name = "GFX_decision_unknown" texturefile = "gfx/interface/btn.tga" }
+                spriteType = { name = "GFX_decision_select_icon_strip" texturefile = "gfx/interface/strip4.tga" noOfFrames = 4 }
+                progressbartype = {
+                    name = "GFX_activegoal_progress"
+                    textureFile1 = "gfx/interface/pbar_fill.tga"
+                    textureFile2 = "gfx/interface/pbar_bg.tga"
+                    size = { x = 237 y = 6 }
+                    horizontal = yes
+                }
+                progressbartype = {
+                    name = "GFX_decision_item_progress_good"
+                    textureFile1 = "gfx/interface/pbar_fill.tga"
+                    textureFile2 = "gfx/interface/pbar_bg.tga"
+                    size = { x = 502 y = 10 }
+                    horizontal = yes
+                }
+            }
+        "#;
+        std::fs::write(iface.join("test.gfx"), gfx_src).unwrap();
+
+        let gui_src = r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "countrypoliticsview"
+                    position = { x = -606 y = 78 }
+                    show_position = { x = 0 y = 78 }
+                    size = { width = 550 height = 640 }
+                    background = { name = "Background" quadTextureSprite = "GFX_tiled_plain_bg" }
+                    buttonType = { name = "close_button" position = { x = -42 y = 9 } quadTextureSprite = "GFX_closebutton" Orientation = "UPPER_RIGHT" }
+                    containerWindowType = {
+                        name = "active_goal"
+                        position = { x = 179 y = 48 }
+                        size = { width = 330 height = 80 }
+                        buttonType = { name = "add_national_goal_button" position = { x = 100 y = 7 } spriteType = "GFX_add_national_goal_button" }
+                        iconType = { name = "pol_power_icon" position = { x = 105 y = 55 } spriteType = "GFX_goal_unknown" }
+                        instantTextboxType = { name = "focus_cost" position = { x = 132 y = 60 } font = "hoi_18mbs" text = "0" maxWidth = 80 maxHeight = 20 }
+                        iconType = { name = "goal_icon" position = { x = 47 y = 48 } centerposition = yes spriteType = "GFX_goal_unknown" }
+                        instantTextboxType = { name = "title" position = { x = 128 y = 34 } font = "hoi_18mbs" text = "POLITICS_ACTIVE_GOAL" maxWidth = 200 maxHeight = 20 }
+                        iconType = { name = "progress" position = { x = 112 y = 72 } spriteType = "GFX_activegoal_progress" }
+                        iconType = { name = "progress_frame" position = { x = 110 y = 72 } spriteType = "GFX_goal_unknown" }
+                    }
+                    containerWindowType = {
+                        name = "national_spirit"
+                        position = { x = 81 y = 153 }
+                        size = { width = 360 height = 90 }
+                        containerWindowType = {
+                            name = "national_spirit_container"
+                            position = { x = 99 y = 16 }
+                            size = { width = 364 height = 74 }
+                            gridboxtype = { name = "spirit_grid" position = { x = 1 y = 2 } size = { width = 354 height = 68 } slotsize = { width = 59 height = 68 } max_slots = { x = 6 y = 1 } format = "UPPER_LEFT" }
+                            gridboxtype = { name = "spirit_grid_over_defined" position = { x = 10 y = 1 } size = { width = 330 height = 68 } slotsize = { width = 33 height = 34 } max_slots_horizontal = 10 }
+                        }
+                    }
+                    containerWindowType = {
+                        name = "chart_explanation"
+                        position = { x = 18 y = 116 }
+                        size = { width = 330 height = 70 }
+                        gridBoxType = { name = "parties_grid" position = { x = 260 y = 184 } size = { width = 100%% height = 100%% } slotsize = { width = 230 height = 16 } format = "UPPER_LEFT" }
+                    }
+                    containerWindowType = {
+                        name = "ideas"
+                        position = { x = 0 y = 380 }
+                        size = { width = 550 height = 260 }
+                        gridBoxType = { name = "idea_categories_grid" position = { x = 17 y = 0 } size = { width = 530 height = 260 } slotsize = { width = 64 height = 106 } max_slots_horizontal = 1 format = "UPPER_LEFT" }
+                    }
+                }
+                containerWindowType = {
+                    name = "spirit_idea_entry"
+                    size = { width = 60 height = 68 }
+                    iconType = { name = "icon" quadTextureSprite = "GFX_idea_unknown" orientation = "CENTER" centerPosition = yes }
+                }
+                containerWindowType = {
+                    name = "political_party_info_entry"
+                    size = { width = 330 height = 18 }
+                    iconType = { name = "leading_pol_party_bg" position = { x = 60 y = 5 } spriteType = "GFX_leading_pol_party_bg" }
+                    iconType = { name = "color_block" position = { x = 64 y = 6 } spriteType = "GFX_pol_party_colour" }
+                    instantTextboxType = { name = "name" position = { x = 82 y = 4 } font = "hoi_16mbs" text = "party" maxWidth = 175 maxHeight = 18 }
+                }
+                containerWindowType = {
+                    name = "country_politics_idea_category_entry"
+                    size = { width = 550 height = 100 }
+                    iconType = { name = "category_icon" spriteType = "GFX_idea_categories" position = { x = 4 y = 8 } }
+                    instantTextboxType = { name = "name" position = { x = 70 y = 14 } font = "hoi_20b" text = "Government" maxWidth = 300 maxHeight = 20 }
+                    gridboxtype = { name = "ideas_grid" position = { x = 17 y = 46 } size = { width = 500 height = 64 } slotsize = { width = 80 height = 64 } max_slots = { x = 7 y = 1 } format = "UPPER_LEFT" }
+                }
+                containerWindowType = {
+                    name = "political_idea_entry"
+                    size = { width = 53 height = 53 }
+                    iconType = { name = "idea_alert_glow" position = { x = 0 y = 0 } spriteType = "GFX_goal_unknown" }
+                    buttonType = { name = "add_idea_button" position = { x = 0 y = 0 } spriteType = "GFX_add_pol_idea_button" }
+                    iconType = { name = "idea_traits" position = { x = 43 y = 46 } spriteType = "GFX_goal_unknown" }
+                }
+                containerWindowType = {
+                    name = "political_ideas_window"
+                    position = { x = -356 y = 80 }
+                    show_position = { x = 540 y = 80 }
+                    size = { width = 500 height = 590 }
+                    background = { name = "Background" quadTextureSprite = "GFX_tiled_plain_bg" }
+                    instantTextboxType = { name = "title" position = { x = 0 y = 4 } font = "hoi_20b" text = "Laws" maxWidth = 450 maxHeight = 20 }
+                    instantTextboxType = { name = "switch" position = { x = 0 y = 26 } font = "hoi_18b" text = "" maxWidth = 450 maxHeight = 20 }
+                    buttonType = { name = "close" position = { x = -50 y = 5 } quadTextureSprite = "GFX_closebutton" Orientation = "UPPER_RIGHT" }
+                    containerWindowType = {
+                        name = "ideas"
+                        position = { x = 0 y = 50 }
+                        size = { width = 500 height = 540 }
+                        containerWindowType = {
+                            name = "grid"
+                            position = { x = 0 y = 0 }
+                            size = { width = 500 height = 536 }
+                            gridBoxType = { name = "box_grid" position = { x = 10 y = 10 } size = { width = 500 height = 1 } slotsize = { width = 231 height = 74 } max_slots_horizontal = 2 add_horizontal = yes format = "UPPER_LEFT" }
+                            gridBoxType = { name = "box_list" position = { x = 10 y = 10 } size = { width = 500 height = 1 } slotsize = { width = 462 height = 74 } add_horizontal = no }
+                        }
+                    }
+                }
+                containerWindowType = {
+                    name = "political_selectable_idea_entry_grid"
+                    size = { width = 231 height = 74 }
+                    background = { name = "idea_entry_bg" position = { x = 3 y = 0 } spriteType = "GFX_idea_entry_bg_2" }
+                    iconType = { name = "icon" position = { x = 42 y = 38 } spriteType = "GFX_idea_unknown" centerposition = yes alwaystransparent = yes }
+                    iconType = { name = "idea_traits" position = { x = 53 y = 51 } spriteType = "GFX_goal_unknown" }
+                    containerWindowType = {
+                        name = "traits_container"
+                        position = { x = 76 y = 0 }
+                        size = { width = 170 height = 74 }
+                        instantTextboxType = { name = "name" position = { x = 0 y = 10 } font = "hoi_18mbs" text = "" maxWidth = 150 maxHeight = 16 }
+                        instantTextboxType = { name = "traits" position = { x = 0 y = 28 } font = "hoi_16mbs" text = "" maxWidth = 140 maxHeight = 20 }
+                    }
+                    instantTextboxType = { name = "cost" position = { x = 80 y = 47 } font = "hoi_16mbs" text = "" maxWidth = 142 maxHeight = 14 format = right }
+                    instantTextboxType = { name = "stats" position = { x = 300 y = 32 } font = "hoi_16mbs" text = "" maxWidth = 100 maxHeight = 14 }
+                }
+                containerWindowType = {
+                    name = "countrydecisionview"
+                    position = { x = -606 y = 78 }
+                    show_position = { x = 0 y = 78 }
+                    size = { width = 550 height = 640 }
+                    background = { name = "Background" quadTextureSprite = "GFX_tiled_plain_bg" }
+                    buttonType = { name = "close_button" position = { x = -43 y = 9 } quadTextureSprite = "GFX_closebutton" Orientation = "UPPER_RIGHT" }
+                    containerWindowType = {
+                        name = "decision_grid_container"
+                        position = { x = 5 y = 45 }
+                        size = { width = 540 height = 580 }
+                        gridboxtype = { name = "decision_grid" position = { x = 9 y = 0 } size = { width = 502 height = 580 } slotsize = { width = 502 height = 1 } max_slots_horizontal = 1 }
+                    }
+                }
+                containerWindowType = {
+                    name = "category_header"
+                    size = { width = 3 height = 58 }
+                    buttonType = { name = "icon_header_bg" position = { x = -4 y = 8 } spriteType = "GFX_category_header_bg" }
+                    iconType = { name = "icon" position = { x = 10 y = 16 } spriteType = "GFX_decision_unknown" }
+                    instantTextboxType = { name = "name_text" position = { x = 74 y = 26 } font = "hoi_20b" text = "" maxWidth = 365 maxHeight = 40 format = center }
+                    buttonType = { name = "track_decisions_checkbox" position = { x = 447 y = 26 } quadTextureSprite = "GFX_closebutton" }
+                }
+                containerWindowType = {
+                    name = "decision_item"
+                    size = { width = 100% height = 41 }
+                    iconType = { name = "btn_bg" position = { x = 0 y = 0 } spriteType = "GFX_decision_item_bg" }
+                    iconType = { name = "btn_progress_good" position = { x = 9 y = 28 } spriteType = "GFX_decision_item_progress_good" }
+                    iconType = { name = "btn_progress_bad" position = { x = 9 y = 28 } spriteType = "GFX_decision_item_progress_good" }
+                    iconType = { name = "icon" position = { x = 30 y = 19 } spriteType = "GFX_decision_unknown" centerposition = yes }
+                    instantTextboxType = { name = "name_text" position = { x = 63 y = 2 } font = "hoi_16mbs" text = "" maxWidth = 330 maxHeight = 32 }
+                    iconType = { name = "target_flag" position = { x = 32 y = 17 } spriteType = "GFX_decision_unknown" }
+                    iconType = { name = "target_flag_frame" position = { x = 30 y = 15 } spriteType = "GFX_decision_unknown" }
+                    instantTextboxType = { name = "cost_and_timer_text" position = { x = 112 y = 9 } font = "hoi_16mbs" text = "" maxWidth = 320 maxHeight = 32 format = right }
+                    buttonType = { name = "track_decision_checkbox" position = { x = 437 y = 7 } quadTextureSprite = "GFX_closebutton" }
+                    buttonType = { name = "btn_select" position = { x = 465 y = 6 } spriteType = "GFX_decision_select_icon_strip" frame = 2 }
+                }
+                containerWindowType = {
+                    name = "category_end"
+                    size = { width = 3 height = 20 }
+                    iconType = { name = "icon_end_bg" position = { x = 0 y = 0 } spriteType = "GFX_category_end_bg" }
+                }
+            }
+        "#;
+        std::fs::write(iface.join("test.gui"), gui_src).unwrap();
+
+        let ui = Ui::load(&root).expect("Ui::load");
+        (root, ui)
     }
 
     fn sample_world() -> World {
@@ -1521,6 +1615,15 @@ mod tests {
         cs.political_power = 200.0;
         cs.focus = Some("GER_rhineland".into());
         cs.focus_progress = 21.0;
+        cs.politics = Some(PoliticsState {
+            ruling_party: "fascism".into(),
+            elections_allowed: Some(false),
+            ..Default::default()
+        });
+        cs.popularities.insert("democratic".into(), 20.0);
+        cs.popularities.insert("communism".into(), 10.0);
+        cs.popularities.insert("fascism".into(), 60.0);
+        cs.popularities.insert("neutrality".into(), 10.0);
         cs.ideas = vec![
             "general_staff".into(),
             "partial_economic_mobilisation".into(),
@@ -1539,17 +1642,33 @@ mod tests {
         world
     }
 
+    fn assert_no_homebrew_solid(sink: &MockSink) {
+        for key in sink.map.keys() {
+            if let TexKey::Sprite(s) = key {
+                assert!(
+                    !s.contains("__white_1x1__") && !s.contains("__cw_solid_white__"),
+                    "homebrew solid box texture found: {s}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn politics_click_routing_and_picker_toggle() {
         let mut st = PoliticsPanelState::default();
-        assert_eq!(handle_politics_click("pol_open_focus", &mut st), PoliticsAction::OpenFocusTree);
+        assert_eq!(
+            handle_politics_click("pol_open_focus", &mut st),
+            PoliticsAction::OpenFocusTree
+        );
         assert_eq!(
             handle_politics_click("pol_slot:economy", &mut st),
             PoliticsAction::OpenSlotPicker("economy".into())
         );
         assert_eq!(st.picker_slot.as_deref(), Some("economy"));
-        // Clicking the same slot closes the picker.
-        assert_eq!(handle_politics_click("pol_slot:economy", &mut st), PoliticsAction::CloseSlotPicker);
+        assert_eq!(
+            handle_politics_click("pol_slot:economy", &mut st),
+            PoliticsAction::CloseSlotPicker
+        );
         assert_eq!(st.picker_slot, None);
 
         assert_eq!(
@@ -1564,13 +1683,166 @@ mod tests {
             }
         );
         assert_eq!(st.picker_slot, None);
-        assert_eq!(handle_politics_click("close_button", &mut st), PoliticsAction::Close);
+        assert_eq!(
+            handle_politics_click("pol_picker_close", &mut st),
+            PoliticsAction::CloseSlotPicker
+        );
+        assert_eq!(
+            handle_politics_click("close_button", &mut st),
+            PoliticsAction::Close
+        );
     }
 
     #[test]
-    fn politics_overlay_appends_slots_and_side_picker() {
-        let ui = empty_ui();
+    fn build_politics_screen_and_picker_templates() {
+        let (root, ui) = make_test_ui("build_pol");
         let world = sample_world();
+        let state = synthesize_view_state(&ui, &world, "GER");
+        let mut sink = MockSink::default();
+        let panel = PoliticsPanelState {
+            picker_slot: Some("economy".into()),
+            scroll_y: 0.0,
+        };
+        let screen = build_politics_screen(
+            &ui,
+            &world,
+            "GER",
+            &state,
+            &panel,
+            (0.0, 0.0, 1280.0, 720.0),
+            &mut sink,
+        )
+        .expect("build_politics_screen");
+        assert!(screen.dirty);
+        assert!(screen.text_quads > 0);
+        assert_no_homebrew_solid(&sink);
+
+        // Verify real shipped template roots were stamped.
+        for tpl in [
+            "spirit_idea_entry",
+            "political_party_info_entry",
+            "country_politics_idea_category_entry",
+            "political_idea_entry",
+            "political_ideas_window",
+            "political_selectable_idea_entry_grid",
+        ] {
+            assert!(
+                screen.widgets.iter().any(|w| w.name == tpl),
+                "missing stamped template {tpl}"
+            );
+        }
+        assert!(
+            !screen
+                .widgets
+                .iter()
+                .any(|w| w.name == "spirit_grid_over_defined")
+        );
+
+        // Verify semantic click IDs are hit-testable buttons inside viewport.
+        for key in [
+            "pol_open_focus",
+            "pol_slot:mobilization_laws",
+            "pol_slot:trade_laws",
+            "pol_slot:economy",
+            "pol_slot:political_advisor",
+            "pol_picker_close",
+            "pol_pick:economy:war_economy",
+        ] {
+            let w = screen
+                .widgets
+                .iter()
+                .find(|w| w.action_key() == key)
+                .unwrap_or_else(|| panic!("missing click_id {key}"));
+            assert!(w.is_button, "{key} should be clickable");
+            assert!(w.rect.0 >= 0.0 && w.rect.0 + w.rect.2 <= 1280.0);
+            assert!(w.rect.1 >= 0.0 && w.rect.1 + w.rect.3 <= 720.0);
+        }
+
+        // Without active focus, progress bar and cost widgets are hidden.
+        let mut world_no_focus = sample_world();
+        world_no_focus.countries.get_mut("GER").unwrap().state.as_mut().unwrap().focus = None;
+        let screen_nf = build_politics_screen(
+            &ui,
+            &world_no_focus,
+            "GER",
+            &state,
+            &PoliticsPanelState::default(),
+            (0.0, 0.0, 1280.0, 720.0),
+            &mut sink,
+        )
+        .expect("build_politics_screen no focus");
+        assert!(!screen_nf.widgets.iter().any(|w| w.name == "progress"));
+        assert!(!screen_nf.widgets.iter().any(|w| w.name == "progress_frame"));
+        assert!(!screen_nf.widgets.iter().any(|w| w.name == "focus_cost"));
+        assert!(!screen_nf.widgets.iter().any(|w| w.name == "pol_power_icon"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn append_politics_interactive_stamps_real_templates() {
+        let (root, ui) = make_test_ui("append_pol");
+        let world = sample_world();
+        let state = synthesize_view_state(&ui, &world, "GER");
+        let mut sink = MockSink::default();
+        let mut screen =
+            Screen::load(&ui, "countrypoliticsview", (0.0, 0.0, 1280.0, 720.0), &state, &mut sink)
+                .expect("Screen::load");
+        let panel = PoliticsPanelState {
+            picker_slot: Some("economy".into()),
+            scroll_y: 0.0,
+        };
+        append_politics_interactive(&mut screen, &ui, &world, "GER", &panel, (1280.0, 720.0), &mut sink);
+        assert!(screen.dirty);
+        assert_no_homebrew_solid(&sink);
+
+        for key in [
+            "pol_open_focus",
+            "pol_slot:economy",
+            "pol_slot:trade_laws",
+            "pol_slot:mobilization_laws",
+            "pol_slot:political_advisor",
+            "pol_pick:economy:war_economy",
+        ] {
+            let w = screen
+                .widgets
+                .iter()
+                .find(|w| w.action_key() == key)
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert!(w.is_button);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn politics_advisor_picker_reads_country_roster() {
+        let (root, ui) = make_test_ui("advisor_roster");
+        let mut world = sample_world();
+        world.characters.insert(
+            "GER_hjalmar_schacht".into(),
+            cw_world::Character {
+                id: "GER_hjalmar_schacht".into(),
+                name: "Hjalmar Schacht".into(),
+                tag: "GER".into(),
+                roles: vec![cw_world::CharRole {
+                    kind: "advisor".into(),
+                    slot: Some("political_advisor".into()),
+                    idea_token: Some("GER_hjalmar_schacht".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        world
+            .countries
+            .get_mut("GER")
+            .unwrap()
+            .state
+            .as_mut()
+            .unwrap()
+            .roster
+            .push("GER_hjalmar_schacht".into());
+
         let mut sink = MockSink::default();
         let mut screen = Screen {
             quads: Vec::new(),
@@ -1579,25 +1851,17 @@ mod tests {
             dirty: false,
         };
         let panel = PoliticsPanelState {
-            picker_slot: Some("economy".into()),
+            picker_slot: Some("political_advisor".into()),
             scroll_y: 0.0,
         };
         append_politics_interactive(&mut screen, &ui, &world, "GER", &panel, (1280.0, 720.0), &mut sink);
-        assert!(screen.dirty);
-
-        for name in [
-            "pol_open_focus",
-            "pol_slot:economy",
-            "pol_slot:trade_laws",
-            "pol_slot:mobilization_laws",
-            "pol_slot:political_advisor",
-            "pol_pick:economy:war_economy",
-        ] {
-            let w = screen.widgets.iter().find(|w| w.name == name).unwrap_or_else(|| panic!("missing {name}"));
-            assert!(w.is_button);
-            assert!(w.rect.0 >= 0.0 && w.rect.0 + w.rect.2 <= 1280.0);
-            assert!(w.rect.1 >= 0.0 && w.rect.1 + w.rect.3 <= 720.0);
-        }
+        let w = screen
+            .widgets
+            .iter()
+            .find(|w| w.action_key() == "pol_pick:political_advisor:GER_hjalmar_schacht")
+            .expect("roster advisor pick row");
+        assert!(w.is_button);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1609,7 +1873,7 @@ mod tests {
         assert_eq!(handle_decisions_click("decision_take:"), DecisionsAction::None);
         assert_eq!(handle_decisions_click("close_button"), DecisionsAction::Close);
 
-        let ui = empty_ui();
+        let (root, ui) = make_test_ui("decisions");
         let mut sink = MockSink::default();
         let rows = vec![
             DecisionRowData {
@@ -1629,62 +1893,147 @@ mod tests {
                 days_left: Some(45),
             },
         ];
-        let screen = build_decisions_screen(&ui, &rows, &DecisionsPanelState::default(), (1280.0, 720.0), &mut sink);
-        let b1 = screen.widgets.iter().find(|w| w.name == "decision_take:war_bonds").expect("war_bonds");
-        let b2 = screen.widgets.iter().find(|w| w.name == "decision_take:mefo_bills").expect("mefo_bills");
+        let screen =
+            build_decisions_screen(&ui, &rows, &DecisionsPanelState::default(), (1280.0, 720.0), &mut sink);
+        assert_no_homebrew_solid(&sink);
+        assert!(screen.widgets.iter().any(|w| w.name == "category_header"));
+        assert!(screen.widgets.iter().any(|w| w.name == "decision_item"));
+        assert!(screen.widgets.iter().any(|w| w.name == "category_end"));
+        assert!(!screen.widgets.iter().any(|w| w.name == "target_flag"));
+        assert!(!screen.widgets.iter().any(|w| w.name == "target_flag_frame"));
+        assert!(!screen.widgets.iter().any(|w| w.name == "track_decision_checkbox"));
+
+        let b1 = screen
+            .widgets
+            .iter()
+            .find(|w| w.action_key() == "decision_take:war_bonds")
+            .expect("war_bonds");
+        let b2 = screen
+            .widgets
+            .iter()
+            .find(|w| w.action_key() == "decision_take:mefo_bills")
+            .expect("mefo_bills");
         assert_eq!(b1.state, 0);
         assert_eq!(b2.state, 4);
         assert_eq!(screen.quads[b2.quads[0]].desat, 1.0);
         assert!(b2.rect.1 > b1.rect.1);
-        let hit = screen.button_at(b1.rect.0 + 4.0, b1.rect.1 + 4.0).expect("hit war_bonds");
+        let hit = screen
+            .button_at(b1.rect.0 + 4.0, b1.rect.1 + 4.0)
+            .expect("hit war_bonds");
         assert_eq!(
-            handle_decisions_click(&screen.widgets[hit].name),
+            handle_decisions_click(screen.widgets[hit].action_key()),
             DecisionsAction::TakeDecision("war_bonds".into())
         );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn politics_advisor_picker_reads_country_roster() {
-        let ui = empty_ui();
-        let mut world = sample_world();
-        world.characters.insert(
-            "GER_hjalmar_schacht".into(),
-            cw_world::Character {
-                id: "GER_hjalmar_schacht".into(),
-                name: "Hjalmar Schacht".into(),
-                tag: "GER".into(),
-                roles: vec![cw_world::CharRole {
-                    kind: "advisor".into(),
-                    slot: Some("political_advisor".into()),
-                    idea_token: Some("GER_hjalmar_schacht".into()),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-        );
-        world.countries.get_mut("GER").unwrap().state.as_mut().unwrap().roster.push("GER_hjalmar_schacht".into());
-
-        let mut sink = MockSink::default();
-        let mut screen = Screen {
-            quads: Vec::new(),
-            widgets: Vec::new(),
-            text_quads: 0,
-            dirty: false,
+    fn real_hoi4_politics_and_decisions_templates() {
+        let Some(hoi4_dir) = std::env::var_os("HOI4_DIR") else {
+            return;
         };
-        let panel = PoliticsPanelState {
-            picker_slot: Some("political_advisor".into()),
+        let game_dir = PathBuf::from(hoi4_dir);
+        if !game_dir.join("interface").join("countrypoliticsview.gui").is_file() {
+            return;
+        }
+        let ui = Ui::load(&game_dir).expect("Ui::load real HOI4");
+        let world = sample_world();
+        let state = synthesize_view_state(&ui, &world, "GER");
+        let mut sink = MockSink::default();
+
+        // 1. Politics + Picker on real `countrypoliticsview.gui` + `frontendgamesetupview.gui`.
+        let pol_panel = PoliticsPanelState {
+            picker_slot: Some("economy".into()),
             scroll_y: 0.0,
         };
-        append_politics_interactive(&mut screen, &ui, &world, "GER", &panel, (1280.0, 720.0), &mut sink);
-        let w = screen
+        let pol = build_politics_screen(
+            &ui,
+            &world,
+            "GER",
+            &state,
+            &pol_panel,
+            (0.0, 0.0, 1280.0, 800.0),
+            &mut sink,
+        )
+        .expect("real countrypoliticsview");
+        assert!(pol.quads.len() > 20);
+        assert!(pol.text_quads > 0);
+        assert_no_homebrew_solid(&sink);
+        for tpl in [
+            "spirit_idea_entry",
+            "political_party_info_entry",
+            "country_politics_idea_category_entry",
+            "political_idea_entry",
+            "political_ideas_window",
+            "political_selectable_idea_entry_grid",
+        ] {
+            assert!(
+                pol.widgets.iter().any(|w| w.name == tpl),
+                "real HOI4 politics missing stamped template {tpl}"
+            );
+        }
+        for key in [
+            "pol_open_focus",
+            "pol_slot:mobilization_laws",
+            "pol_slot:trade_laws",
+            "pol_slot:economy",
+            "pol_slot:political_advisor",
+            "pol_picker_close",
+            "pol_pick:economy:war_economy",
+        ] {
+            assert!(
+                pol.widgets.iter().any(|w| w.action_key() == key && w.is_button),
+                "real HOI4 politics missing clickable {key}"
+            );
+        }
+
+        // 2. Decisions on real `countrydecisionview.gui`.
+        let rows = vec![
+            DecisionRowData {
+                id: "war_bonds".into(),
+                category: "economy_decisions".into(),
+                name: "War Bonds".into(),
+                pp_cost: 50.0,
+                can_take: true,
+                days_left: None,
+            },
+            DecisionRowData {
+                id: "mefo_bills".into(),
+                category: "economy_decisions".into(),
+                name: "MEFO Bills".into(),
+                pp_cost: 100.0,
+                can_take: false,
+                days_left: Some(30),
+            },
+        ];
+        let dec = build_decisions_screen(
+            &ui,
+            &rows,
+            &DecisionsPanelState::default(),
+            (1280.0, 800.0),
+            &mut sink,
+        );
+        assert!(dec.quads.len() > 10);
+        assert!(dec.text_quads > 0);
+        assert_no_homebrew_solid(&sink);
+        for tpl in ["category_header", "decision_item", "category_end"] {
+            assert!(
+                dec.widgets.iter().any(|w| w.name == tpl),
+                "real HOI4 decisions missing stamped template {tpl}"
+            );
+        }
+        let b1 = dec
             .widgets
             .iter()
-            .find(|w| w.name == "pol_pick:political_advisor:GER_hjalmar_schacht")
-            .expect("roster advisor pick row");
-        assert!(w.is_button);
+            .find(|w| w.action_key() == "decision_take:war_bonds")
+            .expect("real war_bonds");
+        let b2 = dec
+            .widgets
+            .iter()
+            .find(|w| w.action_key() == "decision_take:mefo_bills")
+            .expect("real mefo_bills");
+        assert_eq!(b1.state, 0);
+        assert_eq!(b2.state, 4);
+        assert_eq!(dec.quads[b2.quads[0]].desat, 1.0);
     }
 }
-
-
-
-
