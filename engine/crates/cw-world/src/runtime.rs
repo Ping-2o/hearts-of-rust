@@ -56,6 +56,12 @@ use crate::{EventDb, FocusDb, GameDate, World};
 use cw_parser::model::Doc;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Lazy decision catalog with parsed documents for `PlayerCommand::TakeDecision`.
+pub struct DecisionRuntimeDb {
+    pub decisions: BTreeMap<String, (crate::typed::Decision, usize)>,
+    pub docs: Vec<Doc>,
+}
+
 /// The loaded typed databases the research/production passes need
 /// (owned by the runtime; loaded once).
 pub struct RuntimeDbs {
@@ -68,6 +74,19 @@ pub struct RuntimeDbs {
     /// The buildings database (construction cost = base_cost per
     /// level).
     pub buildings: BTreeMap<String, crate::typed::Building>,
+    /// The ideas catalog (`common/ideas/*.txt`), used by both the
+    /// trait index and `PlayerCommand::SetLawOrAdvisor`.
+    pub ideas: crate::typed::IdeaDb,
+    /// Lazy-loaded decision catalog + parsed docs for `TakeDecision`.
+    pub decisions_cache: Option<DecisionRuntimeDb>,
+}
+
+/// Summary of player-visible outcomes produced during a single daily tick.
+#[derive(Clone, Debug, Default)]
+pub struct DayTickReport {
+    pub player_events: Vec<crate::commands::PendingEvent>,
+    pub player_focus_completed: Option<String>,
+    pub player_techs_completed: Vec<String>,
 }
 
 /// `NFocus.FOCUS_POINT_DAYS` (shipped: 7 — "Each point takes a
@@ -204,7 +223,7 @@ pub fn mtth_chance_ppm(mean_days: f64, days_since_check: i64) -> i64 {
 
 /// One queued event (the `days = N` queue — delay from the game
 /// clock, evidence §2b).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingEvent {
     /// Days counter (cw-sim civil days) when the event pops.
     pub due_day: i64,
@@ -252,19 +271,48 @@ pub struct SimRuntime {
 
 impl SimRuntime {
     pub fn new(world: &World, cfg: &ExecConfig, campaign_seed: i64) -> Result<Self, crate::Error> {
-        let (focus_db, focus_docs) =
-            crate::focus::load_focus_db_with_docs(&world.game_dir).map_err(crate::Error)?;
-        let (event_db, event_docs) =
-            crate::events::load_event_db_with_docs(&world.game_dir).map_err(crate::Error)?;
-        let (techs, tech_docs) = crate::typed::load_technologies_with_docs(
-            &world.game_dir.join("common/technologies"),
-        )
-        .map_err(crate::Error)?;
-        let equipment = crate::typed::load_equipment(&world.game_dir.join("common/units/equipment"))
-            .map_err(crate::Error)?;
-        // the idea-trait index (has_idea_with_trait) — shared helper
+        let has_game_dir = !world.game_dir.as_os_str().is_empty();
+        let (focus_db, focus_docs) = if has_game_dir {
+            crate::focus::load_focus_db_with_docs(&world.game_dir).map_err(crate::Error)?
+        } else {
+            (world.focus_db.clone(), Vec::new())
+        };
+        let (event_db, event_docs) = if has_game_dir {
+            crate::events::load_event_db_with_docs(&world.game_dir).map_err(crate::Error)?
+        } else {
+            (world.event_db.clone(), Vec::new())
+        };
+        let (techs, tech_docs) = if has_game_dir {
+            crate::typed::load_technologies_with_docs(&world.game_dir.join("common/technologies"))
+                .map_err(crate::Error)?
+        } else {
+            (BTreeMap::new(), Vec::new())
+        };
+        let equipment = if has_game_dir {
+            crate::typed::load_equipment(&world.game_dir.join("common/units/equipment"))
+                .map_err(crate::Error)?
+        } else {
+            BTreeMap::new()
+        };
+        // Load ideas once and derive idea_trait_index from it (0 extra disk reads).
+        let ideas = if has_game_dir {
+            crate::typed::load_ideas(&world.game_dir.join("common/ideas")).unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
         let mut cfg = cfg.clone();
-        cfg.idea_trait_index = world.idea_trait_index();
+        let mut trait_index: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for list in ideas.values() {
+            for idea in list {
+                for t in &idea.traits {
+                    trait_index
+                        .entry(t.to_ascii_lowercase())
+                        .or_default()
+                        .insert(idea.name.clone());
+                }
+            }
+        }
+        cfg.idea_trait_index = trait_index;
         // the tech parent map (precomputed reachability) + buildings
         let mut tech_parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for p in techs.values() {
@@ -274,8 +322,12 @@ impl SimRuntime {
                 }
             }
         }
-        let buildings = crate::typed::load_buildings(&world.game_dir.join("common/buildings"))
-            .map_err(crate::Error)?;
+        let buildings = if has_game_dir {
+            crate::typed::load_buildings(&world.game_dir.join("common/buildings"))
+                .map_err(crate::Error)?
+        } else {
+            BTreeMap::new()
+        };
         let mut rngs = BTreeMap::new();
         for tag in world.countries.keys() {
             // seed per (campaign, tag) — deterministic; the engine's
@@ -310,20 +362,23 @@ impl SimRuntime {
         for (id, f) in focus_db.trees.iter().flat_map(|t| t.focuses.iter().map(|f| (f.id.clone(), f)))
         {
             if let Some(w) = f.ai_will_do_idx {
-                let doc = &focus_docs[f.doc_id];
-                focus_wills.insert(id, WeightBlock::parse(doc, w));
+                if let Some(doc) = focus_docs.get(f.doc_id) {
+                    focus_wills.insert(id, WeightBlock::parse(doc, w));
+                }
             }
         }
         for (id, f) in focus_db.shared.iter() {
             if let Some(w) = f.ai_will_do_idx {
-                let doc = &focus_docs[f.doc_id];
-                focus_wills.insert(id.clone(), WeightBlock::parse(doc, w));
+                if let Some(doc) = focus_docs.get(f.doc_id) {
+                    focus_wills.insert(id.clone(), WeightBlock::parse(doc, w));
+                }
             }
         }
         let mut event_mtth = BTreeMap::new();
         for (id, ev) in &event_db.events {
-            let doc = &event_docs[ev.doc_id];
-            let block = ev.mtth_idx.map(|mi| WeightBlock::parse(doc, mi));
+            let block = ev
+                .mtth_idx
+                .and_then(|mi| event_docs.get(ev.doc_id).map(|doc| WeightBlock::parse(doc, mi)));
             event_mtth.insert(id.clone(), block);
         }
         // the tech AI pick's ai_will_do blocks (the pick used to
@@ -332,8 +387,9 @@ impl SimRuntime {
         let mut tech_wills = BTreeMap::new();
         for (id, tech) in &techs {
             if let Some(&wi) = tech.raw_blocks.get("ai_will_do") {
-                let doc = &tech_docs[tech.doc_id];
-                tech_wills.insert(id.clone(), WeightBlock::parse(doc, wi));
+                if let Some(doc) = tech_docs.get(tech.doc_id) {
+                    tech_wills.insert(id.clone(), WeightBlock::parse(doc, wi));
+                }
             }
         }
         Ok(SimRuntime {
@@ -348,7 +404,15 @@ impl SimRuntime {
             campaign_seed,
             events_fired: 0,
             focuses_completed: 0,
-            dbs: RuntimeDbs { techs, tech_docs, equipment, tech_parents, buildings },
+            dbs: RuntimeDbs {
+                techs,
+                tech_docs,
+                equipment,
+                tech_parents,
+                buildings,
+                ideas,
+                decisions_cache: None,
+            },
             needs_cache,
             focus_wills,
             event_mtth,
@@ -362,11 +426,167 @@ impl SimRuntime {
     pub fn event_db(&self) -> &EventDb {
         &self.event_db
     }
+    pub(crate) fn focus_doc(&self, doc_id: usize) -> &Doc {
+        &self.focus_docs[doc_id]
+    }
+    pub(crate) fn event_doc(&self, doc_id: usize) -> &Doc {
+        &self.event_docs[doc_id]
+    }
+
+    /// Register a parsed event script directly into the runtime (for synthetic
+    /// tests and dynamic event injection without on-disk `events/`).
+    pub fn register_event_script(&mut self, text: &[u8]) -> Result<Vec<String>, String> {
+        let parsed = cw_parser::text::parse(text, 0)?;
+        let doc_id = self.event_docs.len();
+        let doc = Doc {
+            path: format!("synthetic_event_{doc_id}"),
+            data: text.to_vec(),
+            nodes: parsed.nodes,
+            strkeys: parsed.strkeys,
+            binkeys: Vec::new(),
+            fmt: cw_parser::model::Format::Text,
+            start: 0,
+            tokens: cw_tokens::Tokens::default(),
+        };
+        let mut added = Vec::new();
+        for m in doc.members_ro(doc.root()) {
+            let Some(kind) = m.key else { continue };
+            if !matches!(kind, "country_event" | "news_event") || !doc.is_container(m.idx) {
+                continue;
+            }
+            let mut ev = crate::GameEvent {
+                kind: kind.to_string(),
+                doc_id,
+                block_idx: m.idx,
+                ..Default::default()
+            };
+            for f in doc.members_ro(m.idx) {
+                let Some(k) = f.key else { continue };
+                match k {
+                    "id" => ev.id = crate::ro_text(&doc, f.idx).unwrap_or_default(),
+                    "is_triggered_only" => {
+                        ev.is_triggered_only = crate::ro_flag_yes(&doc, f.idx).unwrap_or(false);
+                    }
+                    "fire_only_once" => {
+                        ev.fire_only_once = crate::ro_flag_yes(&doc, f.idx).unwrap_or(false);
+                    }
+                    "hidden" => ev.hidden = crate::ro_flag_yes(&doc, f.idx).unwrap_or(false),
+                    "major" => ev.major = crate::ro_flag_yes(&doc, f.idx).unwrap_or(false),
+                    "allowed" if doc.is_container(f.idx) => ev.allowed_idx = Some(f.idx),
+                    "trigger" if doc.is_container(f.idx) => ev.trigger_idx = Some(f.idx),
+                    "mean_time_to_happen" if doc.is_container(f.idx) => ev.mtth_idx = Some(f.idx),
+                    "immediate" if doc.is_container(f.idx) => ev.immediate_idx = Some(f.idx),
+                    "option" if doc.is_container(f.idx) => ev.options.push(f.idx),
+                    _ => {}
+                }
+            }
+            if !ev.id.is_empty() {
+                let mtth = ev.mtth_idx.map(|mi| WeightBlock::parse(&doc, mi));
+                self.event_mtth.insert(ev.id.clone(), mtth);
+                added.push(ev.id.clone());
+                self.event_db.events.insert(ev.id.clone(), ev);
+            }
+        }
+        self.event_docs.push(doc);
+        Ok(added)
+    }
+
+    /// Lazily load `common/decisions/*.txt` (with parsed AST docs) for `TakeDecision`.
+    pub(crate) fn ensure_decisions_loaded(&mut self, game_dir: &std::path::Path) -> Result<(), String> {
+        if self.dbs.decisions_cache.is_some() {
+            return Ok(());
+        }
+        let dir = game_dir.join("common/decisions");
+        if !dir.is_dir() {
+            self.dbs.decisions_cache = Some(DecisionRuntimeDb {
+                decisions: BTreeMap::new(),
+                docs: Vec::new(),
+            });
+            return Ok(());
+        }
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .map_err(|e| format!("read {}: {e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map_or(false, |x| x == "txt"))
+            .filter(|p| !p.to_string_lossy().contains("categories"))
+            .collect();
+        files.sort();
+        let mut decisions = BTreeMap::new();
+        let mut docs = Vec::with_capacity(files.len());
+        for path in files {
+            let Ok(doc) = crate::text_doc(&path) else { continue };
+            let doc_id = docs.len();
+            for cat in doc.members_ro(doc.root()) {
+                let Some(cat_name) = cat.key else { continue };
+                if !doc.is_container(cat.idx) {
+                    continue;
+                }
+                for dm in doc.members_ro(cat.idx) {
+                    let Some(id) = dm.key else { continue };
+                    if !doc.is_container(dm.idx) {
+                        continue;
+                    }
+                    let mut d = crate::typed::Decision {
+                        id: id.to_string(),
+                        category: cat_name.to_string(),
+                        ..Default::default()
+                    };
+                    for f in doc.members_ro(dm.idx) {
+                        let Some(k) = f.key else { continue };
+                        let kl = k.to_ascii_lowercase();
+                        match kl.as_str() {
+                            "icon" => d.icon = crate::ro_text(&doc, f.idx),
+                            "priority" => d.priority = doc.val_int(f.idx),
+                            "cost" => {
+                                d.cost = crate::ro_text(&doc, f.idx)
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .or_else(|| doc.val_int(f.idx).map(|i| i as f64));
+                            }
+                            "fire_only_once" => {
+                                d.fire_only_once = crate::ro_flag_yes(&doc, f.idx).unwrap_or(false);
+                            }
+                            _ if doc.is_container(f.idx) => {
+                                d.raw_blocks.insert(kl, f.idx);
+                            }
+                            _ => {}
+                        }
+                    }
+                    decisions.insert(d.id.clone(), (d, doc_id));
+                }
+            }
+            docs.push(doc);
+        }
+        self.dbs.decisions_cache = Some(DecisionRuntimeDb { decisions, docs });
+        Ok(())
+    }
+
+    pub(crate) fn find_decision(&self, id: &str) -> Option<&(crate::typed::Decision, usize)> {
+        self.dbs.decisions_cache.as_ref()?.decisions.get(id)
+    }
+
+    pub(crate) fn decision_doc(&self, doc_id: usize) -> &Doc {
+        &self.dbs.decisions_cache.as_ref().unwrap().docs[doc_id]
+    }
 
     /// The per-day focus + event passes (one country at a time, tag
     /// order — the engine runs countries in parallel; the observable
-    /// order for a deterministic sim).
+    /// order for a deterministic sim). All countries are AI-driven.
     pub fn tick_day(&mut self, world: &mut World, date: GameDate) {
+        let _ = self.tick_day_for_player(world, date, None);
+    }
+
+    /// Same daily tick, with an optional human-controlled `player_tag`:
+    /// - AI auto-pickers (focus, research, production) skip `player_tag`
+    /// - Triggered non-hidden events for `player_tag` are returned in
+    ///   [`DayTickReport::player_events`] instead of auto-picking via `ai_chance`
+    /// - Completed construction levels are applied to `world.states`.
+    pub fn tick_day_for_player(
+        &mut self,
+        world: &mut World,
+        date: GameDate,
+        player_tag: Option<&str>,
+    ) -> DayTickReport {
+        let mut report = DayTickReport::default();
         let day = cw_sim::days_from_civil(date.y, date.m as u32, date.d as u32);
         // the per-day cross-country snapshot (TAG-SCOPE gate
         // evaluation) + the state facts (state-scope triggers)
@@ -391,6 +611,7 @@ impl SimRuntime {
         self.cfg.state_facts = Some(std::sync::Arc::new(facts));
         let tags: Vec<String> = world.countries.keys().cloned().collect();
         for tag in tags {
+            let is_player = player_tag.map_or(false, |pt| pt == tag);
             // mem::take: the state MOVES out and back (zero clones —
             // the old code cloned every state every day)
             let Some(mut st) = world.countries.get_mut(&tag).and_then(|c| c.state.take()) else {
@@ -403,19 +624,32 @@ impl SimRuntime {
                 .get(&tag)
                 .cloned()
                 .unwrap_or_default();
-            self.focus_pass(&mut st, &tag, day);
-            self.research_pass(&mut st, day);
-            let completions = self.production_pass(
+            if let Some(done_focus) = self.focus_pass(&mut st, &tag, day, is_player) {
+                if is_player {
+                    report.player_focus_completed = Some(done_focus);
+                }
+            }
+            let done_techs = self.research_pass_inner(&mut st, day, is_player);
+            if is_player && !done_techs.is_empty() {
+                report.player_techs_completed.extend(done_techs);
+            }
+            let completions = self.production_pass_inner(
                 &mut st,
                 military_factories,
                 civilian_factories,
                 &needed,
+                is_player,
             );
+            for (state_id, building, levels) in completions {
+                if let Some(ws) = world.states.get_mut(&state_id) {
+                    *ws.buildings.entry(building).or_insert(0) += levels;
+                }
+            }
             Self::timed_idea_expiry(&mut st);
             if day % EVENT_PROCESS_OFFSET == 0 {
                 self.event_roll_pass(&mut st, &tag, day);
             }
-            self.queue_pass(&mut st, &tag, day);
+            self.queue_pass(&mut st, &tag, day, is_player, &mut report.player_events);
             // schedule any effects that queued events this pass
             let queued: Vec<(String, Option<i64>)> = std::mem::take(&mut st.queued_events);
             for (id, days) in queued {
@@ -424,18 +658,36 @@ impl SimRuntime {
             }
             world.countries.get_mut(&tag).unwrap().state = Some(st);
         }
+        report
     }
 
     // -- focus ------------------------------------------------------------
 
-    /// The `"nationalfocus.daily"` pass (evidence §3) + AI selection.
-    fn focus_pass(&mut self, st: &mut CountryState, tag: &str, _day: i64) {
+    /// The `"nationalfocus.daily"` pass (evidence §3) + AI selection (skipped for player).
+    /// Returns `Some(focus_id)` if a focus completed during this pass.
+    fn focus_pass(
+        &mut self,
+        st: &mut CountryState,
+        tag: &str,
+        _day: i64,
+        is_player: bool,
+    ) -> Option<String> {
         match st.focus.clone() {
             Some(fid) => {
                 // by reference (the daily pass used to clone the
                 // Focus per country per day — lookup only here)
                 let f = self.focus_db.focus(&fid);
-                let Some(f) = f else { return };
+                let Some(f) = f else {
+                    // Synthetic focus (not in focus_db): progress 1/day against default 70d cost
+                    let at_war = !st.wars_with.is_empty();
+                    let inc = if at_war { FOCUS_PROGRESS_WAR } else { FOCUS_PROGRESS_PEACE };
+                    st.focus_progress += inc;
+                    if st.focus_progress >= 10.0 * FOCUS_POINT_DAYS {
+                        self.complete_focus(st, &fid);
+                        return Some(fid);
+                    }
+                    return None;
+                };
                 let doc = &self.focus_docs[f.doc_id];
                 // bypass FIRST (CBypassNationalFocusCommand semantics:
                 // a focus whose bypass conditions hold completes
@@ -443,7 +695,7 @@ impl SimRuntime {
                 if let Some(bi) = f.bypass_idx {
                     if matches!(eval_trigger_public(st, doc, bi, &self.cfg), Some(true)) {
                         self.complete_focus(st, &fid);
-                        return;
+                        return Some(fid);
                     }
                 }
                 // gates: available → paused (evidence: the +0x2a8
@@ -460,13 +712,19 @@ impl SimRuntime {
                 let cost_days = f.cost.unwrap_or(10) as f64 * FOCUS_POINT_DAYS;
                 if st.focus_progress >= cost_days {
                     self.complete_focus(st, &fid);
+                    return Some(fid);
                 }
+                None
             }
             None => {
                 // idle: bank (clamped) + paused — evidence §3 else-branch
                 st.focus_bank += FOCUS_PROGRESS_PEACE;
                 if st.focus_bank > MAX_SAVED_FOCUS_PROGRESS {
                     st.focus_bank = MAX_SAVED_FOCUS_PROGRESS;
+                }
+                if is_player {
+                    // Human player selects focuses manually via PlayerCommand::SelectFocus.
+                    return None;
                 }
                 // AI selection (UpdateFocusWeights model): pick the
                 // best-weighted candidate
@@ -481,6 +739,7 @@ impl SimRuntime {
                         exec_effects(st, doc, se, &self.cfg);
                     }
                 }
+                None
             }
         }
     }
@@ -652,8 +911,16 @@ impl SimRuntime {
 
     /// The `country.queued_events` flush (evidence §4) + effect-queue
     /// scheduling: pop due events, re-check the trigger,
-    /// PerformEvent.
-    fn queue_pass(&mut self, st: &mut CountryState, tag: &str, day: i64) {
+    /// PerformEvent. For the human player, non-hidden events are pushed
+    /// into `player_events` instead of auto-picking via `ai_chance`.
+    fn queue_pass(
+        &mut self,
+        st: &mut CountryState,
+        tag: &str,
+        day: i64,
+        is_player: bool,
+        player_events: &mut Vec<crate::commands::PendingEvent>,
+    ) {
         let due: Vec<String> = self
             .pending
             .iter()
@@ -671,19 +938,45 @@ impl SimRuntime {
                     continue;
                 }
             }
-            self.perform_event(st, tag, &ev);
+            if let Some(pe) = self.perform_event_inner(st, tag, &ev, is_player) {
+                player_events.push(pe);
+            }
         }
     }
 
-    /// PerformEvent (evidence §2): immediate + option + fired mark.
+    /// PerformEvent (evidence §2): immediate + option + fired mark (AI mode).
     pub fn perform_event(&mut self, st: &mut CountryState, tag: &str, ev: &crate::GameEvent) {
+        let _ = self.perform_event_inner(st, tag, ev, false);
+    }
+
+    /// PerformEvent with player deferral: for `is_player && !ev.hidden`, runs
+    /// `immediate`, marks `fire_only_once`, and returns a [`crate::commands::PendingEvent`]
+    /// instead of auto-picking an option via `ai_chance`.
+    fn perform_event_inner(
+        &mut self,
+        st: &mut CountryState,
+        tag: &str,
+        ev: &crate::GameEvent,
+        is_player: bool,
+    ) -> Option<crate::commands::PendingEvent> {
         if ev.fire_only_once && self.fired.contains(&ev.id) {
-            return;
+            return None;
         }
         let doc = &self.event_docs[ev.doc_id];
         if let Some(im) = ev.immediate_idx {
             exec_effects(st, doc, im, &self.cfg);
         }
+        if ev.fire_only_once {
+            self.fired.insert(ev.id.clone());
+        }
+        self.events_fired += 1;
+
+        if is_player && !ev.hidden {
+            let doc2 = &self.event_docs[ev.doc_id];
+            let pe = crate::commands::extract_player_event(ev, doc2, st, &self.cfg, tag);
+            return Some(pe);
+        }
+
         // option selection (evidence §3): filter by each option's
         // trigger, weight by ai_chance, dice % 100 walk
         let doc2 = &self.event_docs[ev.doc_id];
@@ -704,13 +997,10 @@ impl SimRuntime {
                 doc,
                 opt_idx,
                 &self.cfg,
-                &["name", "trigger", "ai_chance", "highlight", "custom_cost_tooltip", "cost_tooltip"],
+                crate::commands::EVENT_OPTION_CONTROL_KEYS,
             );
         }
-        if ev.fire_only_once {
-            self.fired.insert(ev.id.clone());
-        }
-        self.events_fired += 1;
+        None
     }
 
 }
@@ -804,10 +1094,19 @@ impl SimRuntime {
     /// (CreateTechStrategies model: ai_will_do score, deterministic
     /// argmax — the engine's weighted-random roll is a model choice).
     pub fn research_pass(&mut self, st: &mut CountryState, day: i64) {
+        let _ = self.research_pass_inner(st, day, false);
+    }
+
+    fn research_pass_inner(
+        &mut self,
+        st: &mut CountryState,
+        day: i64,
+        is_player: bool,
+    ) -> Vec<String> {
         let slots = st.research_slots.unwrap_or(2).max(0) as usize;
-        // ---- fill free slots (the AI pick) ----
+        // ---- fill free slots (the AI pick — skipped for human player) ----
         let active: Vec<String> = st.research_slots_in_progress.keys().cloned().collect();
-        if active.len() < slots {
+        if !is_player && active.len() < slots {
             let taken: BTreeSet<String> =
                 st.research_slots_in_progress.keys().cloned().collect();
             let mut candidates: Vec<(f64, String)> = Vec::new();
@@ -867,23 +1166,24 @@ impl SimRuntime {
             }
             done
         };
-        for tech in techs_done {
-            st.research_slots_in_progress.remove(&tech);
+        for tech in &techs_done {
+            st.research_slots_in_progress.remove(tech);
             st.technologies.insert(tech.clone(), 1);
             // the serializer law: researched techs invested
             // exactly 110 × research_cost
             let cost = self
                 .dbs
                 .techs
-                .get(&tech)
+                .get(tech)
                 .map(|t| BASE_TECH_COST * t.research_cost.unwrap_or(1.0))
                 .unwrap_or(BASE_TECH_COST);
-            st.research_points.insert(tech, cost);
+            st.research_points.insert(tech.clone(), cost);
         }
         // ---- empty slots bank ----
         if st.research_slots_in_progress.len() < slots {
             st.research_bank = (st.research_bank + 1.0).min(BASE_RESEARCH_POINTS_SAVED);
         }
+        techs_done
     }
 
     /// SetResearch (sub_1015ba8d0): compute points_factor = the
@@ -974,8 +1274,19 @@ impl SimRuntime {
         civilian_factories: i64,
         needed_equipment: &[String],
     ) -> Vec<(i64, String, i64)> {
-        // ---- line creation (lazy, once) ----
-        if st.production_lines.is_empty() && !needed_equipment.is_empty() {
+        self.production_pass_inner(st, military_factories, civilian_factories, needed_equipment, false)
+    }
+
+    fn production_pass_inner(
+        &mut self,
+        st: &mut CountryState,
+        military_factories: i64,
+        civilian_factories: i64,
+        needed_equipment: &[String],
+        is_player: bool,
+    ) -> Vec<(i64, String, i64)> {
+        // ---- line creation (lazy, once — skipped for human player) ----
+        if !is_player && st.production_lines.is_empty() && !needed_equipment.is_empty() {
             // the needs are EQUIPMENT ARCHETYPES (the subunit `need`
             // surface); the concrete line equipment = the newest
             // concrete of that archetype within the current year
@@ -1111,7 +1422,7 @@ impl SimRuntime {
 /// (Σ arms_factory / industrial_complex over owned states). The OOB
 /// equipment needs moved to the construction-time cache
 /// (`SimRuntime::needs_cache`).
-fn country_factory_counts(world: &World, st: &CountryState) -> (i64, i64) {
+pub(crate) fn country_factory_counts(world: &World, st: &CountryState) -> (i64, i64) {
     let mut military = 0i64;
     let mut civilian = 0i64;
     for id in &st.owned_states {

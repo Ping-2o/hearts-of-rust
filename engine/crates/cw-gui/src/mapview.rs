@@ -5,8 +5,11 @@
 
 use cw_map::{Bmp, ProvinceDef, ProvinceDefs, ProvinceType};
 use cw_parser::Format;
-use cw_world::{ExecConfig, GameDate, HistoryRunner, OobKind, ProvinceKind, SimDbs, World};
-use std::collections::{BTreeMap, HashMap};
+use cw_world::{
+    ExecConfig, GameDate, HistoryRunnerState, OobKind, PendingEvent, PlayerCommand, ProvinceKind,
+    SimDbs, TickOutcome, World,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 pub const SEA: [u8; 3] = [43, 79, 124];
@@ -100,7 +103,12 @@ pub struct MapView {
     /// Active player country tag (default `"GER"`).
     pub player_tag: String,
     pub date: GameDate,
+    /// Current hour of day (`0..=23`).
+    pub hour: u8,
     setup_done: bool,
+    /// Persistent simulation runner (lazily initialized via [`MapView::ensure_runner`]
+    /// so history docs and runtime DBs are loaded once per campaign, never per tick).
+    runner: Option<HistoryRunnerState>,
     pub last_report: String,
 }
 
@@ -366,7 +374,9 @@ impl MapView {
             selected_pid: 0,
             player_tag,
             date: GameDate { y: 1936, m: 1, d: 1 },
+            hour: 0,
             setup_done: false,
+            runner: None,
             last_report: String::new(),
         })
     }
@@ -401,6 +411,9 @@ impl MapView {
     /// Change the active player country tag.
     pub fn set_player_tag(&mut self, tag: impl Into<String>) {
         self.player_tag = tag.into();
+        if let Some(r) = &mut self.runner {
+            r.player_tag = Some(self.player_tag.clone());
+        }
     }
 
     /// Extract live country metrics from `self.world` for `tag`.
@@ -710,17 +723,171 @@ impl MapView {
         self.last_report = rep;
     }
 
-    pub fn tick_days(&mut self, days: i64) {
-        let end = next_date(&self.date, days);
-        let mut runner = HistoryRunner::new(&mut self.world, &ExecConfig::default())
-            .expect("runner");
-        if !self.setup_done {
-            runner.run_setup();
-            self.setup_done = true;
+    /// Ensure the persistent simulation runner is initialized and synced to this
+    /// `MapView`'s current `date`, `hour`, and `player_tag`.
+    #[allow(dead_code)]
+    pub fn ensure_runner(&mut self) -> Result<&mut HistoryRunnerState, String> {
+        if self.runner.is_none() {
+            let mut runner = HistoryRunnerState::new(&mut self.world, &ExecConfig::default())
+                .map_err(|e| e.to_string())?;
+            runner.player_tag = Some(self.player_tag.clone());
+            runner.date = self.date;
+            runner.hour = self.hour;
+            if !self.setup_done {
+                if !self.world.countries.values().any(|c| c.state.is_some()) {
+                    runner.run_setup(&mut self.world);
+                }
+                self.setup_done = true;
+            }
+            runner.setup_done = true;
+            self.runner = Some(runner);
         }
-        let (hours, fired) = runner.tick_to(end);
-        self.date = end;
-        self.last_report = format!("{hours} hours ticked, {fired} blocks fired");
+        let r = self.runner.as_mut().expect("runner initialized");
+        r.player_tag = Some(self.player_tag.clone());
+        Ok(r)
+    }
+
+    #[allow(dead_code)]
+    pub fn runner(&self) -> Option<&HistoryRunnerState> {
+        self.runner.as_ref()
+    }
+
+    #[allow(dead_code)]
+    pub fn runner_mut(&mut self) -> Option<&mut HistoryRunnerState> {
+        self.runner.as_mut()
+    }
+
+    /// Advance the campaign clock by one hour via the persistent runner.
+    #[allow(dead_code)]
+    pub fn tick_hour(&mut self) -> Result<TickOutcome, String> {
+        self.ensure_runner()?;
+        let outcome = self
+            .runner
+            .as_mut()
+            .expect("runner initialized")
+            .tick_one_hour(&mut self.world);
+        if let Some(r) = &self.runner {
+            self.date = r.date;
+            self.hour = r.hour;
+        }
+        if outcome.day_changed {
+            self.last_report = format!(
+                "{:04}.{:02}.{:02} {:02}:00 (events: {})",
+                self.date.y,
+                self.date.m,
+                self.date.d,
+                self.hour,
+                self.pending_events().len()
+            );
+        }
+        Ok(outcome)
+    }
+
+    /// Execute a player command for `self.player_tag` against the persistent runner.
+    #[allow(dead_code)]
+    pub fn apply_player_command(&mut self, cmd: PlayerCommand) -> Result<(), String> {
+        self.ensure_runner()?;
+        let tag = self.player_tag.clone();
+        self.runner
+            .as_mut()
+            .expect("runner initialized")
+            .apply_command(&mut self.world, &tag, cmd)
+    }
+
+    /// Pending player event popups waiting for a choice.
+    #[allow(dead_code)]
+    pub fn pending_events(&self) -> &[PendingEvent] {
+        self.runner
+            .as_ref()
+            .map(|r| r.pending_events.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Save the full sandbox state (world + runner clock/events) to `path`.
+    #[allow(dead_code)]
+    pub fn save_sandbox(&self, path: &Path) -> Result<(), String> {
+        if let Some(r) = &self.runner {
+            r.save_sandbox(&self.world, path)
+        } else {
+            let snap = cw_world::save::SandboxSnapshot::capture(
+                &self.world,
+                self.date,
+                self.hour,
+                Some(self.player_tag.clone()),
+                &[],
+                &BTreeSet::new(),
+                &[],
+                0,
+            );
+            snap.save_sandbox(path)
+        }
+    }
+
+    /// Load a sandbox snapshot from `path` into the persistent runner + world.
+    #[allow(dead_code)]
+    pub fn load_sandbox(&mut self, path: &Path) -> Result<(), String> {
+        self.ensure_runner()?;
+        let snap = self
+            .runner
+            .as_mut()
+            .expect("runner initialized")
+            .load_sandbox(&mut self.world, path)?;
+        self.date = snap.date;
+        self.hour = snap.hour;
+        if let Some(pt) = snap.player_tag {
+            self.player_tag = pt;
+        }
+        self.setup_done = true;
+        self.refresh_province_owners();
+        self.last_report = format!(
+            "loaded sandbox {:04}.{:02}.{:02} {:02}:00 ({})",
+            self.date.y, self.date.m, self.date.d, self.hour, self.player_tag
+        );
+        Ok(())
+    }
+
+    fn refresh_province_owners(&mut self) {
+        self.province_owner.clear();
+        for st in self.world.states.values() {
+            let Some(tag) = &st.owner else { continue };
+            for &p in &st.provinces {
+                self.province_owner.insert(p as u32, tag.clone());
+            }
+        }
+        let mut owner_index: HashMap<String, u32> = HashMap::new();
+        self.owner_tags.clear();
+        self.owner_idx_lut.fill(0);
+        for (&pid, owner) in &self.province_owner {
+            let idx = match owner_index.get(owner) {
+                Some(&i) => i,
+                None => {
+                    self.owner_tags.push(owner.clone());
+                    let i = self.owner_tags.len() as u32;
+                    owner_index.insert(owner.clone(), i);
+                    i
+                }
+            };
+            if (pid as usize) < self.owner_idx_lut.len() {
+                self.owner_idx_lut[pid as usize] = idx;
+            }
+        }
+    }
+
+    pub fn tick_days(&mut self, days: i64) {
+        if let Err(e) = self.ensure_runner() {
+            self.last_report = format!("runner init failed: {e}");
+            return;
+        }
+        let (ticked_days, fired) = self
+            .runner
+            .as_mut()
+            .expect("runner initialized")
+            .tick_days_from_current(&mut self.world, days);
+        if let Some(r) = &self.runner {
+            self.date = r.date;
+            self.hour = r.hour;
+        }
+        self.last_report = format!("{ticked_days} days ticked, {fired} blocks fired");
     }
 }
 
@@ -798,51 +965,6 @@ pub fn build_river_mesh(game_dir: &Path) -> Result<(Vec<f32>, Vec<u32>), String>
     Ok((verts, idx))
 }
 
-/// Advance a date by `days` (calendar-correct).
-fn next_date(d: &GameDate, days: i64) -> GameDate {
-    let mut doy = days_since_jan1(d) + days;
-    let mut y = d.y;
-    loop {
-        let year_len: i64 = (1..=12).map(|m| month_len(y, m) as i64).sum();
-        if doy < year_len {
-            break;
-        }
-        doy -= year_len;
-        y += 1;
-    }
-    let mut m = 1u32;
-    loop {
-        let ml = month_len(y, m) as i64;
-        if doy < ml {
-            break;
-        }
-        doy -= ml;
-        m += 1;
-    }
-    GameDate { y, m, d: (doy + 1) as u32 }
-}
-
-fn days_since_jan1(d: &GameDate) -> i64 {
-    let mut day = 0i64;
-    for m in 1..d.m {
-        day += month_len(d.y, m) as i64;
-    }
-    day + d.d as i64 - 1
-}
-
-fn month_len(y: i64, m: u32) -> u32 {
-    const LEN: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if m == 2 && is_leap(y) {
-        29
-    } else {
-        LEN[(m - 1) as usize]
-    }
-}
-
-fn is_leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
 /// `common/countries/colors.txt`: `TAG = { color = rgb { r g b } |
 /// HSV { h s v } ; color_ui = … }` — the keyword-tagged container
 /// form (session-10 evidence: the keyword is dropped, elements
@@ -903,4 +1025,195 @@ fn hsv_to_rgb(h: f64, s: f64, v: f64) -> [u8; 3] {
         _ => (v, p, q),
     };
     [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8]
+}
+
+#[cfg(test)]
+#[path = "sim_loop.rs"]
+mod sim_loop;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cw_world::{Country, CountryState, State};
+
+    fn synthetic_map_view() -> MapView {
+        let mut world = World::default();
+        let mut ger_state = CountryState {
+            tag: "GER".into(),
+            capital: Some(64),
+            political_power: 100.0,
+            research_slots: Some(4),
+            stability: Some(0.75),
+            war_support: Some(0.50),
+            ..Default::default()
+        };
+        ger_state.owned_states.insert(64);
+        world.countries.insert(
+            "GER".into(),
+            Country {
+                tag: "GER".into(),
+                name: "Germany".into(),
+                capital: Some(64),
+                state: Some(ger_state),
+                ..Default::default()
+            },
+        );
+        let mut st64 = State {
+            id: 64,
+            name: "STATE_64".into(),
+            owner: Some("GER".into()),
+            provinces: vec![6521],
+            ..Default::default()
+        };
+        st64.buildings.insert("arms_factory".into(), 10);
+        st64.buildings.insert("industrial_complex".into(), 15);
+        world.states.insert(64, st64);
+
+        let mut province_owner = HashMap::new();
+        province_owner.insert(6521, "GER".to_string());
+        let mut state_of_province = HashMap::new();
+        state_of_province.insert(6521, 64);
+
+        MapView {
+            world,
+            defs: ProvinceDefs::default(),
+            pixels: Vec::new(),
+            pid_buf: Vec::new(),
+            centroids: Vec::new(),
+            width: 0,
+            height: 0,
+            province_owner,
+            tag_colors: HashMap::new(),
+            state_of_province,
+            owner_idx_lut: vec![0; 6522],
+            state_id_lut: vec![0; 6522],
+            owner_tags: vec!["GER".into()],
+            state_colors: Vec::new(),
+            selected_pid: 0,
+            player_tag: "GER".into(),
+            date: GameDate { y: 1936, m: 1, d: 1 },
+            hour: 0,
+            setup_done: true,
+            runner: None,
+            last_report: String::new(),
+        }
+    }
+
+    #[test]
+    fn persistent_runner_ticks_hours_applies_commands_and_saves_sandbox() {
+        let mut mv = synthetic_map_view();
+        mv.apply_player_command(PlayerCommand::SelectFocus("GER_rhineland".into()))
+            .expect("select focus");
+        mv.apply_player_command(PlayerCommand::AddProductionLine {
+            equipment: "infantry_equipment_1".into(),
+            factories: 6,
+        })
+        .expect("add prod line");
+        mv.apply_player_command(PlayerCommand::QueueConstruction {
+            state_id: 64,
+            kind: "industrial_complex".into(),
+        })
+        .expect("queue construction");
+
+        // Advance 23 hours: still 1936.1.1
+        for h in 1..=23 {
+            let out = mv.tick_hour().expect("tick hour");
+            assert!(!out.day_changed);
+            assert_eq!(mv.hour, h);
+            assert_eq!(mv.date, GameDate { y: 1936, m: 1, d: 1 });
+        }
+        // 24th hour rolls over to 1936.1.2 00:00 and runs daily tick
+        let out = mv.tick_hour().expect("tick day rollover");
+        assert!(out.day_changed);
+        assert_eq!(mv.hour, 0);
+        assert_eq!(mv.date, GameDate { y: 1936, m: 1, d: 2 });
+
+        // Focus progressed by 1 day, production accrued, construction progressed
+        let ger = mv.world.countries["GER"].state.as_ref().unwrap();
+        assert_eq!(ger.focus.as_deref(), Some("GER_rhineland"));
+        assert_eq!(ger.focus_progress, 1.0);
+        assert_eq!(ger.production_lines.len(), 1);
+        assert_eq!(ger.production_lines[0].active_factories, 6);
+        assert!(ger.construction_lines[0].progress > 0.0);
+
+        // Save sandbox, mutate, then load sandbox back
+        let tmp = std::env::temp_dir().join("cw_gui_mapview_sandbox_test.cwsav");
+        mv.save_sandbox(&tmp).expect("save sandbox");
+
+        mv.apply_player_command(PlayerCommand::CancelFocus).unwrap();
+        mv.tick_hour().unwrap();
+        assert_eq!(mv.hour, 1);
+        assert!(mv.world.countries["GER"].state.as_ref().unwrap().focus.is_none());
+
+        mv.load_sandbox(&tmp).expect("load sandbox");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(mv.date, GameDate { y: 1936, m: 1, d: 2 });
+        assert_eq!(mv.hour, 0);
+        let ger2 = mv.world.countries["GER"].state.as_ref().unwrap();
+        assert_eq!(ger2.focus.as_deref(), Some("GER_rhineland"));
+        assert_eq!(ger2.focus_progress, 1.0);
+        assert_eq!(ger2.production_lines.len(), 1);
+    }
+
+    #[test]
+    fn sim_clock_drives_mapview_and_auto_pauses_on_event() {
+        let mut mv = synthetic_map_view();
+        mv.ensure_runner().expect("runner");
+        // Register a synthetic event for GER and queue it to fire on 1936.1.2
+        {
+            let r = mv.runner_mut().unwrap();
+            r.sim
+                .register_event_script(
+                    br#"
+country_event = {
+    id = test.1
+    title = test.1.t
+    desc = test.1.d
+    picture = GFX_test
+    is_triggered_only = yes
+    option = {
+        name = test.1.a
+        add_political_power = 50
+    }
+    option = {
+        name = test.1.b
+        add_stability = 0.05
+    }
+}
+"#,
+                )
+                .expect("register event");
+            r.sim.pending.push(cw_world::runtime::PendingEvent {
+                due_day: 0,
+                id: "test.1".into(),
+                tag: "GER".into(),
+            });
+        }
+
+        let mut clock = sim_loop::SimClock::new();
+        clock.set_speed(5);
+        clock.max_hours_per_step = 48;
+        clock.set_paused(false);
+
+        let rep = clock.advance(std::time::Duration::from_millis(16), &mut mv).unwrap();
+        assert_eq!(rep.hours_ticked, 24);
+        assert_eq!(rep.days_ticked, 1);
+        assert_eq!(rep.new_events, 1);
+        assert!(rep.auto_paused);
+        assert!(clock.is_paused());
+        assert_eq!(mv.pending_events().len(), 1);
+        assert_eq!(mv.pending_events()[0].id, "test.1");
+        assert_eq!(mv.pending_events()[0].title, "test.1.t");
+        assert_eq!(mv.pending_events()[0].options.len(), 2);
+
+        // Player chooses option 0 -> +50 PP and event dismissed!
+        mv.apply_player_command(PlayerCommand::ChooseEventOption {
+            event_idx: 0,
+            option_idx: 0,
+        })
+        .expect("choose option");
+        assert!(mv.pending_events().is_empty());
+        let ger = mv.world.countries["GER"].state.as_ref().unwrap();
+        assert!((ger.political_power - 150.0).abs() < 1e-6);
+    }
 }
