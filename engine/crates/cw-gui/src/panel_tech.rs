@@ -5,10 +5,10 @@
 //! prerequisite connectors, progress bars, hit-testable slot/folder/tech
 //! widgets, and tooltip descriptions.
 
-use crate::screens::{LoadedFont, Screen, ScreenQuad, ScreenWidget, TexId, TexKey, TextureSink, Ui};
-use crate::ui_bind::{decode_image_file, normalize_tex_path};
-use cw_ui::loc::{styled_runs, LocDb};
-use cw_ui::{Rgba, SpriteDef, SpriteKind};
+use crate::screens::{
+    ConnectorLine, GridEntrySpec, GuiBindings, Screen, ScreenWidget, TextureSink, Ui, UiViewState,
+};
+use cw_ui::loc::LocDb;
 use cw_world::runtime::BASE_TECH_COST;
 use cw_world::typed::{load_technologies, TechDb, Technology};
 use cw_world::World;
@@ -34,6 +34,7 @@ pub struct TechPanelState {
     pub active_slot: Option<usize>,
     pub active_folder: String,
     pub scroll_y: f32,
+    #[allow(dead_code)]
     pub hovered_tech: Option<String>,
 }
 
@@ -486,352 +487,504 @@ pub fn tech_tooltip_lines(
 }
 
 // ---------------------------------------------------------------------------
-// Low-level Screen quad & BMFont helpers (self-contained for panel_tech)
+// Shipped `.gui` view builders (`countrytechnologyview` & `countrytechtreeview`)
 // ---------------------------------------------------------------------------
 
-fn white_tex(sink: &mut impl TextureSink) -> TexId {
-    let key = TexKey::Sprite("__white_1x1__".to_string());
-    if let Some((id, _, _)) = sink.get(&key) {
-        return id;
-    }
-    let rgba = Rgba {
-        width: 1,
-        height: 1,
-        data: vec![255, 255, 255, 255],
-    };
-    sink.upload(key, &rgba).0
-}
+const ALL_TECHTREE_FOLDERS: &[&str] = &[
+    "infantry_folder",
+    "support_folder",
+    "armour_folder",
+    "nsb_armour_folder",
+    "artillery_folder",
+    "naval_folder",
+    "mtgnavalfolder",
+    "mtgnavalsupportfolder",
+    "air_techs_folder",
+    "bba_air_techs_folder",
+    "industry_folder",
+    "electronics_folder",
+];
 
-fn resolve_gfx_sprite<'a>(
-    ui: &'a Ui,
-    sprite_name: &str,
-    sink: &mut impl TextureSink,
-) -> Option<(TexId, u32, u32, &'a SpriteDef)> {
-    let def = ui.gfx.sprites.get(sprite_name)?;
-    let tex_rel = def.texture().or_else(|| def.texture_file1())?;
-    let path = normalize_tex_path(&ui.game_dir, tex_rel)?;
-    let key = TexKey::Sprite(path.to_string_lossy().into_owned());
-    let (id, w, h) = if let Some(hit) = sink.get(&key) {
-        hit
-    } else {
-        let rgba = decode_image_file(&path)?;
-        sink.upload(key, &rgba)
-    };
-    Some((id, w, h, def))
-}
+const FOLDER_TAB_BINDINGS: &[(&str, &str)] = &[
+    ("infantry_folder_tab", "infantry_folder"),
+    ("support_folder_tab", "support_folder"),
+    ("armour_folder_tab", "armour_folder"),
+    ("artillery_folder_tab", "artillery_folder"),
+    ("naval_folder_tab", "naval_folder"),
+    ("air_techs_folder_tab", "air_techs_folder"),
+    ("electronics_folder_tab", "electronics_folder"),
+    ("industry_folder_tab", "industry_folder"),
+];
 
-fn push_solid_rect(
-    screen: &mut Screen,
-    white: TexId,
-    pos: (f32, f32),
-    size: (f32, f32),
-    color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-    out_quads: Option<&mut Vec<usize>>,
-) {
-    if size.0 <= 0.0 || size.1 <= 0.0 {
-        return;
-    }
-    let qi = screen.quads.len();
-    screen.quads.push(ScreenQuad {
-        pos,
-        size,
-        texture: white,
-        uv: (0.0, 0.0, 1.0, 1.0),
-        color,
-        desat: 0.0,
-        scissor,
-    });
-    if let Some(v) = out_quads {
-        v.push(qi);
+fn view_state_for(world: &World, tag: &str) -> UiViewState {
+    let ruling_ideology = world
+        .countries
+        .get(tag)
+        .and_then(|c| c.state.as_ref())
+        .and_then(|s| s.politics.as_ref())
+        .map(|p| p.ruling_party.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "neutrality".to_string());
+    UiViewState {
+        player_tag: tag.to_string(),
+        ruling_ideology,
+        ..UiViewState::default()
     }
 }
 
-fn push_rect_border(
-    screen: &mut Screen,
-    white: TexId,
-    rect: (f32, f32, f32, f32),
-    thickness: f32,
-    color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-) {
-    let (x, y, w, h) = rect;
-    let t = thickness.max(1.0);
-    push_solid_rect(screen, white, (x, y), (w, t), color, scissor, None);
-    push_solid_rect(screen, white, (x, y + h - t), (w, t), color, scissor, None);
-    push_solid_rect(screen, white, (x, y + t), (t, (h - 2.0 * t).max(0.0)), color, scissor, None);
-    push_solid_rect(
-        screen,
-        white,
-        (x + w - t, y + t),
-        (t, (h - 2.0 * t).max(0.0)),
-        color,
-        scissor,
-        None,
-    );
-}
-
-fn push_sprite_fitted(
-    screen: &mut Screen,
-    pos: (f32, f32),
-    size: (f32, f32),
-    tex: (TexId, u32, u32),
-    def: &SpriteDef,
-    color: [f32; 4],
-    desat: f32,
-    scissor: Option<[u32; 4]>,
-    out_quads: Option<&mut Vec<usize>>,
-) {
-    if size.0 <= 0.0 || size.1 <= 0.0 {
-        return;
+fn tech_icon_sprite(ui: &Ui, tag: &str, tech_id: &str) -> Option<String> {
+    let tagged = format!("GFX_{tag}_{tech_id}_medium");
+    if ui.gfx.sprites.contains_key(&tagged) {
+        return Some(tagged);
     }
-    let frames = def.no_of_frames();
-    let uv = if def.kind == SpriteKind::CorneredTileSprite || frames <= 1 {
-        (0.0, 0.0, 1.0, 1.0)
-    } else if def.frame_dir_y() {
-        (0.0, 0.0, 1.0, 1.0 / frames as f32)
-    } else {
-        (0.0, 0.0, 1.0 / frames as f32, 1.0)
-    };
-    let qi = screen.quads.len();
-    screen.quads.push(ScreenQuad {
-        pos,
-        size,
-        texture: tex.0,
-        uv,
-        color,
-        desat,
-        scissor,
-    });
-    if let Some(v) = out_quads {
-        v.push(qi);
-    }
-}
-
-fn push_axis_seg(
-    screen: &mut Screen,
-    white: TexId,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    thickness: f32,
-    color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-) {
-    let half = thickness * 0.5;
-    let min_x = x0.min(x1);
-    let max_x = x0.max(x1);
-    let min_y = y0.min(y1);
-    let max_y = y0.max(y1);
-    let (pos, size) = if (max_x - min_x) >= (max_y - min_y) {
-        ((min_x, min_y - half), ((max_x - min_x).max(thickness), thickness))
-    } else {
-        ((min_x - half, min_y), (thickness, (max_y - min_y).max(thickness)))
-    };
-    push_solid_rect(screen, white, pos, size, color, scissor, None);
-}
-
-fn push_ortho_connector(
-    screen: &mut Screen,
-    white: TexId,
-    from: (f32, f32),
-    to: (f32, f32),
-    thickness: f32,
-    color: [f32; 4],
-    scissor: Option<[u32; 4]>,
-) {
-    let mid_y = (from.1 + to.1) * 0.5;
-    push_axis_seg(screen, white, from.0, from.1, from.0, mid_y, thickness, color, scissor);
-    if (from.0 - to.0).abs() > 0.5 {
-        push_axis_seg(screen, white, from.0, mid_y, to.0, mid_y, thickness, color, scissor);
-    }
-    push_axis_seg(screen, white, to.0, mid_y, to.0, to.1, thickness, color, scissor);
-}
-
-fn load_best_font(
-    ui: &Ui,
-    candidates: &[&str],
-    sink: &mut impl TextureSink,
-) -> Option<(String, std::rc::Rc<LoadedFont>)> {
-    for &name in candidates {
-        if let Some(f) = ui.load_font_uploaded(name, sink) {
-            return Some((name.to_string(), f));
-        }
+    let generic = format!("GFX_{tech_id}_medium");
+    if ui.gfx.sprites.contains_key(&generic) {
+        return Some(generic);
     }
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_label_text(
-    screen: &mut Screen,
-    ui: &Ui,
-    font_candidates: &[&str],
-    text: &str,
-    origin: (f32, f32),
-    max_w: f32,
-    max_h: f32,
-    center: bool,
-    tint: Option<[f32; 4]>,
-    scissor: Option<[u32; 4]>,
-    sink: &mut impl TextureSink,
-) -> usize {
-    if text.is_empty() || max_w <= 1.0 || max_h <= 1.0 {
-        return 0;
-    }
-    let Some((font_name, loaded)) = load_best_font(ui, font_candidates, sink) else {
-        return 0;
+fn tech_bg_sprite(ui: &Ui, folder: &str, status: TechStatus) -> String {
+    let state_key = match status {
+        TechStatus::Completed => "researched",
+        TechStatus::Researching(_) => "currently_researching",
+        TechStatus::Available => "available",
+        TechStatus::Locked => "unavailable",
     };
-    let font = &loaded.font;
-    let palette = ui.fonts.palette_for(&font_name);
-    let base = tint.unwrap_or([
-        font.color[0] as f32 / 255.0,
-        font.color[1] as f32 / 255.0,
-        font.color[2] as f32 / 255.0,
-        font.color[3] as f32 / 255.0,
-    ]);
-    let lh = font.line_height().max(1) as f32;
-    let space_adv = font
-        .sources
-        .iter()
-        .find_map(|s| s.glyph(' ' as u32).map(|g| g.xadvance as f32))
-        .unwrap_or((lh / 3.0).max(2.0));
+    let folder_specific = format!("GFX_technology_{folder}_{state_key}_item_bg");
+    if ui.gfx.sprites.contains_key(&folder_specific) {
+        return folder_specific;
+    }
+    format!("GFX_technology_{state_key}_item_bg")
+}
 
-    let mut lines: Vec<Vec<(char, [f32; 4])>> = vec![Vec::new()];
-    let mut cur_w = 0.0f32;
-    for run in styled_runs(text) {
-        let mut col = base;
-        if let Some(k) = run.color {
-            if let Some(rgb) = palette.get(&k) {
-                col = [
-                    rgb[0] as f32 / 255.0,
-                    rgb[1] as f32 / 255.0,
-                    rgb[2] as f32 / 255.0,
-                    base[3],
-                ];
+fn push_ortho_lines(
+    out: &mut Vec<ConnectorLine>,
+    from: (f32, f32),
+    to: (f32, f32),
+    thickness: f32,
+    color: [f32; 4],
+) {
+    let mid_y = (from.1 + to.1) * 0.5;
+    out.push(ConnectorLine {
+        x0: from.0,
+        y0: from.1,
+        x1: from.0,
+        y1: mid_y,
+        thickness,
+        color,
+        dashed: false,
+    });
+    if (from.0 - to.0).abs() > 0.5 {
+        out.push(ConnectorLine {
+            x0: from.0,
+            y0: mid_y,
+            x1: to.0,
+            y1: mid_y,
+            thickness,
+            color,
+            dashed: false,
+        });
+    }
+    out.push(ConnectorLine {
+        x0: to.0,
+        y0: mid_y,
+        x1: to.0,
+        y1: to.1,
+        thickness,
+        color,
+        dashed: false,
+    });
+}
+
+fn research_speed_text(world: &World, tag: &str) -> String {
+    let st = world.countries.get(tag).and_then(|c| c.state.as_ref());
+    let avg_factor = st
+        .and_then(|s| {
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for slot in s.research_slots_in_progress.values() {
+                if slot.points_factor > 0.0 {
+                    sum += slot.points_factor;
+                    count += 1;
+                }
+            }
+            (count > 0).then(|| sum / count as f64)
+        })
+        .unwrap_or(1.0);
+    let pct = (avg_factor - 1.0) * 100.0;
+    format!("{pct:+.1}%")
+}
+
+fn build_research_slots_gui(
+    ui: &Ui,
+    world: &World,
+    techs: &TechDb,
+    tag: &str,
+    panel: &TechPanelState,
+    viewport: (f32, f32),
+    sink: &mut impl TextureSink,
+) -> Screen {
+    let (vw, vh) = (viewport.0.max(360.0), viewport.1.max(300.0));
+    let mut bindings = GuiBindings::default();
+
+    for hidden in [
+        "facilities",
+        "highlight_research_slots",
+        "highlight_facilities",
+    ] {
+        bindings.hidden.insert(hidden.into());
+    }
+    bindings
+        .texts
+        .insert("research_speed_value".into(), research_speed_text(world, tag));
+    bindings
+        .texts
+        .insert("limited_research_bonus_value".into(), "0".into());
+    bindings
+        .scroll_offsets
+        .insert("research_slots_grid".into(), (0.0, panel.scroll_y));
+
+    let slots = research_slot_views(world, techs, tag, &ui.loc);
+    let mut entries: Vec<GridEntrySpec> = Vec::with_capacity(slots.len());
+    for slot in &slots {
+        let mut ib = GuiBindings::default();
+        ib.click_ids
+            .insert("Background".into(), format!("research_slot:{}", slot.index));
+
+        if let Some(ref tech_id) = slot.tech_id {
+            let title = slot
+                .tech_name
+                .clone()
+                .unwrap_or_else(|| localized_tech_name(tech_id, &ui.loc));
+            ib.texts.insert("title".into(), title);
+            let year_str = techs
+                .get(tech_id)
+                .and_then(|t| t.start_year)
+                .map(|y| y.to_string())
+                .unwrap_or_default();
+            ib.texts.insert("year".into(), year_str);
+            ib.texts
+                .insert("eta".into(), format!("{} days", slot.days_remaining));
+            ib.fills
+                .insert("research_progressbar".into(), slot.progress.clamp(0.0, 1.0));
+            ib.tooltips.insert(
+                "Background".into(),
+                tech_tooltip_lines_with_db(world, techs, tag, tech_id, &ui.loc),
+            );
+
+            if let Some(sprite) = tech_icon_sprite(ui, tag, tech_id) {
+                ib.sprites.insert("technology".into(), sprite);
+            } else {
+                ib.hidden.insert("technology".into());
+            }
+            for hidden in [
+                "empty_research_slot_glow",
+                "designer",
+                "equipment",
+                "carrier_fighter",
+            ] {
+                ib.hidden.insert(hidden.into());
+            }
+        } else {
+            ib.texts.insert("title".into(), "Select Research".into());
+            ib.texts.insert("year".into(), String::new());
+            ib.texts.insert("eta".into(), String::new());
+            ib.tooltips.insert(
+                "Background".into(),
+                (
+                    "Select Research".into(),
+                    vec!["Click to open the Technology Tree for this research slot.".into()],
+                ),
+            );
+            for hidden in [
+                "research_progressbar",
+                "research_progressbar_frame_icon",
+                "technology",
+                "designer",
+                "equipment",
+                "carrier_fighter",
+            ] {
+                ib.hidden.insert(hidden.into());
             }
         }
-        for word in run.text.split_inclusive(' ') {
-            let ww: f32 = word
-                .chars()
-                .map(|c| {
-                    font.sources
-                        .iter()
-                        .find_map(|s| s.glyph(c as u32).map(|g| g.xadvance as f32))
-                        .unwrap_or(space_adv)
-                })
-                .sum();
-            if cur_w > 0.0 && cur_w + ww > max_w {
-                lines.push(Vec::new());
-                cur_w = 0.0;
-            }
-            for ch in word.chars() {
-                if ch == '\n' {
-                    lines.push(Vec::new());
-                    cur_w = 0.0;
-                    continue;
-                }
-                let adv = font
-                    .sources
-                    .iter()
-                    .find_map(|s| s.glyph(ch as u32).map(|g| g.xadvance as f32))
-                    .unwrap_or(space_adv);
-                if cur_w + adv > max_w && !lines.last().unwrap().is_empty() {
-                    continue;
-                }
-                lines.last_mut().unwrap().push((ch, col));
-                cur_w += adv;
-            }
+
+        entries.push(GridEntrySpec {
+            template: "research_slot_entry".into(),
+            pos_override: None,
+            bindings: ib,
+        });
+    }
+    bindings
+        .grid_items
+        .insert("research_slots_grid".into(), entries);
+
+    let view_state = view_state_for(world, tag);
+    Screen::load_with_bindings(
+        ui,
+        "countrytechnologyview",
+        (0.0, 0.0, vw, vh),
+        &view_state,
+        &bindings,
+        sink,
+    )
+    .unwrap_or_else(|_| Screen {
+        quads: Vec::new(),
+        widgets: Vec::new(),
+        text_quads: 0,
+        dirty: true,
+    })
+}
+
+fn build_tech_tree_gui(
+    ui: &Ui,
+    world: &World,
+    techs: &TechDb,
+    tag: &str,
+    panel: &TechPanelState,
+    viewport: (f32, f32),
+    sink: &mut impl TextureSink,
+) -> Screen {
+    let (vw, vh) = (viewport.0.max(360.0), viewport.1.max(300.0));
+    let mut bindings = GuiBindings::default();
+
+    let active_folder: &str = ALL_TECHTREE_FOLDERS
+        .iter()
+        .copied()
+        .find(|f| f.eq_ignore_ascii_case(&panel.active_folder))
+        .unwrap_or("infantry_folder");
+
+    for &folder in ALL_TECHTREE_FOLDERS {
+        if !folder.eq_ignore_ascii_case(active_folder) {
+            bindings.hidden.insert(folder.into());
         }
     }
 
-    let max_lines = ((max_h / lh).floor() as usize).max(1);
-    lines.truncate(max_lines);
+    // Hide DLC-duplicate folder tabs and tutorial highlight glows.
+    for hidden in [
+        "nsb_armour_folder_tab",
+        "mtgnavalfolder_tab",
+        "mtgnavalsupportfolder_tab",
+        "bba_air_techs_folder_tab",
+        "highlight_infantry_1",
+        "highlight_industry_1",
+        "highlight_industry_2",
+        "highlight_engineering_1",
+        "highlight_infantry_folder",
+        "highlight_engineering_folder",
+        "highlight_industry_folder",
+    ] {
+        bindings.hidden.insert(hidden.into());
+    }
 
-    let mut added = 0usize;
-    for (li, line) in lines.iter().enumerate() {
-        let lw: f32 = line
-            .iter()
-            .map(|(ch, _)| {
-                font.sources
-                    .iter()
-                    .find_map(|s| s.glyph(*ch as u32).map(|g| g.xadvance as f32))
-                    .unwrap_or(space_adv)
-            })
-            .sum();
-        let mut pen = if center {
-            origin.0 + (max_w - lw).max(0.0) * 0.5
+    // Bind the 8 canonical folder tabs with click IDs + selected frame highlight.
+    for &(tab_name, folder_id) in FOLDER_TAB_BINDINGS {
+        bindings
+            .click_ids
+            .insert(tab_name.into(), format!("tech_folder:{folder_id}"));
+        let frame = if active_folder.eq_ignore_ascii_case(folder_id) {
+            1
         } else {
-            origin.0
+            0
         };
-        let line_y = origin.1 + li as f32 * lh;
+        bindings.frames.insert(tab_name.into(), frame);
+    }
 
-        for &(ch, col) in line {
-            let found = font
-                .sources
-                .iter()
-                .enumerate()
-                .find_map(|(si, s)| s.glyph(ch as u32).map(|g| (si, g)));
-            let Some((si, g)) = found else {
-                pen += space_adv;
+    bindings
+        .scroll_offsets
+        .insert(active_folder.into(), (0.0, panel.scroll_y));
+
+    let preferred_tmpl = format!("techtree_{active_folder}_item");
+    let template_name = if ui.gui.windows.contains_key(&preferred_tmpl) {
+        preferred_tmpl
+    } else {
+        "techtree_infantry_folder_item".to_string()
+    };
+    let (card_w, card_h, tx_off, ty_off) = ui
+        .gui
+        .windows
+        .get(&template_name)
+        .map(|tmpl| {
+            let (w, h) = tmpl.size().unwrap_or((183.0, 84.0));
+            let (ox, oy) = tmpl.anchored_pos((0.0, 0.0, w, h), (w, h));
+            (w.max(72.0), h.max(64.0), ox, oy)
+        })
+        .unwrap_or((183.0, 84.0, 0.0, 0.0));
+
+    let nodes = layout_tech_folder(world, techs, tag, active_folder, &ui.loc);
+    let col_step = (card_w + 26.0).max(204.0);
+    let row_step = (card_h + 22.0).max(96.0);
+    let origin_x = 40.0f32;
+    let origin_y = 86.0f32;
+
+    let mut pos_by_id: HashMap<&str, (f32, f32, TechStatus)> = HashMap::with_capacity(nodes.len());
+    for n in &nodes {
+        let px = origin_x + n.grid_x * col_step;
+        let py = origin_y + n.grid_y * row_step;
+        pos_by_id.insert(n.id.as_str(), (px, py, n.status));
+    }
+
+    let mut lines: Vec<ConnectorLine> = Vec::new();
+    for n in &nodes {
+        let Some(&(cx, cy, child_st)) = pos_by_id.get(n.id.as_str()) else {
+            continue;
+        };
+        let to = (cx + card_w * 0.5, cy);
+        for parent_id in &n.prerequisites {
+            let Some(&(px0, py0, parent_st)) = pos_by_id.get(parent_id.as_str()) else {
                 continue;
             };
-            if g.w > 0 && g.h > 0 {
-                if let Some(&(tex_id, pw_u, ph_u)) = loaded
-                    .page_tex
-                    .get(si)
-                    .and_then(|sp| sp.get(g.page as usize))
-                {
-                    let (pw, ph) = (pw_u as f32, ph_u as f32);
-                    if pw > 0.0 && ph > 0.0 {
-                        added += 1;
-                        screen.quads.push(ScreenQuad {
-                            pos: (pen + g.xoffset as f32, line_y + g.yoffset as f32),
-                            size: (g.w as f32, g.h as f32),
-                            texture: tex_id,
-                            uv: (
-                                g.x as f32 / pw,
-                                g.y as f32 / ph,
-                                (g.x + g.w) as f32 / pw,
-                                (g.y + g.h) as f32 / ph,
-                            ),
-                            color: col,
-                            desat: 0.0,
-                            scissor,
-                        });
-                    }
-                }
-            }
-            pen += g.xadvance as f32;
+            let from = (px0 + card_w * 0.5, py0 + card_h);
+            let color = match (parent_st, child_st) {
+                (TechStatus::Completed, TechStatus::Completed) => [0.32, 0.84, 0.42, 0.95],
+                (TechStatus::Completed, TechStatus::Researching(_))
+                | (TechStatus::Completed, TechStatus::Available) => [0.94, 0.78, 0.25, 0.95],
+                _ => [0.44, 0.48, 0.54, 0.76],
+            };
+            push_ortho_lines(&mut lines, from, to, 2.2, color);
         }
     }
-    screen.text_quads += added;
-    added
+    if !lines.is_empty() {
+        bindings.pre_lines.insert(active_folder.into(), lines);
+    }
+
+    let mut entries: Vec<GridEntrySpec> = Vec::with_capacity(nodes.len());
+    for n in &nodes {
+        let &(px, py, _) = pos_by_id.get(n.id.as_str()).unwrap();
+        let mut ib = GuiBindings::default();
+
+        let bg_sprite = tech_bg_sprite(ui, active_folder, n.status);
+        ib.sprites.insert("Background".into(), bg_sprite.clone());
+        ib.sprites.insert("bg".into(), bg_sprite);
+
+        let icon_sprite =
+            tech_icon_sprite(ui, tag, &n.id).unwrap_or_else(|| "GFX_technology_medium".to_string());
+        ib.sprites.insert("Icon".into(), icon_sprite);
+        ib.texts.insert("Name".into(), n.name.clone());
+
+        let cid = format!("tech_node:{}", n.id);
+        ib.click_ids.insert("Background".into(), cid.clone());
+        ib.click_ids.insert("bg".into(), cid);
+
+        let tip = tech_tooltip_lines_with_db(world, techs, tag, &n.id, &ui.loc);
+        ib.tooltips.insert("Background".into(), tip.clone());
+        ib.tooltips.insert("bg".into(), tip);
+
+        for hidden in [
+            "bonus_icon",
+            "bonus",
+            "sub_technology_slot_0",
+            "sub_technology_slot_1",
+            "sub_technology_slot_2",
+            "sub_technology_slot_3",
+            "can_assign_design_team_icon",
+            "special_project_specialization_list",
+        ] {
+            ib.hidden.insert(hidden.into());
+        }
+
+        entries.push(GridEntrySpec {
+            template: template_name.clone(),
+            pos_override: Some((px - tx_off, py - ty_off)),
+            bindings: ib,
+        });
+    }
+    bindings.grid_items.insert(active_folder.into(), entries);
+
+    let view_state = view_state_for(world, tag);
+    Screen::load_with_bindings(
+        ui,
+        "countrytechtreeview",
+        (0.0, 0.0, vw, vh),
+        &view_state,
+        &bindings,
+        sink,
+    )
+    .unwrap_or_else(|_| Screen {
+        quads: Vec::new(),
+        widgets: Vec::new(),
+        text_quads: 0,
+        dirty: true,
+    })
 }
 
-fn rect_intersects(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
-    a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
-}
+/// Lightweight synthetic fallback used only when shipped `.gui` windows are not loaded
+/// (e.g. headless unit tests running without `HOI4_DIR`).
+fn build_tech_screen_synthetic(
+    ui: &Ui,
+    world: &World,
+    techs: &TechDb,
+    tag: &str,
+    panel: &TechPanelState,
+    viewport: (f32, f32),
+) -> Screen {
+    let mut screen = Screen {
+        quads: Vec::new(),
+        widgets: Vec::new(),
+        text_quads: 0,
+        dirty: true,
+    };
+    let (vw, vh) = (viewport.0.max(360.0), viewport.1.max(300.0));
+    let mk_btn = |name: String, rect: (f32, f32, f32, f32), tip: Option<(String, Vec<String>)>| ScreenWidget {
+        name,
+        kind: "buttonType",
+        rect,
+        quads: Vec::new(),
+        frames: 1,
+        frame: 0,
+        frame_dir_y: false,
+        state: 0,
+        is_button: true,
+        always_transparent: false,
+        no_down_effect: false,
+        only_disable: false,
+        click_id: None,
+        tooltip: tip,
+    };
 
-fn clamp_rect_to(
-    r: (f32, f32, f32, f32),
-    bounds: (f32, f32, f32, f32),
-) -> (f32, f32, f32, f32) {
-    let x0 = r.0.max(bounds.0);
-    let y0 = r.1.max(bounds.1);
-    let x1 = (r.0 + r.2).min(bounds.0 + bounds.2);
-    let y1 = (r.1 + r.3).min(bounds.1 + bounds.3);
-    (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
-}
+    screen
+        .widgets
+        .push(mk_btn("close_button".into(), (vw - 44.0, 64.0, 28.0, 28.0), None));
 
-fn make_scissor(rect: (f32, f32, f32, f32), viewport: (f32, f32)) -> [u32; 4] {
-    let vw = viewport.0.max(0.0).floor() as u32;
-    let vh = viewport.1.max(0.0).floor() as u32;
-    let x0 = rect.0.floor().clamp(0.0, vw as f32) as u32;
-    let y0 = rect.1.floor().clamp(0.0, vh as f32) as u32;
-    let x1 = (rect.0 + rect.2.max(0.0)).ceil().clamp(0.0, vw as f32) as u32;
-    let y1 = (rect.1 + rect.3.max(0.0)).ceil().clamp(0.0, vh as f32) as u32;
-    [x0.min(vw), y0.min(vh), x1.saturating_sub(x0), y1.saturating_sub(y0)]
+    let slots = research_slot_views(world, techs, tag, &ui.loc);
+    for slot in &slots {
+        let sx = 24.0 + slot.index as f32 * 200.0;
+        screen.widgets.push(mk_btn(
+            format!("research_slot:{}", slot.index),
+            (sx, 106.0, 190.0, 68.0),
+            None,
+        ));
+        if slot.tech_id.is_some() {
+            screen.widgets.push(mk_btn(
+                format!("research_cancel:{}", slot.index),
+                (sx + 168.0, 110.0, 18.0, 18.0),
+                None,
+            ));
+        }
+    }
+
+    for (ti, &(folder_id, _)) in TECH_FOLDERS.iter().enumerate() {
+        screen.widgets.push(mk_btn(
+            format!("tech_folder:{folder_id}"),
+            (24.0 + ti as f32 * 110.0, 184.0, 104.0, 30.0),
+            None,
+        ));
+    }
+
+    let nodes = layout_tech_folder(world, techs, tag, &panel.active_folder, &ui.loc);
+    for n in &nodes {
+        let nx = 40.0 + n.grid_x * 176.0;
+        let ny = 230.0 + n.grid_y * 94.0 - panel.scroll_y;
+        if ny + 68.0 > 220.0 && ny < vh {
+            let tip = tech_tooltip_lines_with_db(world, techs, tag, &n.id, &ui.loc);
+            screen.widgets.push(mk_btn(
+                format!("tech_node:{}", n.id),
+                (nx, ny, 156.0, 68.0),
+                Some(tip),
+            ));
+        }
+    }
+    screen
 }
 
 /// Build the interactive Research & Technology Tree [`Screen`] using an explicit [`TechDb`].
@@ -844,626 +997,14 @@ pub fn build_tech_screen_with_db(
     viewport: (f32, f32),
     sink: &mut impl TextureSink,
 ) -> Screen {
-    let mut screen = Screen {
-        quads: Vec::new(),
-        widgets: Vec::new(),
-        text_quads: 0,
-        dirty: true,
-    };
-
-    let (vw, vh) = (viewport.0.max(360.0), viewport.1.max(300.0));
-    let white = white_tex(sink);
-
-    let margin_x = (vw * 0.04).clamp(16.0, 48.0);
-    let px = margin_x;
-    let py = 56.0_f32.min(vh * 0.12);
-    let pw = (vw - 2.0 * margin_x).max(320.0);
-    let ph = (vh - py - 24.0).max(240.0);
-    let header_h = 44.0;
-    let slot_bar_h = 74.0;
-    let tab_bar_h = 34.0;
-
-    // 1. Panel frame background.
-    let mut bg_quads = Vec::new();
-    if let Some((tid, tw, th, def)) = resolve_gfx_sprite(ui, "GFX_tiled_plain_bg", sink) {
-        push_sprite_fitted(
-            &mut screen,
-            (px, py),
-            (pw, ph),
-            (tid, tw, th),
-            def,
-            [1.0, 1.0, 1.0, 0.97],
-            0.0,
-            None,
-            Some(&mut bg_quads),
-        );
-    } else {
-        push_solid_rect(
-            &mut screen,
-            white,
-            (px, py),
-            (pw, ph),
-            [0.09, 0.11, 0.14, 0.96],
-            None,
-            Some(&mut bg_quads),
-        );
-    }
-    push_rect_border(&mut screen, white, (px, py, pw, ph), 2.0, [0.40, 0.44, 0.50, 0.95], None);
-
-    screen.widgets.push(ScreenWidget {
-        name: "tech_panel_bg".to_string(),
-        kind: "windowType",
-        rect: (px, py, pw, ph),
-        quads: bg_quads,
-        frames: 1,
-        frame: 0,
-        frame_dir_y: false,
-        state: 0,
-        is_button: false,
-        always_transparent: false,
-        no_down_effect: true,
-        only_disable: false,
-        click_id: None,
-        tooltip: None,
-    });
-
-    // 2. Header bar + title + close button.
-    push_solid_rect(
-        &mut screen,
-        white,
-        (px + 2.0, py + 2.0),
-        (pw - 4.0, header_h - 2.0),
-        [0.13, 0.16, 0.21, 0.98],
-        None,
-        None,
-    );
-    push_solid_rect(
-        &mut screen,
-        white,
-        (px + 2.0, py + header_h),
-        (pw - 4.0, 2.0),
-        [0.44, 0.52, 0.62, 0.95],
-        None,
-        None,
-    );
-
-    let country_name = world
-        .countries
-        .get(tag)
-        .map(|c| c.name.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(tag);
-    let title = format!("{country_name} — Research & Technology");
-    push_label_text(
-        &mut screen,
-        ui,
-        &["hoi_24header", "hoi_20bs", "hoi_18mbs", "hoi_16mbs"],
-        &title,
-        (px + 16.0, py + 10.0),
-        (pw - 80.0).max(80.0),
-        26.0,
-        false,
-        Some([0.92, 0.94, 0.98, 1.0]),
-        None,
-        sink,
-    );
-
-    let close_size = 28.0;
-    let close_rect = (px + pw - close_size - 10.0, py + 8.0, close_size, close_size);
-    let mut close_quads = Vec::new();
-    if let Some((tid, tw, th, def)) = resolve_gfx_sprite(ui, "GFX_closebutton", sink) {
-        push_sprite_fitted(
-            &mut screen,
-            (close_rect.0, close_rect.1),
-            (close_rect.2, close_rect.3),
-            (tid, tw, th),
-            def,
-            [1.0; 4],
-            0.0,
-            None,
-            Some(&mut close_quads),
-        );
-    } else {
-        push_solid_rect(
-            &mut screen,
-            white,
-            (close_rect.0, close_rect.1),
-            (close_rect.2, close_rect.3),
-            [0.52, 0.18, 0.18, 0.95],
-            None,
-            Some(&mut close_quads),
-        );
-        push_rect_border(&mut screen, white, close_rect, 1.0, [0.85, 0.55, 0.45, 0.95], None);
-        push_label_text(
-            &mut screen,
-            ui,
-            &["hoi_18mbs", "hoi_16mbs"],
-            "X",
-            (close_rect.0, close_rect.1 + 4.0),
-            close_rect.2,
-            20.0,
-            true,
-            Some([1.0, 0.95, 0.92, 1.0]),
-            None,
-            sink,
-        );
-    }
-    screen.widgets.push(ScreenWidget {
-        name: "close_button".to_string(),
-        kind: "buttonType",
-        rect: close_rect,
-        quads: close_quads,
-        frames: 1,
-        frame: 0,
-        frame_dir_y: false,
-        state: 0,
-        is_button: true,
-        always_transparent: false,
-        no_down_effect: false,
-        only_disable: false,
-        click_id: None,
-        tooltip: None,
-    });
-
-    // 3. Top Research Slot Bar.
-    let slots = research_slot_views(world, techs, tag, &ui.loc);
-    let slot_area_x = px + 10.0;
-    let slot_area_y = py + header_h + 6.0;
-    let slot_area_w = (pw - 20.0).max(100.0);
-    let slot_gap = 8.0;
-    let n_slots = slots.len().max(1);
-    let slot_w = ((slot_area_w - slot_gap * (n_slots.saturating_sub(1) as f32)) / n_slots as f32)
-        .max(60.0);
-    let slot_h = slot_bar_h - 6.0;
-
-    for slot in &slots {
-        let sx = slot_area_x + slot.index as f32 * (slot_w + slot_gap);
-        let sy = slot_area_y;
-        let srect = (sx, sy, slot_w, slot_h);
-        let is_selected = panel.active_slot == Some(slot.index);
-        let (card_bg, card_border) = if is_selected {
-            ([0.22, 0.28, 0.36, 0.96], [0.96, 0.82, 0.28, 1.0])
-        } else if slot.tech_id.is_some() {
-            ([0.16, 0.20, 0.25, 0.95], [0.46, 0.56, 0.68, 0.95])
-        } else {
-            ([0.13, 0.15, 0.18, 0.92], [0.36, 0.40, 0.46, 0.90])
-        };
-
-        let mut slot_quads = Vec::new();
-        push_solid_rect(
-            &mut screen,
-            white,
-            (sx, sy),
-            (slot_w, slot_h),
-            card_bg,
-            None,
-            Some(&mut slot_quads),
-        );
-        push_rect_border(
-            &mut screen,
-            white,
-            srect,
-            if is_selected { 2.0 } else { 1.0 },
-            card_border,
-            None,
-        );
-
-        if let Some(ref tname) = slot.tech_name {
-            push_label_text(
-                &mut screen,
-                ui,
-                &["hoi_16mbs", "hoi_18mbs"],
-                tname,
-                (sx + 8.0, sy + 6.0),
-                (slot_w - 34.0).max(20.0),
-                20.0,
-                false,
-                Some([0.96, 0.92, 0.72, 1.0]),
-                None,
-                sink,
-            );
-            // Progress bar
-            let bx = sx + 8.0;
-            let by = sy + 30.0;
-            let bw = (slot_w - 16.0).max(16.0);
-            let bh = 10.0;
-            push_solid_rect(&mut screen, white, (bx, by), (bw, bh), [0.06, 0.08, 0.10, 0.95], None, None);
-            push_solid_rect(
-                &mut screen,
-                white,
-                (bx, by),
-                (bw * slot.progress.clamp(0.0, 1.0), bh),
-                [0.92, 0.76, 0.22, 1.0],
-                None,
-                None,
-            );
-            let prog_txt = format!(
-                "{:.0}%  ({}d left)",
-                slot.progress * 100.0,
-                slot.days_remaining
-            );
-            push_label_text(
-                &mut screen,
-                ui,
-                &["hoi_16mbs", "hoi_18mbs"],
-                &prog_txt,
-                (sx + 8.0, sy + 44.0),
-                (slot_w - 16.0).max(20.0),
-                18.0,
-                false,
-                Some([0.82, 0.86, 0.90, 1.0]),
-                None,
-                sink,
-            );
-        } else {
-            push_label_text(
-                &mut screen,
-                ui,
-                &["hoi_16mbs", "hoi_18mbs"],
-                "Empty Research Slot — Click to Research",
-                (sx + 8.0, sy + 18.0),
-                (slot_w - 16.0).max(20.0),
-                36.0,
-                true,
-                Some([0.74, 0.82, 0.92, 0.95]),
-                None,
-                sink,
-            );
+    if panel.active_slot.is_none() {
+        if ui.gui.windows.contains_key("countrytechnologyview") {
+            return build_research_slots_gui(ui, world, techs, tag, panel, viewport, sink);
         }
-
-        screen.widgets.push(ScreenWidget {
-            name: format!("research_slot:{}", slot.index),
-            kind: "buttonType",
-            rect: srect,
-            quads: slot_quads,
-            frames: 1,
-            frame: 0,
-            frame_dir_y: false,
-            state: 0,
-            is_button: true,
-            always_transparent: false,
-            no_down_effect: false,
-            only_disable: false,
-            click_id: None,
-            tooltip: None,
-        });
-
-        // Cancel button on top of active slot card (`research_cancel:{i}`).
-        if slot.tech_id.is_some() {
-            let cs = 18.0;
-            let crect = (sx + slot_w - cs - 4.0, sy + 4.0, cs, cs);
-            let mut cq = Vec::new();
-            push_solid_rect(
-                &mut screen,
-                white,
-                (crect.0, crect.1),
-                (crect.2, crect.3),
-                [0.55, 0.18, 0.18, 0.95],
-                None,
-                Some(&mut cq),
-            );
-            push_label_text(
-                &mut screen,
-                ui,
-                &["hoi_16mbs"],
-                "X",
-                (crect.0, crect.1 + 1.0),
-                crect.2,
-                crect.3,
-                true,
-                Some([1.0, 0.92, 0.92, 1.0]),
-                None,
-                sink,
-            );
-            screen.widgets.push(ScreenWidget {
-                name: format!("research_cancel:{}", slot.index),
-                kind: "buttonType",
-                rect: crect,
-                quads: cq,
-                frames: 1,
-                frame: 0,
-                frame_dir_y: false,
-                state: 0,
-                is_button: true,
-                always_transparent: false,
-                no_down_effect: false,
-                only_disable: false,
-                click_id: None,
-                tooltip: None,
-            });
-        }
+    } else if ui.gui.windows.contains_key("countrytechtreeview") {
+        return build_tech_tree_gui(ui, world, techs, tag, panel, viewport, sink);
     }
-
-    // 4. Folder Tab Bar.
-    let tab_y = slot_area_y + slot_bar_h + 4.0;
-    let tab_gap = 4.0;
-    let n_tabs = TECH_FOLDERS.len();
-    let tab_w = ((slot_area_w - tab_gap * (n_tabs.saturating_sub(1) as f32)) / n_tabs as f32)
-        .max(36.0);
-
-    for (ti, &(folder_id, label)) in TECH_FOLDERS.iter().enumerate() {
-        let tx = slot_area_x + ti as f32 * (tab_w + tab_gap);
-        let trect = (tx, tab_y, tab_w, tab_bar_h - 4.0);
-        let active = panel.active_folder.eq_ignore_ascii_case(folder_id);
-        let (tbg, tborder, tcol) = if active {
-            (
-                [0.24, 0.32, 0.42, 0.98],
-                [0.92, 0.78, 0.28, 1.0],
-                [1.0, 0.96, 0.80, 1.0],
-            )
-        } else {
-            (
-                [0.14, 0.17, 0.21, 0.94],
-                [0.34, 0.38, 0.44, 0.90],
-                [0.78, 0.82, 0.86, 0.95],
-            )
-        };
-        let mut tq = Vec::new();
-        push_solid_rect(
-            &mut screen,
-            white,
-            (trect.0, trect.1),
-            (trect.2, trect.3),
-            tbg,
-            None,
-            Some(&mut tq),
-        );
-        push_rect_border(&mut screen, white, trect, 1.0, tborder, None);
-        push_label_text(
-            &mut screen,
-            ui,
-            &["hoi_16mbs", "hoi_18mbs"],
-            label,
-            (trect.0 + 2.0, trect.1 + 6.0),
-            (trect.2 - 4.0).max(8.0),
-            20.0,
-            true,
-            Some(tcol),
-            None,
-            sink,
-        );
-        screen.widgets.push(ScreenWidget {
-            name: format!("tech_folder:{folder_id}"),
-            kind: "buttonType",
-            rect: trect,
-            quads: tq,
-            frames: 1,
-            frame: 0,
-            frame_dir_y: false,
-            state: 0,
-            is_button: true,
-            always_transparent: false,
-            no_down_effect: false,
-            only_disable: false,
-            click_id: None,
-            tooltip: None,
-        });
-    }
-
-    // 5. Clipped Tech Tree Grid.
-    let grid_y = tab_y + tab_bar_h + 4.0;
-    let grid_rect = (
-        slot_area_x,
-        grid_y,
-        slot_area_w,
-        (py + ph - grid_y - 10.0).max(40.0),
-    );
-    let scissor = Some(make_scissor(grid_rect, (vw, vh)));
-    push_solid_rect(
-        &mut screen,
-        white,
-        (grid_rect.0, grid_rect.1),
-        (grid_rect.2, grid_rect.3),
-        [0.07, 0.09, 0.12, 0.88],
-        scissor,
-        None,
-    );
-
-    let nodes = layout_tech_folder(world, techs, tag, &panel.active_folder, &ui.loc);
-    if nodes.is_empty() {
-        push_label_text(
-            &mut screen,
-            ui,
-            &["hoi_18mbs", "hoi_16mbs"],
-            "No technologies in this folder.",
-            (grid_rect.0 + 20.0, grid_rect.1 + 20.0),
-            grid_rect.2 - 40.0,
-            26.0,
-            false,
-            Some([0.74, 0.76, 0.80, 1.0]),
-            scissor,
-            sink,
-        );
-        return screen;
-    }
-
-    let col_step = 176.0f32;
-    let row_step = 94.0f32;
-    let card_w = 156.0f32;
-    let card_h = 68.0f32;
-    let origin_x = grid_rect.0 + 24.0;
-    let origin_y = grid_rect.1 + 20.0 - panel.scroll_y;
-
-    let mut pos_by_id: HashMap<&str, (f32, f32, TechStatus)> = HashMap::with_capacity(nodes.len());
-    for n in &nodes {
-        let nx = origin_x + n.grid_x * col_step;
-        let ny = origin_y + n.grid_y * row_step;
-        pos_by_id.insert(n.id.as_str(), (nx, ny, n.status));
-    }
-
-    // Prerequisite connector lines.
-    for n in &nodes {
-        let Some(&(cx, cy, child_st)) = pos_by_id.get(n.id.as_str()) else {
-            continue;
-        };
-        let to = (cx + card_w * 0.5, cy);
-        for parent_id in &n.prerequisites {
-            let Some(&(px0, py0, parent_st)) = pos_by_id.get(parent_id.as_str()) else {
-                continue;
-            };
-            let from = (px0 + card_w * 0.5, py0 + card_h);
-            let bbox = (
-                from.0.min(to.0) - 3.0,
-                from.1.min(to.1) - 3.0,
-                (from.0 - to.0).abs() + 6.0,
-                (from.1 - to.1).abs() + 6.0,
-            );
-            if !rect_intersects(bbox, grid_rect) {
-                continue;
-            }
-            let line_col = match (parent_st, child_st) {
-                (TechStatus::Completed, TechStatus::Completed) => [0.32, 0.84, 0.42, 0.95],
-                (TechStatus::Completed, TechStatus::Researching(_))
-                | (TechStatus::Completed, TechStatus::Available) => [0.94, 0.78, 0.25, 0.95],
-                _ => [0.44, 0.48, 0.54, 0.72],
-            };
-            push_ortho_connector(&mut screen, white, from, to, 2.0, line_col, scissor);
-        }
-    }
-
-    // Tech node cards (frustum-culled to grid_rect).
-    for n in &nodes {
-        let nx = origin_x + n.grid_x * col_step;
-        let ny = origin_y + n.grid_y * row_step;
-        let card_rect = (nx, ny, card_w, card_h);
-        if !rect_intersects(card_rect, grid_rect) {
-            continue;
-        }
-
-        let (bg, border, title_col, desat) = match n.status {
-            TechStatus::Completed => (
-                [0.16, 0.36, 0.21, 0.95],
-                [0.36, 0.86, 0.44, 1.0],
-                [0.88, 0.99, 0.88, 1.0],
-                0.0,
-            ),
-            TechStatus::Researching(_) => (
-                [0.40, 0.33, 0.12, 0.96],
-                [0.98, 0.82, 0.26, 1.0],
-                [1.0, 0.95, 0.70, 1.0],
-                0.0,
-            ),
-            TechStatus::Available => (
-                [0.19, 0.27, 0.38, 0.96],
-                [0.60, 0.78, 0.98, 1.0],
-                [0.94, 0.96, 1.0, 1.0],
-                0.0,
-            ),
-            TechStatus::Locked => (
-                [0.14, 0.15, 0.17, 0.88],
-                [0.32, 0.34, 0.38, 0.85],
-                [0.60, 0.62, 0.66, 0.88],
-                1.0,
-            ),
-        };
-
-        let mut node_quads = Vec::new();
-        push_solid_rect(
-            &mut screen,
-            white,
-            (nx, ny),
-            (card_w, card_h),
-            bg,
-            scissor,
-            Some(&mut node_quads),
-        );
-        push_rect_border(&mut screen, white, card_rect, 1.5, border, scissor);
-
-        if panel
-            .hovered_tech
-            .as_deref()
-            .is_some_and(|h| h.eq_ignore_ascii_case(&n.id))
-        {
-            push_rect_border(&mut screen, white, card_rect, 2.5, [0.98, 0.98, 1.0, 0.95], scissor);
-        }
-
-        // Optional tech sprite icon if defined in `.gfx`.
-        let sprite_key = format!("GFX_{}_medium", n.id);
-        let mut text_x = nx + 8.0;
-        let mut text_w = card_w - 16.0;
-        if let Some((tid, tw, th, def)) = resolve_gfx_sprite(ui, &sprite_key, sink) {
-            let iw = 38.0;
-            let ih = 32.0;
-            push_sprite_fitted(
-                &mut screen,
-                (nx + 6.0, ny + (card_h - ih) * 0.5),
-                (iw, ih),
-                (tid, tw, th),
-                def,
-                [1.0; 4],
-                desat,
-                scissor,
-                Some(&mut node_quads),
-            );
-            text_x = nx + 48.0;
-            text_w = (card_w - 54.0).max(20.0);
-        }
-
-        push_label_text(
-            &mut screen,
-            ui,
-            &["hoi_16mbs", "hoi_18mbs"],
-            &n.name,
-            (text_x, ny + 6.0),
-            text_w,
-            34.0,
-            false,
-            Some(title_col),
-            scissor,
-            sink,
-        );
-
-        let year_str = format!("{}", n.start_year);
-        push_label_text(
-            &mut screen,
-            ui,
-            &["hoi_16mbs"],
-            &year_str,
-            (text_x, ny + card_h - 22.0),
-            text_w,
-            18.0,
-            false,
-            Some([0.78, 0.80, 0.84, 0.92]),
-            scissor,
-            sink,
-        );
-
-        if let TechStatus::Researching(frac) = n.status {
-            let bx = nx + 6.0;
-            let by = ny + card_h - 8.0;
-            let bw = card_w - 12.0;
-            push_solid_rect(&mut screen, white, (bx, by), (bw, 4.0), [0.08, 0.08, 0.08, 0.95], scissor, None);
-            push_solid_rect(
-                &mut screen,
-                white,
-                (bx, by),
-                (bw * frac.clamp(0.0, 1.0), 4.0),
-                [0.98, 0.82, 0.24, 1.0],
-                scissor,
-                None,
-            );
-        }
-
-        let hit_rect = clamp_rect_to(card_rect, grid_rect);
-        screen.widgets.push(ScreenWidget {
-            name: format!("tech_node:{}", n.id),
-            kind: "buttonType",
-            rect: hit_rect,
-            quads: node_quads,
-            frames: 1,
-            frame: 0,
-            frame_dir_y: false,
-            state: 0,
-            is_button: true,
-            always_transparent: false,
-            no_down_effect: false,
-            only_disable: false,
-            click_id: None,
-            tooltip: None,
-        });
-    }
-
-    screen
+    build_tech_screen_synthetic(ui, world, techs, tag, panel, viewport)
 }
 
 /// Build the interactive Research & Technology Tree [`Screen`], lazily loading
@@ -1483,6 +1024,8 @@ pub fn build_tech_screen(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screens::{TexId, TexKey};
+    use cw_ui::Rgba;
     use cw_world::typed::{TechPath, Technology};
     use cw_world::{Country, CountryState, ResearchSlot};
 
@@ -1749,5 +1292,82 @@ mod tests {
             .widgets
             .iter()
             .any(|w| w.name == "tech_node:infantry_weapons1" && w.is_button));
+    }
+
+    #[test]
+    fn real_gui_technology_and_techtree_views_load() {
+        let Ok(game_dir) = std::env::var("HOI4_DIR") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(game_dir);
+        if !path.join("interface/countrytechnologyview.gui").exists()
+            || !path.join("interface/countrytechtreeview.gui").exists()
+        {
+            return;
+        }
+        let ui = Ui::load(&path).expect("real HOI4 Ui loads");
+        let (w, techs) = sample_world_and_techs();
+        let mut sink = TestSink::new();
+
+        // 1. Research slots overview (`active_slot: None`) -> real `countrytechnologyview`
+        let slots_panel = TechPanelState::default();
+        let slots_screen = build_tech_screen_with_db(
+            &ui,
+            &w,
+            &techs,
+            "GER",
+            &slots_panel,
+            (1280.0, 720.0),
+            &mut sink,
+        );
+        assert!(slots_screen.widgets.iter().any(|w| w.name == "countrytechnologyview"));
+        assert!(slots_screen.widgets.iter().any(|w| w.name == "close_button" && w.is_button));
+        assert!(slots_screen.widgets.iter().any(|w| w.name == "research_speed_value"));
+        assert!(!slots_screen.widgets.iter().any(|w| w.name == "facilities"));
+        assert!(slots_screen
+            .widgets
+            .iter()
+            .any(|w| w.action_key() == "research_slot:0" && w.is_button && w.tooltip.is_some()));
+        assert!(slots_screen
+            .widgets
+            .iter()
+            .any(|w| w.action_key() == "research_slot:3" && w.is_button));
+        assert!(slots_screen.quads.len() > 20);
+
+        // 2. Tech tree view (`active_slot: Some(1)`) -> real `countrytechtreeview`
+        let tree_panel = TechPanelState {
+            active_slot: Some(1),
+            active_folder: "infantry_folder".into(),
+            ..Default::default()
+        };
+        let tree_screen = build_tech_screen_with_db(
+            &ui,
+            &w,
+            &techs,
+            "GER",
+            &tree_panel,
+            (1280.0, 720.0),
+            &mut sink,
+        );
+        assert!(tree_screen.widgets.iter().any(|w| w.name == "countrytechtreeview"));
+        assert!(tree_screen.widgets.iter().any(|w| w.name == "infantry_folder"));
+        assert!(!tree_screen.widgets.iter().any(|w| w.name == "armour_folder"));
+        assert!(!tree_screen.widgets.iter().any(|w| w.name == "industry_folder"));
+        assert!(!tree_screen.widgets.iter().any(|w| w.name == "nsb_armour_folder_tab"));
+        assert!(!tree_screen.widgets.iter().any(|w| w.name == "highlight_infantry_1"));
+        assert!(!tree_screen.widgets.iter().any(|w| w.name == "bonus"));
+        assert_eq!(
+            tree_screen
+                .widgets
+                .iter()
+                .filter(|w| w.action_key().starts_with("tech_folder:"))
+                .count(),
+            TECH_FOLDERS.len()
+        );
+        assert!(tree_screen
+            .widgets
+            .iter()
+            .any(|w| w.action_key() == "tech_node:infantry_weapons1" && w.is_button && w.tooltip.is_some()));
+        assert!(tree_screen.quads.len() > 20);
     }
 }
