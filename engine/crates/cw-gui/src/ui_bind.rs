@@ -2,8 +2,11 @@
 //! widget visibility rules, dynamic text/frame/progress overrides,
 //! texture path resolution, composite country flags, and ideology pie charts.
 
+use crate::screens::{GridEntrySpec, GuiBindings};
 use cw_ui::loc::LocDb;
 use cw_ui::Rgba;
+use cw_world::{Country, World};
+use std::collections::HashSet;
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +87,7 @@ pub fn is_widget_hidden(window: &str, name: &str, state: &UiViewState) -> bool {
             | "delivering_contracts"
             | "ongoing_contract_amount_bg"
             | "ongoing_contract_amount" => true,
+            "faction_icon" => state.faction_name.is_none(),
             "pause_button_date" => state.paused,
             "pause_button_date_paused" => !state.paused,
             "toggle_music_commands_win" => !state.music_open,
@@ -105,9 +109,9 @@ pub fn is_widget_hidden(window: &str, name: &str, state: &UiViewState) -> bool {
             _ => false,
         },
         "countryarmyview" => match name {
-            "army_header" => state.army_tab != 0,
-            "navy_header" => state.army_tab != 1,
-            "air_header" => state.army_tab != 2,
+            "army_header" | "army_units" => state.army_tab != 0,
+            "navy_header" | "navy_units" => state.army_tab != 1,
+            "air_header" | "air_units" => state.army_tab != 2,
             _ => false,
         },
         "MapmodesInterface_Ingame" => {
@@ -117,8 +121,10 @@ pub fn is_widget_hidden(window: &str, name: &str, state: &UiViewState) -> bool {
             match name {
                 "4_button_mapmode"
                 | "mapmode_button_4"
+                | "mapmode_button_4_bg"
                 | "mapmode_button_4_s"
                 | "mapmode_button_4_s_bg"
+                | "mapmode_button_12"
                 | "tutorial_highlight_default_mapmode"
                 | "logistics_tutorial_glow_1"
                 | "logistics_tutorial_glow_2"
@@ -128,12 +134,48 @@ pub fn is_widget_hidden(window: &str, name: &str, state: &UiViewState) -> bool {
                 | "mapmode_button_counters_color_mode_bg"
                 | "mapmode_button_allied_plans_bg"
                 | "mapmode_button_fog_bg"
-                | "mapmode_button_radar_bg" => true,
+                | "mapmode_button_radar_bg"
+                | "new_message"
+                | "new_friend" => true,
+                "mapmode_button_1" => state.map_mode == 0,
+                "mapmode_button_2" => state.map_mode == 1,
+                "mapmode_button_3" => state.map_mode == 2,
                 "mapmode_button_1_s" => state.map_mode != 0,
                 "mapmode_button_2_s" => state.map_mode != 1,
                 "mapmode_button_3_s" => state.map_mode != 2,
                 _ => name.starts_with("mapmode_button_") && name.ends_with("_s"),
             }
+        }
+        "countrydiplomacyview" => matches!(name, "country_info" | "intel_ledger_container"),
+        "countryfactionview" => matches!(
+            name,
+            "rules_section"
+                | "research_section"
+                | "army_section"
+                | "intelligence_section"
+                | "tab_section_view_full_overlay_container"
+                | "opacity_window"
+        ),
+        "countryintelligenceagencyview" => matches!(
+            name,
+            "agency_crypto" | "name_logo" | "no_operations_container"
+        ),
+        "countrylogisticsview" => matches!(name, "viewing_flag" | "viewing_flag_border"),
+        "countryofficercorpview" => name == "prefered_tactics",
+        "countrystateview" => matches!(name, "resistance_container" | "custom_icon_container"),
+        "countryconstructionsview" => matches!(name, "tutorial_glow" | "temp"),
+        "countryproductionlineview" => matches!(
+            name,
+            "infantry_button_glow"
+                | "tank_button_glow"
+                | "aircraft_button_glow"
+                | "naval_button_glow"
+                | "naval_repair_button_glow"
+                | "tutorial_glow"
+                | "tutorial_glow_2"
+        ),
+        "countrytechnologyview" | "countrytechtreeview" => {
+            name == "facilities" || name.starts_with("highlight_")
         }
         _ => false,
     }
@@ -227,6 +269,17 @@ pub fn text_override(
             )),
             _ => None,
         },
+        "countryarmyview" => match name {
+            "army_title" => {
+                let (key, fallback) = match state.army_tab {
+                    1 => ("ARMY_NAVY_LABEL", "Navy"),
+                    2 => ("ARMY_AIR_LABEL", "Air"),
+                    _ => ("ARMY_ARMY_LABEL", "Army"),
+                };
+                Some(loc.get(key).unwrap_or(fallback).to_string())
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -235,6 +288,10 @@ pub fn text_override(
 pub fn frame_override(window: &str, name: &str, state: &UiViewState) -> Option<u32> {
     match window {
         "topbar" => {
+            if name == "threat_button" {
+                let pct = state.world_tension.clamp(0.0, 100.0);
+                return Some(((pct / 100.0) * 9.0).floor() as u32);
+            }
             let suffix = name.strip_prefix("button_speedstep")?;
             let step: u8 = suffix.parse().ok()?;
             if (1..=5).contains(&step) {
@@ -247,6 +304,13 @@ pub fn frame_override(window: &str, name: &str, state: &UiViewState) -> Option<u
                 None
             }
         }
+        "MapmodesInterface_Ingame" => match name {
+            "mapmode_button_1" | "mapmode_button_1_s" => Some(0),
+            "mapmode_button_2" | "mapmode_button_2_s" => Some(1),
+            "mapmode_button_3" | "mapmode_button_3_s" => Some(2),
+            _ => None,
+        },
+        "countryarmyview" if name == "army_overview_top" => Some(u32::from(state.army_tab.min(2))),
         "countrypoliticsview" if name == "pol_faction_icon" => {
             match state.ruling_ideology.as_str() {
                 "democratic" => Some(0),
@@ -262,11 +326,252 @@ pub fn frame_override(window: &str, name: &str, state: &UiViewState) -> Option<u
 
 /// Return a normalized `[0.0, 1.0]` fill ratio override for progress-bar widgets.
 pub fn fill_override(window: &str, name: &str, state: &UiViewState) -> Option<f32> {
-    if window == "topbar" && name == "fuel_ratio_bar" {
-        Some(state.fuel_ratio.clamp(0.0, 1.0))
+    if window == "topbar" {
+        match name {
+            "fuel_ratio_bar" => Some(state.fuel_ratio.clamp(0.0, 1.0)),
+            "supply_ratio_bar" => Some(1.0),
+            "industrial_ratio_bar" => Some(
+                if state.civ_factories + state.mil_factories + state.dockyards > 0 {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            "convoys_ratio_bar" => Some(if state.convoys > 0 { 1.0 } else { 0.0 }),
+            _ => None,
+        }
     } else {
         None
     }
+}
+
+/// Build live [`GuiBindings`] for the shipped `countrystateview` `.gui` window,
+/// binding state header fields and stamping real `state_building_entry` and
+/// `state_shared_slot_building_entry` templates.
+#[allow(dead_code)]
+pub fn build_state_view_bindings(state: &UiViewState) -> GuiBindings {
+    let mut b = GuiBindings::default();
+    b.hidden.insert("resistance_container".into());
+    b.hidden.insert("custom_icon_container".into());
+
+    if !state.selected_state_name.is_empty() {
+        b.texts
+            .insert("state_name".into(), state.selected_state_name.clone());
+    }
+    if !state.selected_state_owner.is_empty() {
+        b.texts
+            .insert("owner".into(), state.selected_state_owner.clone());
+    }
+    b.texts.insert(
+        "manpower".into(),
+        format_manpower(state.selected_state_manpower),
+    );
+    b.texts
+        .insert("victory_points".into(), state.selected_state_vp.to_string());
+
+    let used_shared = u16::from(state.selected_state_civ) + u16::from(state.selected_state_mil);
+    b.texts.insert(
+        "shared_slot_count".into(),
+        format!("{used_shared}/{}", state.selected_state_infra),
+    );
+
+    // 0-based `GFX_buildings_strip` frames verified from `common/buildings/00_buildings.txt`
+    // (`icon_frame - 1`): industrial_complex=0, arms_factory=1, infrastructure=2, dockyard=3.
+    let state_buildings: [(&str, &str, u32, u8); 4] = [
+        ("infrastructure", "Infrastructure", 2, state.selected_state_infra),
+        ("industrial_complex", "Civilian Factory", 0, state.selected_state_civ),
+        ("arms_factory", "Military Factory", 1, state.selected_state_mil),
+        ("dockyard", "Naval Dockyard", 3, 0),
+    ];
+
+    let mut building_entries = Vec::with_capacity(state_buildings.len());
+    for (id, label, frame, level) in state_buildings {
+        let mut eb = GuiBindings::default();
+        eb.texts.insert("level".into(), level.to_string());
+        eb.frames.insert("building_picture".into(), frame);
+        eb.hidden.insert("damage_bar".into());
+        eb.click_ids
+            .insert("building_picture".into(), format!("state_building:{id}"));
+        eb.tooltips.insert(
+            "building_picture".into(),
+            (label.to_string(), vec![format!("Level: {level}")]),
+        );
+        building_entries.push(GridEntrySpec {
+            template: "state_building_entry".into(),
+            pos_override: None,
+            bindings: eb,
+        });
+    }
+    b.grid_items
+        .insert("state_building_entries".into(), building_entries);
+
+    // Stamp real `state_shared_slot_building_entry` tiles inside the 5×5 shared slot grid.
+    const MAX_SHARED_SLOTS: usize = 25;
+    let mut shared_entries = Vec::new();
+    for i in 0..usize::from(state.selected_state_civ) {
+        if shared_entries.len() >= MAX_SHARED_SLOTS {
+            break;
+        }
+        shared_entries.push(make_shared_slot_entry(
+            "industrial_complex",
+            "Civilian Factory",
+            0,
+            i,
+        ));
+    }
+    for i in 0..usize::from(state.selected_state_mil) {
+        if shared_entries.len() >= MAX_SHARED_SLOTS {
+            break;
+        }
+        shared_entries.push(make_shared_slot_entry(
+            "arms_factory",
+            "Military Factory",
+            1,
+            i,
+        ));
+    }
+    if !shared_entries.is_empty() {
+        b.grid_items
+            .insert("state_shared_slot_building_entries".into(), shared_entries);
+    }
+
+    b
+}
+
+fn make_shared_slot_entry(id: &str, label: &str, frame: u32, idx: usize) -> GridEntrySpec {
+    let mut eb = GuiBindings::default();
+    eb.frames.insert("building_picture".into(), frame);
+    eb.hidden.insert("building_status_overlay".into());
+    eb.hidden.insert("remove".into());
+    eb.hidden.insert("damage_bar".into());
+    eb.click_ids.insert(
+        "building_picture".into(),
+        format!("state_shared_slot:{id}:{idx}"),
+    );
+    eb.tooltips.insert(
+        "building_picture".into(),
+        (label.to_string(), vec!["Shared building slot".into()]),
+    );
+    GridEntrySpec {
+        template: "state_shared_slot_building_entry".into(),
+        pos_override: None,
+        bindings: eb,
+    }
+}
+
+/// Build live [`GuiBindings`] for `countrydiplomacyview`, hiding the overlapping
+/// detail panels by default and populating `countries_grid` with real
+/// `diplomacy_country_list_country_entry` templates (flags, localized names, ideology).
+#[allow(dead_code)]
+pub fn build_diplomacy_bindings(world: &World, loc: &LocDb, player_tag: &str) -> GuiBindings {
+    let mut b = GuiBindings::default();
+    b.hidden.insert("country_info".into());
+    b.hidden.insert("intel_ledger_container".into());
+
+    let player_ideol = world
+        .countries
+        .get(player_tag)
+        .map(country_ideology)
+        .unwrap_or("neutrality");
+    if !player_tag.is_empty() {
+        b.flags.insert(
+            "opinion_flag1".into(),
+            (player_tag.to_string(), player_ideol.to_string()),
+        );
+        b.flags.insert(
+            "opinion_flag2".into(),
+            (player_tag.to_string(), player_ideol.to_string()),
+        );
+    }
+
+    let owned_tags: HashSet<&str> = world
+        .states
+        .values()
+        .filter_map(|s| s.owner.as_deref())
+        .collect();
+
+    let mut rows: Vec<(String, String, String, String)> = Vec::new();
+    for (tag, country) in &world.countries {
+        if tag == player_tag {
+            continue;
+        }
+        if !owned_tags.is_empty() && !owned_tags.contains(tag.as_str()) {
+            continue;
+        }
+        let ideology = country_ideology(country);
+        let display_name = localized_country_name(loc, tag, ideology, &country.name);
+        let ideology_label = localized_ideology(loc, ideology);
+        rows.push((display_name, tag.clone(), ideology.to_string(), ideology_label));
+    }
+    rows.sort_by(|a, b| {
+        a.0.to_ascii_lowercase()
+            .cmp(&b.0.to_ascii_lowercase())
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    let entries: Vec<GridEntrySpec> = rows
+        .into_iter()
+        .map(|(display_name, tag, ideology, ideology_label)| {
+            let mut eb = GuiBindings::default();
+            eb.flags
+                .insert("diplolist_country_flag".into(), (tag.clone(), ideology));
+            eb.texts.insert("name".into(), display_name.clone());
+            eb.texts.insert("our_opinion".into(), "0".into());
+            eb.texts.insert("their_opinion".into(), "0".into());
+            eb.click_ids
+                .insert("Background".into(), format!("diplo_country:{tag}"));
+            eb.tooltips.insert(
+                "Background".into(),
+                (
+                    display_name,
+                    vec![format!("Tag: {tag}"), format!("Ideology: {ideology_label}")],
+                ),
+            );
+            GridEntrySpec {
+                template: "diplomacy_country_list_country_entry".into(),
+                pos_override: None,
+                bindings: eb,
+            }
+        })
+        .collect();
+
+    b.grid_items.insert("countries_grid".into(), entries);
+    b
+}
+
+fn country_ideology(country: &Country) -> &str {
+    country
+        .state
+        .as_ref()
+        .and_then(|s| s.politics.as_ref())
+        .map(|p| p.ruling_party.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("neutrality")
+}
+
+fn localized_country_name(loc: &LocDb, tag: &str, ideology: &str, fallback_name: &str) -> String {
+    if !ideology.is_empty() {
+        let key = format!("{tag}_{ideology}");
+        if let Some(s) = loc.get(&key) {
+            return s.to_string();
+        }
+    }
+    if let Some(s) = loc.get(tag) {
+        return s.to_string();
+    }
+    if !fallback_name.is_empty() {
+        return fallback_name.to_string();
+    }
+    tag.to_string()
+}
+
+fn localized_ideology(loc: &LocDb, ideology: &str) -> String {
+    if ideology.is_empty() {
+        return "Non-Aligned".to_string();
+    }
+    loc.get(ideology)
+        .map(str::to_string)
+        .unwrap_or_else(|| capitalize_first(ideology))
 }
 
 /// Normalize a `.gfx` relative texture path against `game_dir`, falling back between
@@ -808,5 +1113,286 @@ mod tests {
         assert_eq!(normalize_tex_path(&base, "///"), None);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_army_view_headers_and_units_toggle() {
+        let mut st = UiViewState::default();
+
+        // Tab 0: Army
+        st.army_tab = 0;
+        assert!(!is_widget_hidden("countryarmyview", "army_header", &st));
+        assert!(!is_widget_hidden("countryarmyview", "army_units", &st));
+        assert!(is_widget_hidden("countryarmyview", "navy_header", &st));
+        assert!(is_widget_hidden("countryarmyview", "navy_units", &st));
+        assert!(is_widget_hidden("countryarmyview", "air_header", &st));
+        assert!(is_widget_hidden("countryarmyview", "air_units", &st));
+        assert_eq!(frame_override("countryarmyview", "army_overview_top", &st), Some(0));
+
+        // Tab 1: Navy
+        st.army_tab = 1;
+        assert!(is_widget_hidden("countryarmyview", "army_header", &st));
+        assert!(is_widget_hidden("countryarmyview", "army_units", &st));
+        assert!(!is_widget_hidden("countryarmyview", "navy_header", &st));
+        assert!(!is_widget_hidden("countryarmyview", "navy_units", &st));
+        assert!(is_widget_hidden("countryarmyview", "air_header", &st));
+        assert!(is_widget_hidden("countryarmyview", "air_units", &st));
+        assert_eq!(frame_override("countryarmyview", "army_overview_top", &st), Some(1));
+
+        // Tab 2: Air
+        st.army_tab = 2;
+        assert!(is_widget_hidden("countryarmyview", "army_header", &st));
+        assert!(is_widget_hidden("countryarmyview", "army_units", &st));
+        assert!(is_widget_hidden("countryarmyview", "navy_header", &st));
+        assert!(is_widget_hidden("countryarmyview", "navy_units", &st));
+        assert!(!is_widget_hidden("countryarmyview", "air_header", &st));
+        assert!(!is_widget_hidden("countryarmyview", "air_units", &st));
+        assert_eq!(frame_override("countryarmyview", "army_overview_top", &st), Some(2));
+    }
+
+    #[test]
+    fn test_mapmodes_no_overlap_and_frames() {
+        let mut st = UiViewState::default();
+        for mode in 0..3 {
+            st.map_mode = mode;
+            for btn in 0..3 {
+                let desel = format!("mapmode_button_{}", btn + 1);
+                let sel = format!("mapmode_button_{}_s", btn + 1);
+                // Selected and deselected variants are strictly mutually exclusive.
+                assert_ne!(
+                    is_widget_hidden("MapmodesInterface_Ingame", &desel, &st),
+                    is_widget_hidden("MapmodesInterface_Ingame", &sel, &st),
+                );
+                assert_eq!(
+                    is_widget_hidden("MapmodesInterface_Ingame", &sel, &st),
+                    btn != mode
+                );
+                assert_eq!(frame_override("MapmodesInterface_Ingame", &desel, &st), Some(btn));
+                assert_eq!(frame_override("MapmodesInterface_Ingame", &sel, &st), Some(btn));
+            }
+        }
+        for w in [
+            "4_button_mapmode",
+            "mapmode_button_4",
+            "mapmode_button_4_bg",
+            "mapmode_button_4_s",
+            "mapmode_button_4_s_bg",
+            "mapmode_button_12",
+            "mapmode_button_5_s",
+            "mapmode_button_5_s_bg",
+            "tutorial_highlight_default_mapmode",
+            "logistics_tutorial_glow_1",
+            "logistics_tutorial_glow_2",
+            "logistics_tutorial_glow",
+            "mapmode_day_night_toggle_bg",
+            "mapmode_player_counters_toggle_bg",
+            "mapmode_button_counters_color_mode_bg",
+            "mapmode_button_allied_plans_bg",
+            "mapmode_button_fog_bg",
+            "mapmode_button_radar_bg",
+            "new_message",
+            "new_friend",
+        ] {
+            assert!(
+                is_widget_hidden("MapmodesInterface_Ingame", w, &st),
+                "expected MapmodesInterface_Ingame/{w} hidden"
+            );
+        }
+    }
+
+    #[test]
+    fn test_toolbar_windows_default_visibility() {
+        let st = UiViewState::default();
+
+        // topbar alert badges, glows, faction_icon when factionless
+        assert!(is_widget_hidden("topbar", "faction_icon", &st));
+        assert!(is_widget_hidden("topbar", "decisionview_amount_timeout_bg", &st));
+        assert!(is_widget_hidden("topbar", "intelview_ops_available_items", &st));
+        assert!(is_widget_hidden("topbar", "prototype_rewards_aquired", &st));
+        assert!(is_widget_hidden("topbar", "non_delivering_contracts", &st));
+        assert!(is_widget_hidden("topbar", "delivering_contracts", &st));
+
+        // countrydiplomacyview
+        assert!(is_widget_hidden("countrydiplomacyview", "country_info", &st));
+        assert!(is_widget_hidden("countrydiplomacyview", "intel_ledger_container", &st));
+        assert!(!is_widget_hidden("countrydiplomacyview", "country_list", &st));
+
+        // countryfactionview
+        assert!(!is_widget_hidden("countryfactionview", "goals_section", &st));
+        for w in [
+            "rules_section",
+            "research_section",
+            "army_section",
+            "intelligence_section",
+            "tab_section_view_full_overlay_container",
+            "opacity_window",
+        ] {
+            assert!(is_widget_hidden("countryfactionview", w, &st));
+        }
+
+        // countryintelligenceagencyview
+        for w in ["agency_crypto", "name_logo", "no_operations_container"] {
+            assert!(is_widget_hidden("countryintelligenceagencyview", w, &st));
+        }
+        assert!(!is_widget_hidden("countryintelligenceagencyview", "before_creation_panel", &st));
+        assert!(!is_widget_hidden("countryintelligenceagencyview", "agency_operations", &st));
+
+        // countrylogisticsview
+        assert!(is_widget_hidden("countrylogisticsview", "viewing_flag", &st));
+        assert!(is_widget_hidden("countrylogisticsview", "viewing_flag_border", &st));
+
+        // countryofficercorpview
+        assert!(is_widget_hidden("countryofficercorpview", "prefered_tactics", &st));
+
+        // countrystateview
+        assert!(is_widget_hidden("countrystateview", "resistance_container", &st));
+        assert!(is_widget_hidden("countrystateview", "custom_icon_container", &st));
+
+        // countryconstructionsview
+        assert!(is_widget_hidden("countryconstructionsview", "tutorial_glow", &st));
+        assert!(is_widget_hidden("countryconstructionsview", "temp", &st));
+
+        // countryproductionlineview
+        for w in [
+            "infantry_button_glow",
+            "tank_button_glow",
+            "aircraft_button_glow",
+            "naval_button_glow",
+            "naval_repair_button_glow",
+            "tutorial_glow",
+            "tutorial_glow_2",
+        ] {
+            assert!(is_widget_hidden("countryproductionlineview", w, &st));
+        }
+
+        // countrytechnologyview
+        assert!(is_widget_hidden("countrytechnologyview", "facilities", &st));
+        assert!(is_widget_hidden("countrytechnologyview", "highlight_infantry_1", &st));
+        assert!(!is_widget_hidden("countrytechnologyview", "research_slots", &st));
+    }
+
+    #[test]
+    fn test_build_state_view_bindings() {
+        let st = UiViewState {
+            selected_state_name: "Brandenburg".into(),
+            selected_state_owner: "German Reich".into(),
+            selected_state_manpower: 4_250_000,
+            selected_state_vp: 50,
+            selected_state_infra: 5,
+            selected_state_civ: 4,
+            selected_state_mil: 3,
+            ..Default::default()
+        };
+
+        let b = build_state_view_bindings(&st);
+        assert!(b.hidden.contains("resistance_container"));
+        assert!(b.hidden.contains("custom_icon_container"));
+        assert_eq!(b.texts.get("state_name").map(String::as_str), Some("Brandenburg"));
+        assert_eq!(b.texts.get("owner").map(String::as_str), Some("German Reich"));
+        assert_eq!(b.texts.get("manpower").map(String::as_str), Some("4.25M"));
+        assert_eq!(b.texts.get("victory_points").map(String::as_str), Some("50"));
+        assert_eq!(b.texts.get("shared_slot_count").map(String::as_str), Some("7/5"));
+
+        let buildings = b
+            .grid_items
+            .get("state_building_entries")
+            .expect("state_building_entries");
+        assert_eq!(buildings.len(), 4);
+        assert!(buildings.iter().all(|e| e.template == "state_building_entry"));
+        assert_eq!(buildings[0].bindings.frames.get("building_picture"), Some(&2)); // infra
+        assert_eq!(buildings[0].bindings.texts.get("level").map(String::as_str), Some("5"));
+        assert_eq!(buildings[1].bindings.frames.get("building_picture"), Some(&0)); // civ
+        assert_eq!(buildings[1].bindings.texts.get("level").map(String::as_str), Some("4"));
+        assert_eq!(buildings[2].bindings.frames.get("building_picture"), Some(&1)); // mil
+        assert_eq!(buildings[2].bindings.texts.get("level").map(String::as_str), Some("3"));
+        assert_eq!(buildings[3].bindings.frames.get("building_picture"), Some(&3)); // dockyard
+        assert_eq!(buildings[3].bindings.texts.get("level").map(String::as_str), Some("0"));
+        assert!(buildings.iter().all(|e| e.bindings.hidden.contains("damage_bar")));
+
+        let shared = b
+            .grid_items
+            .get("state_shared_slot_building_entries")
+            .expect("state_shared_slot_building_entries");
+        assert_eq!(shared.len(), 7);
+        assert!(shared
+            .iter()
+            .all(|e| e.template == "state_shared_slot_building_entry"));
+        assert_eq!(
+            shared
+                .iter()
+                .filter(|e| e.bindings.frames.get("building_picture") == Some(&0))
+                .count(),
+            4
+        );
+        assert_eq!(
+            shared
+                .iter()
+                .filter(|e| e.bindings.frames.get("building_picture") == Some(&1))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn test_build_diplomacy_bindings() {
+        use cw_world::{CountryState, PoliticsState, State};
+
+        let mut world = World::default();
+        let make_country = |tag: &str, name: &str, party: &str| Country {
+            tag: tag.into(),
+            name: name.into(),
+            state: Some(CountryState {
+                politics: Some(PoliticsState {
+                    ruling_party: party.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        world.countries.insert("GER".into(), make_country("GER", "Germany", "fascism"));
+        world.countries.insert("ENG".into(), make_country("ENG", "United Kingdom", "democratic"));
+        world.countries.insert("SOV".into(), make_country("SOV", "Soviet Union", "communism"));
+        world.countries.insert("SCO".into(), make_country("SCO", "Scotland", "democratic"));
+
+        // Only GER, ENG, SOV own states on the map (SCO is an unowned releasable).
+        world.states.insert(64, State { id: 64, owner: Some("GER".into()), ..Default::default() });
+        world.states.insert(126, State { id: 126, owner: Some("ENG".into()), ..Default::default() });
+        world.states.insert(219, State { id: 219, owner: Some("SOV".into()), ..Default::default() });
+
+        let mut loc = LocDb::default();
+        loc.entries.insert("ENG_democratic".into(), "United Kingdom".into());
+        loc.entries.insert("SOV_communism".into(), "Soviet Union".into());
+        loc.entries.insert("democratic".into(), "Democratic".into());
+        loc.entries.insert("communism".into(), "Communist".into());
+
+        let b = build_diplomacy_bindings(&world, &loc, "GER");
+        assert!(b.hidden.contains("country_info"));
+        assert!(b.hidden.contains("intel_ledger_container"));
+        assert_eq!(
+            b.flags.get("opinion_flag1"),
+            Some(&("GER".to_string(), "fascism".to_string()))
+        );
+
+        let entries = b.grid_items.get("countries_grid").expect("countries_grid");
+        // Excludes player (GER) and unowned releasable (SCO); sorted alphabetically: SOV, ENG.
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].template, "diplomacy_country_list_country_entry");
+        assert_eq!(entries[0].bindings.texts.get("name").map(String::as_str), Some("Soviet Union"));
+        assert_eq!(
+            entries[0].bindings.flags.get("diplolist_country_flag"),
+            Some(&("SOV".to_string(), "communism".to_string()))
+        );
+        assert_eq!(entries[0].bindings.texts.get("our_opinion").map(String::as_str), Some("0"));
+        assert_eq!(
+            entries[0].bindings.click_ids.get("Background").map(String::as_str),
+            Some("diplo_country:SOV")
+        );
+
+        assert_eq!(entries[1].bindings.texts.get("name").map(String::as_str), Some("United Kingdom"));
+        assert_eq!(
+            entries[1].bindings.flags.get("diplolist_country_flag"),
+            Some(&("ENG".to_string(), "democratic".to_string()))
+        );
     }
 }
