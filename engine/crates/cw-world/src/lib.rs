@@ -45,6 +45,9 @@ pub mod supply;
 pub mod fronts;
 pub mod air;
 pub mod naval;
+pub mod trade;
+pub mod occupation;
+pub mod peace;
 
 pub use commands::{PendingEvent, PendingEventOption, PlayerCommand, TickOutcome};
 pub use tick::{HistoryRunner, HistoryRunnerState};
