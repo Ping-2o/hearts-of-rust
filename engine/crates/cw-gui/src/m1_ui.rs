@@ -1,7 +1,15 @@
 //! Milestone 1 interactive panel dispatch, screen assembly, wheel routing, and
 //! live hover tooltips for `cw-gui`.
 
+use crate::m2_ui;
 use crate::mapview::MapView;
+use crate::panel_combat::build_combat_inspector_screen;
+use crate::panel_deployment::{
+    build_deployment_screen, handle_deployment_click, DeploymentAction, DeploymentPanelState,
+};
+use crate::panel_diplomacy::{
+    build_diplomacy_screen, handle_diplomacy_click, DiplomacyAction, DiplomacyPanelState,
+};
 use crate::panel_economy::{
     build_construction_screen, build_production_screen, handle_construction_click,
     handle_production_click, ConstructionAction, ConstructionPanelState, ProductionAction,
@@ -20,13 +28,14 @@ use crate::panel_tech::{
     build_tech_screen, handle_tech_click, tech_tooltip_lines, TechPanelAction, TechPanelState,
 };
 use crate::screens::{Screen, TextureSink, Ui, UiViewState};
-use crate::ui_bind::{build_diplomacy_bindings, build_state_view_bindings, format_manpower};
+use crate::ui_bind::{build_state_view_bindings, format_manpower};
 use crate::ui_widgets::TooltipContent;
 use cw_world::decisions_rt::DecisionView;
 use cw_world::economy::compute_country_economy;
+use cw_world::recruit::RecruitmentQueue;
 use cw_world::{GameDate, PendingEvent, PlayerCommand};
 
-/// Mutable bundle of Milestone 1 panel states passed to panel builders & handlers.
+/// Mutable bundle of Milestone 1 & 2 panel states passed to panel builders & handlers.
 pub struct PanelStates<'a> {
     pub focus: &'a mut FocusPanelState,
     pub tech: &'a mut TechPanelState,
@@ -34,6 +43,9 @@ pub struct PanelStates<'a> {
     pub constr: &'a mut ConstructionPanelState,
     pub pol: &'a mut PoliticsPanelState,
     pub dec: &'a mut DecisionsPanelState,
+    pub deploy: &'a mut DeploymentPanelState,
+    pub diplo: &'a mut DiplomacyPanelState,
+    pub selected_battle: Option<u32>,
 }
 
 /// Result of handling a click inside an active interactive panel.
@@ -109,9 +121,38 @@ pub fn build_panel_screen(
             let bindings = build_state_view_bindings(state);
             Screen::load_with_bindings(ui, name, vp, state, &bindings, sink)
         }
-        "countrydiplomacyview" => {
-            let bindings = build_diplomacy_bindings(&view.world, &ui.loc, tag);
-            Screen::load_with_bindings(ui, name, vp, state, &bindings, sink)
+        "countrydiplomacyview" => Ok(build_diplomacy_screen(
+            ui,
+            &view.world,
+            &view.war.diplo,
+            tag,
+            state,
+            panels.diplo,
+            vp,
+            sink,
+        )),
+        "countrydeploymentview" => {
+            let empty_q = RecruitmentQueue::new();
+            let q = view.war.queues.get(tag).unwrap_or(&empty_q);
+            Ok(build_deployment_screen(
+                ui,
+                &view.world,
+                tag,
+                q,
+                panels.deploy,
+                vp,
+                sink,
+            ))
+        }
+        "landcombatview" => {
+            let bid = panels
+                .selected_battle
+                .or_else(|| view.war.combat.battles.first().map(|b| b.id));
+            if let Some(data) = bid.and_then(|id| m2_ui::build_combat_inspector_data(view, ui, id)) {
+                Ok(build_combat_inspector_screen(ui, &data, vp, sink))
+            } else {
+                Screen::load(ui, name, vp, state, sink)
+            }
         }
         "focus_tree" => Ok(build_focus_screen(ui, &view.world, tag, panels.focus, vp_size, sink)),
         "countrytechnologyview" => {
@@ -246,6 +287,29 @@ pub fn handle_active_panel_click(
             DecisionsAction::Close => PanelClickOutcome::ClosePanel,
             DecisionsAction::None => PanelClickOutcome::Unhandled,
         },
+        "countrydeploymentview" => match handle_deployment_click(widget_name, panels.deploy) {
+            DeploymentAction::Close => PanelClickOutcome::ClosePanel,
+            DeploymentAction::None => PanelClickOutcome::Unhandled,
+            act => {
+                m2_ui::apply_deployment_action(act, view, &tag);
+                PanelClickOutcome::Rebuild { rebuild_topbar: true }
+            }
+        },
+        "countrydiplomacyview" => match handle_diplomacy_click(widget_name, panels.diplo) {
+            DiplomacyAction::Close => PanelClickOutcome::ClosePanel,
+            DiplomacyAction::None => PanelClickOutcome::Unhandled,
+            act => {
+                m2_ui::apply_diplomacy_action(act, view, &tag);
+                PanelClickOutcome::Rebuild { rebuild_topbar: true }
+            }
+        },
+        "landcombatview" => {
+            if widget_name.to_ascii_lowercase().contains("close") {
+                PanelClickOutcome::ClosePanel
+            } else {
+                PanelClickOutcome::Unhandled
+            }
+        }
         _ => PanelClickOutcome::Unhandled,
     }
 }
@@ -286,6 +350,14 @@ pub fn handle_panel_wheel(
         }
         "countrydecisionview" => {
             panels.dec.scroll_y = (panels.dec.scroll_y + scroll_px).max(0.0);
+            true
+        }
+        "countrydeploymentview" => {
+            panels.deploy.scroll_y = (panels.deploy.scroll_y + scroll_px).max(0.0);
+            true
+        }
+        "countrydiplomacyview" => {
+            panels.diplo.scroll_y = (panels.diplo.scroll_y + scroll_px).max(0.0);
             true
         }
         _ => false,

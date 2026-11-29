@@ -40,6 +40,7 @@ pub mod units;
 pub mod recruit;
 pub mod diplomacy;
 pub mod war_ai;
+pub mod war_loop;
 
 pub use commands::{PendingEvent, PendingEventOption, PlayerCommand, TickOutcome};
 pub use tick::{HistoryRunner, HistoryRunnerState};

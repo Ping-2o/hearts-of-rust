@@ -14,6 +14,7 @@ winit = "0.30"
 pollster = "0.3"
 bytemuck = { version = "1", features = ["derive"] }
 cw-map = { path = "../cw-map" }
+cw-combat = { path = "../cw-combat" }
 cw-world = { path = "../cw-world" }
 cw-ui = { path = "../cw-ui" }
 cw-parser = { path = "../cw-parser" }

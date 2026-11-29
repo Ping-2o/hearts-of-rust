@@ -470,6 +470,7 @@ fn make_shared_slot_entry(id: &str, label: &str, frame: u32, idx: usize) -> Grid
 /// Build live [`GuiBindings`] for `countrydiplomacyview`, hiding the overlapping
 /// detail panels by default and populating `countries_grid` with real
 /// `diplomacy_country_list_country_entry` templates (flags, localized names, ideology).
+#[allow(dead_code)]
 pub fn build_diplomacy_bindings(world: &World, loc: &LocDb, player_tag: &str) -> GuiBindings {
     let mut b = GuiBindings::default();
     b.hidden.insert("country_info".into());
@@ -546,6 +547,7 @@ pub fn build_diplomacy_bindings(world: &World, loc: &LocDb, player_tag: &str) ->
     b
 }
 
+#[allow(dead_code)]
 fn country_ideology(country: &Country) -> &str {
     country
         .state
@@ -556,6 +558,7 @@ fn country_ideology(country: &Country) -> &str {
         .unwrap_or("neutrality")
 }
 
+#[allow(dead_code)]
 fn localized_country_name(loc: &LocDb, tag: &str, ideology: &str, fallback_name: &str) -> String {
     if !ideology.is_empty() {
         let key = format!("{tag}_{ideology}");
@@ -572,6 +575,7 @@ fn localized_country_name(loc: &LocDb, tag: &str, ideology: &str, fallback_name:
     tag.to_string()
 }
 
+#[allow(dead_code)]
 fn localized_ideology(loc: &LocDb, ideology: &str) -> String {
     if ideology.is_empty() {
         return "Non-Aligned".to_string();

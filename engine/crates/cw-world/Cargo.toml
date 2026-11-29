@@ -8,7 +8,9 @@ description = "Clausewitz world state (M2): country tags, history states, provin
 cw-script = { path = "../cw-script" }
 
 [dependencies]
+cw-combat = { path = "../cw-combat" }
 cw-db = { path = "../cw-db" }
+cw-map = { path = "../cw-map" }
 cw-modifier = { path = "../cw-modifier" }
 cw-parser = { path = "../cw-parser" }
 cw-script = { path = "../cw-script" }

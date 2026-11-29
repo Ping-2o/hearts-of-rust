@@ -3,13 +3,14 @@
 //! tag colors), province lookup, live country/state metrics for the
 //! UI layer, and the headless day tick.
 
-use cw_map::{Bmp, ProvinceDef, ProvinceDefs, ProvinceType};
+use cw_map::{Adjacencies, Adjacency, Bmp, EdgeKind, PathCostConfig, ProvinceDef, ProvinceDefs, ProvinceType};
 use cw_parser::Format;
+use cw_world::war_loop::WarRuntime;
 use cw_world::{
     ExecConfig, GameDate, HistoryRunnerState, OobKind, PendingEvent, PlayerCommand, ProvinceKind,
     SimDbs, TickOutcome, World,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 pub const SEA: [u8; 3] = [43, 79, 124];
@@ -109,6 +110,8 @@ pub struct MapView {
     /// Persistent simulation runner (lazily initialized via [`MapView::ensure_runner`]
     /// so history docs and runtime DBs are loaded once per campaign, never per tick).
     runner: Option<HistoryRunnerState>,
+    /// Unified Milestone 2 live war runtime (units, combat, diplomacy, recruitment, war AI).
+    pub war: WarRuntime,
     pub last_report: String,
 }
 
@@ -345,6 +348,15 @@ impl MapView {
             })
             .collect();
 
+        let adj = build_adjacency_from_pid_buf(
+            &pid_buf,
+            w,
+            h,
+            &defs,
+            &game_dir.join("map/adjacencies.csv"),
+        );
+        let war = WarRuntime::init(&world, adj, centroids.clone());
+
         let player_tag = if world.countries.contains_key("GER") {
             "GER".to_string()
         } else {
@@ -377,6 +389,7 @@ impl MapView {
             hour: 0,
             setup_done: false,
             runner: None,
+            war,
             last_report: String::new(),
         })
     }
@@ -400,7 +413,11 @@ impl MapView {
         }
         self.world
             .execute_start_state(&ExecConfig::default())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let adj = std::mem::take(&mut self.war.adj);
+        let centroids = std::mem::take(&mut self.war.centroids);
+        self.war = WarRuntime::init(&self.world, adj, centroids);
+        Ok(())
     }
 
     /// Active player country tag (default `"GER"`).
@@ -770,6 +787,9 @@ impl MapView {
             self.date = r.date;
             self.hour = r.hour;
         }
+        let ptag = self.player_tag.clone();
+        self.war
+            .step_hour(&mut self.world, Some(&ptag), outcome.day_changed);
         if outcome.day_changed {
             self.last_report = format!(
                 "{:04}.{:02}.{:02} {:02}:00 (events: {})",
@@ -885,6 +905,34 @@ impl MapView {
         }
     }
 
+    /// Refresh `province_owner` and `owner_idx_lut` from live `war.units.province_controllers`
+    /// whenever `war.map_dirty` is set. Returns `true` if the GPU LUT should be re-uploaded.
+    pub fn refresh_owner_lut_from_war(&mut self) -> bool {
+        if !self.war.map_dirty {
+            return false;
+        }
+        self.war.map_dirty = false;
+        self.province_owner = self.war.units.province_controllers.clone();
+        let mut owner_index: HashMap<String, u32> = HashMap::new();
+        self.owner_tags.clear();
+        self.owner_idx_lut.fill(0);
+        for (&pid, owner) in &self.province_owner {
+            let idx = match owner_index.get(owner) {
+                Some(&i) => i,
+                None => {
+                    self.owner_tags.push(owner.clone());
+                    let i = self.owner_tags.len() as u32;
+                    owner_index.insert(owner.clone(), i);
+                    i
+                }
+            };
+            if (pid as usize) < self.owner_idx_lut.len() {
+                self.owner_idx_lut[pid as usize] = idx;
+            }
+        }
+        true
+    }
+
     pub fn tick_days(&mut self, days: i64) {
         if let Err(e) = self.ensure_runner() {
             self.last_report = format!("runner init failed: {e}");
@@ -899,8 +947,100 @@ impl MapView {
             self.date = r.date;
             self.hour = r.hour;
         }
+        if days > 0 {
+            let ptag = self.player_tag.clone();
+            for _ in 0..days {
+                for h in 0..24 {
+                    self.war.step_hour(&mut self.world, Some(&ptag), h == 23);
+                }
+            }
+        }
         self.last_report = format!("{ticked_days} days ticked, {fired} blocks fired");
     }
+}
+
+/// Fast adjacency builder directly from the already-scanned `pid_buf`, `defs`,
+/// and `map/adjacencies.csv` (avoids re-scanning `provinces.bmp`).
+fn build_adjacency_from_pid_buf(
+    pid_buf: &[u32],
+    w: u32,
+    h: u32,
+    defs: &ProvinceDefs,
+    adj_csv: &Path,
+) -> Adjacency {
+    let mut adj = Adjacency::new();
+    for (&id, def) in &defs.provinces {
+        if id == 0 {
+            continue;
+        }
+        adj.set_province_kind(id, def.kind);
+        adj.set_terrain_cost(id, PathCostConfig::terrain_movement_cost(&def.terrain));
+    }
+
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut edges: HashSet<(u32, u32)> = HashSet::with_capacity(defs.provinces.len() * 4);
+    for y in 0..hu {
+        let row = y * wu;
+        for x in 0..wu {
+            let p = pid_buf[row + x];
+            if p == 0 {
+                continue;
+            }
+            if x + 1 < wu {
+                let r = pid_buf[row + x + 1];
+                if r != 0 && r != p {
+                    edges.insert((p.min(r), p.max(r)));
+                } else if r == 0 && x + 2 < wu {
+                    let r2 = pid_buf[row + x + 2];
+                    if r2 != 0 && r2 != p {
+                        edges.insert((p.min(r2), p.max(r2)));
+                    }
+                }
+            }
+            if y + 1 < hu {
+                let d = pid_buf[row + wu + x];
+                if d != 0 && d != p {
+                    edges.insert((p.min(d), p.max(d)));
+                } else if d == 0 && y + 2 < hu {
+                    let d2 = pid_buf[row + wu * 2 + x];
+                    if d2 != 0 && d2 != p {
+                        edges.insert((p.min(d2), p.max(d2)));
+                    }
+                }
+            }
+        }
+    }
+    for (a, b) in edges {
+        adj.add_edge(a, b, EdgeKind::Land);
+    }
+
+    if let Ok(manual) = Adjacencies::load(adj_csv) {
+        for row in &manual.rows {
+            if row.from == 0 || row.to == 0 {
+                continue;
+            }
+            if row.typ.eq_ignore_ascii_case("impassable") {
+                adj.set_impassable(row.from, row.to);
+            } else if row.typ.eq_ignore_ascii_case("sea") {
+                let is_canal = row
+                    .rule
+                    .as_deref()
+                    .map(|r| r.to_ascii_uppercase().contains("CANAL"))
+                    .unwrap_or(false);
+                adj.add_edge(
+                    row.from,
+                    row.to,
+                    if is_canal {
+                        EdgeKind::Canal
+                    } else {
+                        EdgeKind::Strait
+                    },
+                );
+            }
+        }
+    }
+    adj
 }
 
 /// Build the river ribbon mesh from `map/rivers.bmp` — the engine's
@@ -1083,6 +1223,8 @@ mod tests {
         let mut state_of_province = HashMap::new();
         state_of_province.insert(6521, 64);
 
+        let war = WarRuntime::init(&world, Adjacency::new(), Vec::new());
+
         MapView {
             world,
             defs: ProvinceDefs::default(),
@@ -1104,6 +1246,7 @@ mod tests {
             hour: 0,
             setup_done: true,
             runner: None,
+            war,
             last_report: String::new(),
         }
     }

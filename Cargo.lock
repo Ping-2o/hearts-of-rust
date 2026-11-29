@@ -891,6 +891,7 @@ name = "cw-gui"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "cw-combat",
  "cw-map",
  "cw-parser",
  "cw-tokens",
@@ -948,7 +949,9 @@ dependencies = [
 name = "cw-world"
 version = "0.1.0"
 dependencies = [
+ "cw-combat",
  "cw-db",
+ "cw-map",
  "cw-modifier",
  "cw-parser",
  "cw-script",
