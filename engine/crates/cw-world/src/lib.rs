@@ -27,6 +27,7 @@ mod focus;
 mod events;
 mod tick;
 mod weather;
+pub mod commands;
 pub mod weather_gen;
 pub mod typed;
 pub mod triggers;
@@ -34,13 +35,14 @@ pub mod save;
 pub mod weight;
 pub mod runtime;
 
-pub use tick::HistoryRunner;
+pub use commands::{PendingEvent, PendingEventOption, PlayerCommand, TickOutcome};
+pub use tick::{HistoryRunner, HistoryRunnerState};
 
 pub use focus::{load_focus_db, load_focus_db_with_docs, Focus, FocusDb, FocusTree};
 pub use events::{load_event_db, load_event_db_with_docs, EventDb, GameEvent};
 
 pub use characters::{load_characters, CharRole, Character, Portraits};
-pub use exec::{execute_history, CountryState, CreatedLeader, CreatedUnit, BuildingConstruction, ExecConfig, PoliticsState, Popularities, ResearchSlot, TechBonus, StateFacts, eval_trigger_public, parse_division_string_public};
+pub use exec::{execute_history, CountryState, CreatedLeader, CreatedUnit, BuildingConstruction, ConstructionLine, ExecConfig, PoliticsState, Popularities, ResearchSlot, TechBonus, StateFacts, eval_trigger_public, parse_division_string_public};
 pub use triggers::{TriggerCtx, TriggerVerdict};
 pub use strategic::{
     load_strategic_regions, load_supply_areas, load_supply_nodes, StrategicRegion, SupplyArea,

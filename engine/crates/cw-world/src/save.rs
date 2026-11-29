@@ -683,3 +683,1084 @@ pub fn parse_save(bytes: Vec<u8>) -> Result<cw_parser::model::Doc, String> {
         tokens: Tokens::embedded(),
     })
 }
+
+// ---------------------------------------------------------------------------
+// Full Sandbox Snapshot Save / Load (M1 live clock)
+// ---------------------------------------------------------------------------
+
+use crate::commands::{PendingEvent, PendingEventOption};
+use crate::exec::ConstructionLine;
+use crate::runtime::ProductionLine;
+use crate::{GameDate, PoliticsState, ResearchSlot, TechBonus};
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::Path;
+
+pub const SANDBOX_FORMAT_VERSION: u32 = 1;
+
+/// Snapshot of a single state's mutable campaign fields (owner, buildings, cores).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SandboxState {
+    pub owner: Option<String>,
+    pub buildings: BTreeMap<String, i64>,
+    pub cores: Vec<String>,
+}
+
+/// Snapshot of a single country's full campaign state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SandboxCountry {
+    pub capital: Option<i64>,
+    pub political_power: f64,
+    pub command_power: f64,
+    pub stability: Option<f64>,
+    pub war_support: Option<f64>,
+    pub convoys: Option<i64>,
+    pub fuel_ratio: Option<f64>,
+    pub research_slots: Option<i64>,
+    pub research_bank: f64,
+    pub focus: Option<String>,
+    pub focus_progress: f64,
+    pub focus_bank: f64,
+    pub completed_focuses: Vec<String>,
+    pub unlocked_focuses: Vec<String>,
+    pub research_slots_in_progress: BTreeMap<String, ResearchSlot>,
+    pub technologies: BTreeMap<String, i64>,
+    pub research_points: BTreeMap<String, f64>,
+    pub ideas: Vec<String>,
+    pub timed_ideas: Vec<(String, i64)>,
+    pub decisions: Vec<String>,
+    pub politics: Option<PoliticsState>,
+    pub popularities: BTreeMap<String, f64>,
+    pub popularity_deltas: BTreeMap<String, f64>,
+    pub production_lines: Vec<ProductionLine>,
+    pub construction_lines: Vec<ConstructionLine>,
+    pub equipment_stockpile: BTreeMap<String, i64>,
+    pub variables: BTreeMap<String, f64>,
+    pub country_flags: BTreeSet<String>,
+    pub global_flags: BTreeSet<String>,
+    pub wars_with: BTreeSet<String>,
+    pub faction: Option<String>,
+    pub faction_leader: Option<String>,
+    pub cosmetic_tag: Option<String>,
+    pub major: Option<bool>,
+    pub experience: BTreeMap<String, f64>,
+    pub tech_bonuses: Vec<TechBonus>,
+}
+
+impl SandboxCountry {
+    pub fn from_country_state(st: &CountryState) -> Self {
+        SandboxCountry {
+            capital: st.capital,
+            political_power: st.political_power,
+            command_power: st.command_power,
+            stability: st.stability,
+            war_support: st.war_support,
+            convoys: st.convoys,
+            fuel_ratio: st.fuel_ratio,
+            research_slots: st.research_slots,
+            research_bank: st.research_bank,
+            focus: st.focus.clone(),
+            focus_progress: st.focus_progress,
+            focus_bank: st.focus_bank,
+            completed_focuses: st.completed_focuses.clone(),
+            unlocked_focuses: st.unlocked_focuses.clone(),
+            research_slots_in_progress: st.research_slots_in_progress.clone(),
+            technologies: st.technologies.clone(),
+            research_points: st.research_points.clone(),
+            ideas: st.ideas.clone(),
+            timed_ideas: st.timed_ideas.clone(),
+            decisions: st.decisions.clone(),
+            politics: st.politics.clone(),
+            popularities: st.popularities.clone(),
+            popularity_deltas: st.popularity_deltas.clone(),
+            production_lines: st.production_lines.clone(),
+            construction_lines: st.construction_lines.clone(),
+            equipment_stockpile: st.equipment_stockpile.clone(),
+            variables: st.variables.clone(),
+            country_flags: st.country_flags.clone(),
+            global_flags: st.global_flags.clone(),
+            wars_with: st.wars_with.clone(),
+            faction: st.faction.clone(),
+            faction_leader: st.faction_leader.clone(),
+            cosmetic_tag: st.cosmetic_tag.clone(),
+            major: st.major,
+            experience: st.experience.clone(),
+            tech_bonuses: st.tech_bonuses.clone(),
+        }
+    }
+
+    pub fn apply_to(&self, st: &mut CountryState) {
+        st.capital = self.capital;
+        st.political_power = self.political_power;
+        st.command_power = self.command_power;
+        st.stability = self.stability;
+        st.war_support = self.war_support;
+        st.convoys = self.convoys;
+        st.fuel_ratio = self.fuel_ratio;
+        st.research_slots = self.research_slots;
+        st.research_bank = self.research_bank;
+        st.focus = self.focus.clone();
+        st.focus_progress = self.focus_progress;
+        st.focus_bank = self.focus_bank;
+        st.completed_focuses = self.completed_focuses.clone();
+        st.unlocked_focuses = self.unlocked_focuses.clone();
+        st.research_slots_in_progress = self.research_slots_in_progress.clone();
+        st.technologies = self.technologies.clone();
+        st.research_points = self.research_points.clone();
+        st.ideas = self.ideas.clone();
+        st.timed_ideas = self.timed_ideas.clone();
+        st.decisions = self.decisions.clone();
+        st.politics = self.politics.clone();
+        st.popularities = self.popularities.clone();
+        st.popularity_deltas = self.popularity_deltas.clone();
+        st.production_lines = self.production_lines.clone();
+        st.construction_lines = self.construction_lines.clone();
+        st.equipment_stockpile = self.equipment_stockpile.clone();
+        st.variables = self.variables.clone();
+        st.country_flags = self.country_flags.clone();
+        st.global_flags = self.global_flags.clone();
+        st.wars_with = self.wars_with.clone();
+        st.faction = self.faction.clone();
+        st.faction_leader = self.faction_leader.clone();
+        st.cosmetic_tag = self.cosmetic_tag.clone();
+        st.major = self.major;
+        st.experience = self.experience.clone();
+        st.tech_bonuses = self.tech_bonuses.clone();
+    }
+}
+
+/// Complete sandbox campaign snapshot preserving clock, player, events,
+/// countries, and state buildings/owners.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SandboxSnapshot {
+    pub version: u32,
+    pub date: GameDate,
+    pub hour: u8,
+    pub player_tag: Option<String>,
+    pub campaign_seed: i64,
+    pub fired_events: BTreeSet<String>,
+    pub queued_events: Vec<crate::runtime::PendingEvent>,
+    pub pending_events: Vec<PendingEvent>,
+    pub countries: BTreeMap<String, SandboxCountry>,
+    pub states: BTreeMap<i64, SandboxState>,
+}
+
+impl Default for SandboxSnapshot {
+    fn default() -> Self {
+        SandboxSnapshot {
+            version: SANDBOX_FORMAT_VERSION,
+            date: GameDate { y: 1936, m: 1, d: 1 },
+            hour: 0,
+            player_tag: None,
+            campaign_seed: 0,
+            fired_events: BTreeSet::new(),
+            queued_events: Vec::new(),
+            pending_events: Vec::new(),
+            countries: BTreeMap::new(),
+            states: BTreeMap::new(),
+        }
+    }
+}
+
+impl SandboxSnapshot {
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture(
+        world: &World,
+        date: GameDate,
+        hour: u8,
+        player_tag: Option<String>,
+        pending_events: &[PendingEvent],
+        fired_events: &BTreeSet<String>,
+        queued_events: &[crate::runtime::PendingEvent],
+        campaign_seed: i64,
+    ) -> Self {
+        let mut countries = BTreeMap::new();
+        for (tag, c) in &world.countries {
+            if let Some(st) = &c.state {
+                countries.insert(tag.clone(), SandboxCountry::from_country_state(st));
+            }
+        }
+        let mut states = BTreeMap::new();
+        for (&sid, s) in &world.states {
+            states.insert(
+                sid,
+                SandboxState {
+                    owner: s.owner.clone(),
+                    buildings: s.buildings.clone(),
+                    cores: s.cores.clone(),
+                },
+            );
+        }
+        SandboxSnapshot {
+            version: SANDBOX_FORMAT_VERSION,
+            date,
+            hour: hour % 24,
+            player_tag,
+            campaign_seed,
+            fired_events: fired_events.clone(),
+            queued_events: queued_events.to_vec(),
+            pending_events: pending_events.to_vec(),
+            countries,
+            states,
+        }
+    }
+
+    /// Apply this snapshot's states and country data onto `world`.
+    pub fn apply_to_world(&self, world: &mut World) {
+        for (&sid, ss) in &self.states {
+            if let Some(ws) = world.states.get_mut(&sid) {
+                ws.owner = ss.owner.clone();
+                ws.buildings = ss.buildings.clone();
+                ws.cores = ss.cores.clone();
+            } else {
+                world.states.insert(
+                    sid,
+                    crate::State {
+                        id: sid,
+                        owner: ss.owner.clone(),
+                        buildings: ss.buildings.clone(),
+                        cores: ss.cores.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let mut owned: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+        for (&sid, ws) in &world.states {
+            if let Some(tag) = &ws.owner {
+                owned.entry(tag.clone()).or_default().insert(sid);
+            }
+        }
+        for (tag, sc) in &self.countries {
+            let entry = world.countries.entry(tag.clone()).or_insert_with(|| crate::Country {
+                tag: tag.clone(),
+                name: tag.clone(),
+                capital: sc.capital,
+                ..Default::default()
+            });
+            let st = entry.state.get_or_insert_with(|| CountryState {
+                tag: tag.clone(),
+                ..Default::default()
+            });
+            sc.apply_to(st);
+            st.tag = tag.clone();
+            st.owned_states = owned.get(tag).cloned().unwrap_or_default();
+        }
+        world.fixup_relations();
+    }
+
+    /// Write this sandbox snapshot to `path`.
+    pub fn save_sandbox(&self, path: &Path) -> Result<(), String> {
+        let bytes = self.to_bytes();
+        std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
+    }
+
+    /// Load a sandbox snapshot from `path`.
+    pub fn load_sandbox(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        Self::from_bytes(&bytes)
+    }
+}
+
+/// Convenience free function to load a [`SandboxSnapshot`] from `path`.
+pub fn load_sandbox(path: &Path) -> Result<SandboxSnapshot, String> {
+    SandboxSnapshot::load_sandbox(path)
+}
+
+fn push_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_kv_str(out: &mut String, indent: &str, key: &str, val: &str) {
+    let _ = write!(out, "{indent}{key} = ");
+    push_quoted(out, val);
+    out.push('\n');
+}
+
+fn write_kv_f64(out: &mut String, indent: &str, key: &str, val: f64) {
+    let _ = writeln!(out, "{indent}{key} = {val:?}");
+}
+
+fn write_kv_i64(out: &mut String, indent: &str, key: &str, val: i64) {
+    let _ = writeln!(out, "{indent}{key} = {val}");
+}
+
+fn write_kv_bool(out: &mut String, indent: &str, key: &str, val: bool) {
+    let _ = writeln!(out, "{indent}{key} = {}", if val { "yes" } else { "no" });
+}
+
+fn write_str_list<'a>(
+    out: &mut String,
+    indent: &str,
+    key: &str,
+    items: impl Iterator<Item = &'a str>,
+) {
+    let mut peek = items.peekable();
+    if peek.peek().is_none() {
+        return;
+    }
+    let _ = writeln!(out, "{indent}{key} = {{");
+    for s in peek {
+        let _ = write!(out, "{indent}  ");
+        push_quoted(out, s);
+        out.push('\n');
+    }
+    let _ = writeln!(out, "{indent}}}");
+}
+
+fn write_f64_map(out: &mut String, indent: &str, key: &str, map: &BTreeMap<String, f64>) {
+    if map.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "{indent}{key} = {{");
+    for (k, v) in map {
+        let _ = write!(out, "{indent}  ");
+        push_quoted(out, k);
+        let _ = writeln!(out, " = {v:?}");
+    }
+    let _ = writeln!(out, "{indent}}}");
+}
+
+fn write_i64_map(out: &mut String, indent: &str, key: &str, map: &BTreeMap<String, i64>) {
+    if map.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "{indent}{key} = {{");
+    for (k, v) in map {
+        let _ = write!(out, "{indent}  ");
+        push_quoted(out, k);
+        let _ = writeln!(out, " = {v}");
+    }
+    let _ = writeln!(out, "{indent}}}");
+}
+
+impl SandboxSnapshot {
+    /// Serialize this sandbox snapshot to deterministic Clausewitz-syntax UTF-8 bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = String::with_capacity(64 * 1024);
+        let _ = writeln!(out, "sandbox_version = {}", self.version);
+        let _ = writeln!(
+            out,
+            "date = {{ y = {} m = {} d = {} }}",
+            self.date.y, self.date.m, self.date.d
+        );
+        let _ = writeln!(out, "hour = {}", self.hour);
+        let _ = writeln!(out, "campaign_seed = {}", self.campaign_seed);
+        if let Some(pt) = &self.player_tag {
+            write_kv_str(&mut out, "", "player_tag", pt);
+        }
+        write_str_list(
+            &mut out,
+            "",
+            "fired_events",
+            self.fired_events.iter().map(|s| s.as_str()),
+        );
+        if !self.queued_events.is_empty() {
+            out.push_str("queued_events = {\n");
+            for qe in &self.queued_events {
+                out.push_str("  item = {\n");
+                write_kv_i64(&mut out, "    ", "due_day", qe.due_day);
+                write_kv_str(&mut out, "    ", "id", &qe.id);
+                write_kv_str(&mut out, "    ", "tag", &qe.tag);
+                out.push_str("  }\n");
+            }
+            out.push_str("}\n");
+        }
+        if !self.pending_events.is_empty() {
+            out.push_str("pending_events = {\n");
+            for pe in &self.pending_events {
+                out.push_str("  event = {\n");
+                write_kv_str(&mut out, "    ", "id", &pe.id);
+                write_kv_str(&mut out, "    ", "tag", &pe.tag);
+                write_kv_str(&mut out, "    ", "title", &pe.title);
+                write_kv_str(&mut out, "    ", "desc", &pe.desc);
+                if let Some(pic) = &pe.picture {
+                    write_kv_str(&mut out, "    ", "picture", pic);
+                }
+                if !pe.options.is_empty() {
+                    out.push_str("    options = {\n");
+                    for opt in &pe.options {
+                        out.push_str("      option = {\n");
+                        write_kv_str(&mut out, "        ", "name", &opt.name);
+                        if let Some(tt) = &opt.tooltip {
+                            write_kv_str(&mut out, "        ", "tooltip", tt);
+                        }
+                        write_kv_i64(&mut out, "        ", "option_idx", opt.option_idx as i64);
+                        out.push_str("      }\n");
+                    }
+                    out.push_str("    }\n");
+                }
+                out.push_str("  }\n");
+            }
+            out.push_str("}\n");
+        }
+
+        out.push_str("countries = {\n");
+        for (tag, c) in &self.countries {
+            out.push_str("  ");
+            push_quoted(&mut out, tag);
+            out.push_str(" = {\n");
+            if let Some(v) = c.capital {
+                write_kv_i64(&mut out, "    ", "capital", v);
+            }
+            write_kv_f64(&mut out, "    ", "political_power", c.political_power);
+            write_kv_f64(&mut out, "    ", "command_power", c.command_power);
+            if let Some(v) = c.stability {
+                write_kv_f64(&mut out, "    ", "stability", v);
+            }
+            if let Some(v) = c.war_support {
+                write_kv_f64(&mut out, "    ", "war_support", v);
+            }
+            if let Some(v) = c.convoys {
+                write_kv_i64(&mut out, "    ", "convoys", v);
+            }
+            if let Some(v) = c.fuel_ratio {
+                write_kv_f64(&mut out, "    ", "fuel_ratio", v);
+            }
+            if let Some(v) = c.research_slots {
+                write_kv_i64(&mut out, "    ", "research_slots", v);
+            }
+            write_kv_f64(&mut out, "    ", "research_bank", c.research_bank);
+            if let Some(f) = &c.focus {
+                write_kv_str(&mut out, "    ", "focus", f);
+            }
+            write_kv_f64(&mut out, "    ", "focus_progress", c.focus_progress);
+            write_kv_f64(&mut out, "    ", "focus_bank", c.focus_bank);
+            write_str_list(
+                &mut out,
+                "    ",
+                "completed_focuses",
+                c.completed_focuses.iter().map(|s| s.as_str()),
+            );
+            write_str_list(
+                &mut out,
+                "    ",
+                "unlocked_focuses",
+                c.unlocked_focuses.iter().map(|s| s.as_str()),
+            );
+            if !c.research_slots_in_progress.is_empty() {
+                out.push_str("    research_slots_in_progress = {\n");
+                for (tech, slot) in &c.research_slots_in_progress {
+                    out.push_str("      ");
+                    push_quoted(&mut out, tech);
+                    out.push_str(" = {\n");
+                    write_kv_f64(&mut out, "        ", "points_factor", slot.points_factor);
+                    write_kv_f64(&mut out, "        ", "used_saved_points", slot.used_saved_points);
+                    write_kv_f64(&mut out, "        ", "points", slot.points);
+                    out.push_str("      }\n");
+                }
+                out.push_str("    }\n");
+            }
+            write_i64_map(&mut out, "    ", "technologies", &c.technologies);
+            write_f64_map(&mut out, "    ", "research_points", &c.research_points);
+            write_str_list(&mut out, "    ", "ideas", c.ideas.iter().map(|s| s.as_str()));
+            if !c.timed_ideas.is_empty() {
+                out.push_str("    timed_ideas = {\n");
+                for (idea, days) in &c.timed_ideas {
+                    out.push_str("      item = { idea = ");
+                    push_quoted(&mut out, idea);
+                    let _ = writeln!(out, " days = {days} }}");
+                }
+                out.push_str("    }\n");
+            }
+            write_str_list(&mut out, "    ", "decisions", c.decisions.iter().map(|s| s.as_str()));
+            if let Some(p) = &c.politics {
+                out.push_str("    politics = {\n");
+                write_kv_str(&mut out, "      ", "ruling_party", &p.ruling_party);
+                if let Some(le) = &p.last_election {
+                    write_kv_str(&mut out, "      ", "last_election", le);
+                }
+                if let Some(ef) = p.election_frequency {
+                    write_kv_i64(&mut out, "      ", "election_frequency", ef);
+                }
+                if let Some(ea) = p.elections_allowed {
+                    write_kv_bool(&mut out, "      ", "elections_allowed", ea);
+                }
+                out.push_str("    }\n");
+            }
+            write_f64_map(&mut out, "    ", "popularities", &c.popularities);
+            write_f64_map(&mut out, "    ", "popularity_deltas", &c.popularity_deltas);
+            if !c.production_lines.is_empty() {
+                out.push_str("    production_lines = {\n");
+                for l in &c.production_lines {
+                    out.push_str("      line = {\n");
+                    write_kv_str(&mut out, "        ", "equipment", &l.equipment);
+                    write_kv_i64(&mut out, "        ", "requested_factories", l.requested_factories);
+                    write_kv_i64(&mut out, "        ", "active_factories", l.active_factories);
+                    write_kv_f64(&mut out, "        ", "efficiency", l.efficiency);
+                    write_kv_f64(&mut out, "        ", "produced", l.produced);
+                    write_kv_f64(&mut out, "        ", "speed", l.speed);
+                    write_kv_f64(&mut out, "        ", "cost", l.cost);
+                    out.push_str("      }\n");
+                }
+                out.push_str("    }\n");
+            }
+            if !c.construction_lines.is_empty() {
+                out.push_str("    construction_lines = {\n");
+                for l in &c.construction_lines {
+                    out.push_str("      line = {\n");
+                    write_kv_str(&mut out, "        ", "building", &l.building);
+                    write_kv_i64(&mut out, "        ", "state", l.state);
+                    write_kv_i64(&mut out, "        ", "level", l.level);
+                    write_kv_f64(&mut out, "        ", "progress", l.progress);
+                    write_kv_f64(&mut out, "        ", "speed", l.speed);
+                    write_kv_f64(&mut out, "        ", "cost", l.cost);
+                    write_kv_bool(&mut out, "        ", "instant_build", l.instant_build);
+                    out.push_str("      }\n");
+                }
+                out.push_str("    }\n");
+            }
+            write_i64_map(&mut out, "    ", "equipment_stockpile", &c.equipment_stockpile);
+            write_f64_map(&mut out, "    ", "variables", &c.variables);
+            write_str_list(&mut out, "    ", "country_flags", c.country_flags.iter().map(|s| s.as_str()));
+            write_str_list(&mut out, "    ", "global_flags", c.global_flags.iter().map(|s| s.as_str()));
+            write_str_list(&mut out, "    ", "wars_with", c.wars_with.iter().map(|s| s.as_str()));
+            if let Some(f) = &c.faction {
+                write_kv_str(&mut out, "    ", "faction", f);
+            }
+            if let Some(fl) = &c.faction_leader {
+                write_kv_str(&mut out, "    ", "faction_leader", fl);
+            }
+            if let Some(ct) = &c.cosmetic_tag {
+                write_kv_str(&mut out, "    ", "cosmetic_tag", ct);
+            }
+            if let Some(m) = c.major {
+                write_kv_bool(&mut out, "    ", "major", m);
+            }
+            write_f64_map(&mut out, "    ", "experience", &c.experience);
+            if !c.tech_bonuses.is_empty() {
+                out.push_str("    tech_bonuses = {\n");
+                for tb in &c.tech_bonuses {
+                    out.push_str("      bonus = {\n");
+                    write_str_list(&mut out, "        ", "categories", tb.categories.iter().map(|s| s.as_str()));
+                    write_kv_f64(&mut out, "        ", "bonus", tb.bonus);
+                    if let Some(u) = tb.uses {
+                        write_kv_i64(&mut out, "        ", "uses", u);
+                    }
+                    out.push_str("      }\n");
+                }
+                out.push_str("    }\n");
+            }
+            out.push_str("  }\n");
+        }
+        out.push_str("}\n");
+
+        out.push_str("states = {\n");
+        for (sid, s) in &self.states {
+            let _ = writeln!(out, "  {sid} = {{");
+            if let Some(owner) = &s.owner {
+                write_kv_str(&mut out, "    ", "owner", owner);
+            }
+            write_i64_map(&mut out, "    ", "buildings", &s.buildings);
+            write_str_list(&mut out, "    ", "cores", s.cores.iter().map(|x| x.as_str()));
+            out.push_str("  }\n");
+        }
+        out.push_str("}\n");
+
+        out.into_bytes()
+    }
+
+    /// Deserialize a sandbox snapshot written by [`SandboxSnapshot::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let parsed = cw_parser::text::parse(bytes, 0)?;
+        let doc = cw_parser::model::Doc {
+            path: "sandbox".into(),
+            data: bytes.to_vec(),
+            nodes: parsed.nodes,
+            strkeys: parsed.strkeys,
+            binkeys: Vec::new(),
+            fmt: Format::Text,
+            start: 0,
+            tokens: Tokens::default(),
+        };
+
+        let mut snap = SandboxSnapshot::default();
+        for m in doc.members_ro(doc.root()) {
+            let Some(k) = m.key else { continue };
+            match k {
+                "sandbox_version" => {
+                    snap.version = sb_i64(&doc, m.idx).unwrap_or(SANDBOX_FORMAT_VERSION as i64) as u32;
+                }
+                "date" => {
+                    let mut y = 1936i64;
+                    let mut mo = 1u32;
+                    let mut d = 1u32;
+                    for dm in doc.members_ro(m.idx) {
+                        match dm.key {
+                            Some("y") => y = sb_i64(&doc, dm.idx).unwrap_or(y),
+                            Some("m") => mo = sb_i64(&doc, dm.idx).unwrap_or(mo as i64) as u32,
+                            Some("d") => d = sb_i64(&doc, dm.idx).unwrap_or(d as i64) as u32,
+                            _ => {}
+                        }
+                    }
+                    snap.date = GameDate { y, m: mo, d };
+                }
+                "hour" => snap.hour = (sb_i64(&doc, m.idx).unwrap_or(0).clamp(0, 23)) as u8,
+                "campaign_seed" => snap.campaign_seed = sb_i64(&doc, m.idx).unwrap_or(0),
+                "player_tag" => snap.player_tag = crate::ro_text(&doc, m.idx),
+                "fired_events" => {
+                    for s in sb_str_list(&doc, m.idx) {
+                        snap.fired_events.insert(s);
+                    }
+                }
+                "queued_events" => {
+                    for item in doc.members_ro(m.idx) {
+                        if !doc.is_container(item.idx) {
+                            continue;
+                        }
+                        let mut due_day = 0i64;
+                        let mut id = String::new();
+                        let mut tag = String::new();
+                        for f in doc.members_ro(item.idx) {
+                            match f.key {
+                                Some("due_day") => due_day = sb_i64(&doc, f.idx).unwrap_or(0),
+                                Some("id") => id = crate::ro_text(&doc, f.idx).unwrap_or_default(),
+                                Some("tag") => tag = crate::ro_text(&doc, f.idx).unwrap_or_default(),
+                                _ => {}
+                            }
+                        }
+                        if !id.is_empty() {
+                            snap.queued_events
+                                .push(crate::runtime::PendingEvent { due_day, id, tag });
+                        }
+                    }
+                }
+                "pending_events" => {
+                    for evm in doc.members_ro(m.idx) {
+                        if !doc.is_container(evm.idx) {
+                            continue;
+                        }
+                        let mut pe = PendingEvent::default();
+                        for f in doc.members_ro(evm.idx) {
+                            match f.key {
+                                Some("id") => pe.id = crate::ro_text(&doc, f.idx).unwrap_or_default(),
+                                Some("tag") => pe.tag = crate::ro_text(&doc, f.idx).unwrap_or_default(),
+                                Some("title") => pe.title = crate::ro_text(&doc, f.idx).unwrap_or_default(),
+                                Some("desc") => pe.desc = crate::ro_text(&doc, f.idx).unwrap_or_default(),
+                                Some("picture") => pe.picture = crate::ro_text(&doc, f.idx),
+                                Some("options") => {
+                                    for om in doc.members_ro(f.idx) {
+                                        if !doc.is_container(om.idx) {
+                                            continue;
+                                        }
+                                        let mut opt = PendingEventOption::default();
+                                        for of in doc.members_ro(om.idx) {
+                                            match of.key {
+                                                Some("name") => {
+                                                    opt.name = crate::ro_text(&doc, of.idx).unwrap_or_default()
+                                                }
+                                                Some("tooltip") => {
+                                                    opt.tooltip = crate::ro_text(&doc, of.idx)
+                                                }
+                                                Some("option_idx") => {
+                                                    opt.option_idx =
+                                                        sb_i64(&doc, of.idx).unwrap_or(0).max(0) as usize
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        pe.options.push(opt);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        snap.pending_events.push(pe);
+                    }
+                }
+                "countries" => {
+                    for cm in doc.members_ro(m.idx) {
+                        let Some(tag) = cm.key else { continue };
+                        if !doc.is_container(cm.idx) {
+                            continue;
+                        }
+                        snap.countries
+                            .insert(tag.to_string(), parse_sandbox_country(&doc, cm.idx));
+                    }
+                }
+                "states" => {
+                    for sm in doc.members_ro(m.idx) {
+                        let Some(k) = sm.key else { continue };
+                        let Ok(sid) = k.parse::<i64>() else { continue };
+                        if !doc.is_container(sm.idx) {
+                            continue;
+                        }
+                        let mut ss = SandboxState::default();
+                        for sf in doc.members_ro(sm.idx) {
+                            match sf.key {
+                                Some("owner") => ss.owner = crate::ro_text(&doc, sf.idx),
+                                Some("buildings") => ss.buildings = sb_i64_map(&doc, sf.idx),
+                                Some("cores") => ss.cores = sb_str_list(&doc, sf.idx),
+                                _ => {}
+                            }
+                        }
+                        snap.states.insert(sid, ss);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(snap)
+    }
+}
+
+fn sb_i64(doc: &cw_parser::model::Doc, idx: u32) -> Option<i64> {
+    doc.val_int(idx)
+        .or_else(|| crate::ro_text(doc, idx).and_then(|s| s.parse::<i64>().ok()))
+}
+
+fn sb_f64(doc: &cw_parser::model::Doc, idx: u32) -> Option<f64> {
+    crate::ro_text(doc, idx).and_then(|s| s.parse::<f64>().ok())
+}
+
+fn sb_str_list(doc: &cw_parser::model::Doc, idx: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in doc.members_ro(idx) {
+        if m.key.is_none() {
+            if let Some(s) = crate::ro_text(doc, m.idx) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn sb_f64_map(doc: &cw_parser::model::Doc, idx: u32) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    for m in doc.members_ro(idx) {
+        if let (Some(k), Some(v)) = (m.key, sb_f64(doc, m.idx)) {
+            out.insert(k.to_string(), v);
+        }
+    }
+    out
+}
+
+fn sb_i64_map(doc: &cw_parser::model::Doc, idx: u32) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    for m in doc.members_ro(idx) {
+        if let (Some(k), Some(v)) = (m.key, sb_i64(doc, m.idx)) {
+            out.insert(k.to_string(), v);
+        }
+    }
+    out
+}
+
+fn parse_sandbox_country(doc: &cw_parser::model::Doc, idx: u32) -> SandboxCountry {
+    let mut c = SandboxCountry::default();
+    for m in doc.members_ro(idx) {
+        let Some(k) = m.key else { continue };
+        match k {
+            "capital" => c.capital = sb_i64(doc, m.idx),
+            "political_power" => c.political_power = sb_f64(doc, m.idx).unwrap_or(0.0),
+            "command_power" => c.command_power = sb_f64(doc, m.idx).unwrap_or(0.0),
+            "stability" => c.stability = sb_f64(doc, m.idx),
+            "war_support" => c.war_support = sb_f64(doc, m.idx),
+            "convoys" => c.convoys = sb_i64(doc, m.idx),
+            "fuel_ratio" => c.fuel_ratio = sb_f64(doc, m.idx),
+            "research_slots" => c.research_slots = sb_i64(doc, m.idx),
+            "research_bank" => c.research_bank = sb_f64(doc, m.idx).unwrap_or(0.0),
+            "focus" => c.focus = crate::ro_text(doc, m.idx),
+            "focus_progress" => c.focus_progress = sb_f64(doc, m.idx).unwrap_or(0.0),
+            "focus_bank" => c.focus_bank = sb_f64(doc, m.idx).unwrap_or(0.0),
+            "completed_focuses" => c.completed_focuses = sb_str_list(doc, m.idx),
+            "unlocked_focuses" => c.unlocked_focuses = sb_str_list(doc, m.idx),
+            "research_slots_in_progress" => {
+                for rm in doc.members_ro(m.idx) {
+                    let Some(tech) = rm.key else { continue };
+                    let mut slot = ResearchSlot::default();
+                    for sf in doc.members_ro(rm.idx) {
+                        match sf.key {
+                            Some("points_factor") => slot.points_factor = sb_f64(doc, sf.idx).unwrap_or(0.0),
+                            Some("used_saved_points") => slot.used_saved_points = sb_f64(doc, sf.idx).unwrap_or(0.0),
+                            Some("points") => slot.points = sb_f64(doc, sf.idx).unwrap_or(0.0),
+                            _ => {}
+                        }
+                    }
+                    c.research_slots_in_progress.insert(tech.to_string(), slot);
+                }
+            }
+            "technologies" => c.technologies = sb_i64_map(doc, m.idx),
+            "research_points" => c.research_points = sb_f64_map(doc, m.idx),
+            "ideas" => c.ideas = sb_str_list(doc, m.idx),
+            "timed_ideas" => {
+                for im in doc.members_ro(m.idx) {
+                    if !doc.is_container(im.idx) {
+                        continue;
+                    }
+                    let mut idea = String::new();
+                    let mut days = 0i64;
+                    for f in doc.members_ro(im.idx) {
+                        match f.key {
+                            Some("idea") => idea = crate::ro_text(doc, f.idx).unwrap_or_default(),
+                            Some("days") => days = sb_i64(doc, f.idx).unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                    if !idea.is_empty() {
+                        c.timed_ideas.push((idea, days));
+                    }
+                }
+            }
+            "decisions" => c.decisions = sb_str_list(doc, m.idx),
+            "politics" => {
+                let mut p = PoliticsState::default();
+                for pm in doc.members_ro(m.idx) {
+                    match pm.key {
+                        Some("ruling_party") => p.ruling_party = crate::ro_text(doc, pm.idx).unwrap_or_default(),
+                        Some("last_election") => p.last_election = crate::ro_text(doc, pm.idx),
+                        Some("election_frequency") => p.election_frequency = sb_i64(doc, pm.idx),
+                        Some("elections_allowed") => p.elections_allowed = crate::ro_flag_yes(doc, pm.idx),
+                        _ => {}
+                    }
+                }
+                c.politics = Some(p);
+            }
+            "popularities" => c.popularities = sb_f64_map(doc, m.idx),
+            "popularity_deltas" => c.popularity_deltas = sb_f64_map(doc, m.idx),
+            "production_lines" => {
+                for lm in doc.members_ro(m.idx) {
+                    if !doc.is_container(lm.idx) {
+                        continue;
+                    }
+                    let mut pl = ProductionLine::default();
+                    for f in doc.members_ro(lm.idx) {
+                        match f.key {
+                            Some("equipment") => pl.equipment = crate::ro_text(doc, f.idx).unwrap_or_default(),
+                            Some("requested_factories") => pl.requested_factories = sb_i64(doc, f.idx).unwrap_or(0),
+                            Some("active_factories") => pl.active_factories = sb_i64(doc, f.idx).unwrap_or(0),
+                            Some("efficiency") => pl.efficiency = sb_f64(doc, f.idx).unwrap_or(0.0),
+                            Some("produced") => pl.produced = sb_f64(doc, f.idx).unwrap_or(0.0),
+                            Some("speed") => pl.speed = sb_f64(doc, f.idx).unwrap_or(0.0),
+                            Some("cost") => pl.cost = sb_f64(doc, f.idx).unwrap_or(0.0),
+                            _ => {}
+                        }
+                    }
+                    c.production_lines.push(pl);
+                }
+            }
+            "construction_lines" => {
+                for lm in doc.members_ro(m.idx) {
+                    if !doc.is_container(lm.idx) {
+                        continue;
+                    }
+                    let mut cl = ConstructionLine::default();
+                    for f in doc.members_ro(lm.idx) {
+                        match f.key {
+                            Some("building") => cl.building = crate::ro_text(doc, f.idx).unwrap_or_default(),
+                            Some("state") => cl.state = sb_i64(doc, f.idx).unwrap_or(0),
+                            Some("level") => cl.level = sb_i64(doc, f.idx).unwrap_or(0),
+                            Some("progress") => cl.progress = sb_f64(doc, f.idx).unwrap_or(0.0),
+                            Some("speed") => cl.speed = sb_f64(doc, f.idx).unwrap_or(0.0),
+                            Some("cost") => cl.cost = sb_f64(doc, f.idx).unwrap_or(0.0),
+                            Some("instant_build") => cl.instant_build = crate::ro_flag_yes(doc, f.idx).unwrap_or(false),
+                            _ => {}
+                        }
+                    }
+                    c.construction_lines.push(cl);
+                }
+            }
+            "equipment_stockpile" => c.equipment_stockpile = sb_i64_map(doc, m.idx),
+            "variables" => c.variables = sb_f64_map(doc, m.idx),
+            "country_flags" => c.country_flags = sb_str_list(doc, m.idx).into_iter().collect(),
+            "global_flags" => c.global_flags = sb_str_list(doc, m.idx).into_iter().collect(),
+            "wars_with" => c.wars_with = sb_str_list(doc, m.idx).into_iter().collect(),
+            "faction" => c.faction = crate::ro_text(doc, m.idx),
+            "faction_leader" => c.faction_leader = crate::ro_text(doc, m.idx),
+            "cosmetic_tag" => c.cosmetic_tag = crate::ro_text(doc, m.idx),
+            "major" => c.major = crate::ro_flag_yes(doc, m.idx),
+            "experience" => c.experience = sb_f64_map(doc, m.idx),
+            "tech_bonuses" => {
+                for bm in doc.members_ro(m.idx) {
+                    if !doc.is_container(bm.idx) {
+                        continue;
+                    }
+                    let mut tb = TechBonus::default();
+                    for f in doc.members_ro(bm.idx) {
+                        match f.key {
+                            Some("categories") => tb.categories = sb_str_list(doc, f.idx),
+                            Some("bonus") => tb.bonus = sb_f64(doc, f.idx).unwrap_or(0.0),
+                            Some("uses") => tb.uses = sb_i64(doc, f.idx),
+                            _ => {}
+                        }
+                    }
+                    c.tech_bonuses.push(tb);
+                }
+            }
+            _ => {}
+        }
+    }
+    c
+}
+
+#[cfg(test)]
+mod sandbox_tests {
+    use super::*;
+    use crate::{Country, ExecConfig, HistoryRunner, State};
+
+    #[test]
+    fn sandbox_snapshot_full_roundtrip() {
+        let mut w = World::default();
+        let mut st = CountryState {
+            tag: "GER".into(),
+            capital: Some(64),
+            political_power: 123.75,
+            command_power: 44.5,
+            stability: Some(0.82),
+            war_support: Some(0.55),
+            convoys: Some(250),
+            fuel_ratio: Some(0.91),
+            research_slots: Some(4),
+            research_bank: 12.5,
+            focus: Some("GER_four_year_plan".into()),
+            focus_progress: 21.0,
+            focus_bank: 3.0,
+            completed_focuses: vec!["GER_rhineland".into()],
+            ideas: vec!["war_economy".into(), "GER_schacht".into()],
+            timed_ideas: vec![("mefo_bills".into(), 90)],
+            decisions: vec!["war_bonds".into()],
+            politics: Some(PoliticsState {
+                ruling_party: "fascism".into(),
+                last_election: Some("1933.3.5".into()),
+                election_frequency: Some(48),
+                elections_allowed: Some(false),
+            }),
+            ..Default::default()
+        };
+        st.popularities.insert("fascism".into(), 60.0);
+        st.popularities.insert("democratic".into(), 20.0);
+        st.technologies.insert("infantry_weapons1".into(), 1);
+        st.research_points.insert("infantry_weapons1".into(), 165.0);
+        st.research_slots_in_progress.insert(
+            "basic_machine_tools".into(),
+            ResearchSlot {
+                points_factor: 1.25,
+                used_saved_points: 10.0,
+                points: 45.5,
+            },
+        );
+        st.production_lines.push(ProductionLine {
+            equipment: "infantry_equipment_1".into(),
+            requested_factories: 12,
+            active_factories: 10,
+            efficiency: 0.35,
+            produced: 0.75,
+            speed: 12.25,
+            cost: 0.5,
+        });
+        st.construction_lines.push(ConstructionLine {
+            building: "industrial_complex".into(),
+            state: 64,
+            level: 2,
+            progress: 1450.0,
+            speed: 60.0,
+            cost: 10800.0,
+            instant_build: false,
+        });
+        st.equipment_stockpile.insert("infantry_equipment_1".into(), 5400);
+        st.variables.insert("ger_var_a".into(), -42.25);
+        st.country_flags.insert("GER_flag_1".into());
+        st.owned_states.insert(64);
+        w.countries.insert(
+            "GER".into(),
+            Country {
+                tag: "GER".into(),
+                name: "Germany".into(),
+                capital: Some(64),
+                state: Some(st),
+                ..Default::default()
+            },
+        );
+        let mut s64 = State {
+            id: 64,
+            name: "STATE_64".into(),
+            owner: Some("GER".into()),
+            cores: vec!["GER".into()],
+            ..Default::default()
+        };
+        s64.buildings.insert("industrial_complex".into(), 14);
+        s64.buildings.insert("arms_factory".into(), 9);
+        w.states.insert(64, s64);
+
+        let mut runner = HistoryRunner::with_seed(&mut w, &ExecConfig::default(), 777).unwrap();
+        runner.player_tag = Some("GER".into());
+        runner.date = GameDate { y: 1936, m: 4, d: 15 };
+        runner.hour = 17;
+        runner.sim.fired.insert("germany.4".into());
+        runner.sim.pending.push(crate::runtime::PendingEvent {
+            due_day: 707000,
+            id: "germany.5".into(),
+            tag: "GER".into(),
+        });
+        runner.pending_events.push(PendingEvent {
+            id: "germany.4".into(),
+            tag: "GER".into(),
+            title: "germany.4.t".into(),
+            desc: "Anschluss \"complete\"".into(),
+            picture: Some("GFX_report_event_german_speech".into()),
+            options: vec![PendingEventOption {
+                name: "germany.4.a".into(),
+                tooltip: Some("tt_a".into()),
+                option_idx: 0,
+            }],
+        });
+
+        let tmp = std::env::temp_dir().join("cw_world_sandbox_roundtrip.cwsav");
+        runner.save_sandbox(&tmp).expect("save_sandbox");
+
+        // Load into a brand-new world and runner and verify every field round-trips.
+        let mut w2 = World::default();
+        let mut runner2 = HistoryRunner::new(&mut w2, &ExecConfig::default()).unwrap();
+        runner2.load_sandbox(&tmp).expect("load_sandbox");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(runner2.date, GameDate { y: 1936, m: 4, d: 15 });
+        assert_eq!(runner2.hour, 17);
+        assert_eq!(runner2.player_tag.as_deref(), Some("GER"));
+        assert_eq!(runner2.sim.campaign_seed, 777);
+        assert!(runner2.sim.fired.contains("germany.4"));
+        assert_eq!(runner2.sim.pending.len(), 1);
+        assert_eq!(runner2.sim.pending[0].id, "germany.5");
+        assert_eq!(runner2.pending_events.len(), 1);
+        assert_eq!(runner2.pending_events[0].desc, "Anschluss \"complete\"");
+        assert_eq!(runner2.pending_events[0].options[0].tooltip.as_deref(), Some("tt_a"));
+
+        let ger = runner2.country("GER").expect("GER restored");
+        assert_eq!(ger.political_power, 123.75);
+        assert_eq!(ger.command_power, 44.5);
+        assert_eq!(ger.stability, Some(0.82));
+        assert_eq!(ger.war_support, Some(0.55));
+        assert_eq!(ger.convoys, Some(250));
+        assert_eq!(ger.fuel_ratio, Some(0.91));
+        assert_eq!(ger.focus.as_deref(), Some("GER_four_year_plan"));
+        assert_eq!(ger.focus_progress, 21.0);
+        assert_eq!(ger.focus_bank, 3.0);
+        assert_eq!(ger.completed_focuses, vec!["GER_rhineland"]);
+        assert_eq!(ger.research_bank, 12.5);
+        assert_eq!(ger.research_slots_in_progress["basic_machine_tools"].points, 45.5);
+        assert_eq!(ger.technologies.get("infantry_weapons1"), Some(&1));
+        assert_eq!(ger.ideas, vec!["war_economy", "GER_schacht"]);
+        assert_eq!(ger.timed_ideas, vec![("mefo_bills".to_string(), 90)]);
+        assert_eq!(ger.decisions, vec!["war_bonds"]);
+        assert_eq!(ger.production_lines.len(), 1);
+        assert_eq!(ger.production_lines[0].equipment, "infantry_equipment_1");
+        assert_eq!(ger.construction_lines.len(), 1);
+        assert_eq!(ger.construction_lines[0].progress, 1450.0);
+        assert_eq!(ger.equipment_stockpile.get("infantry_equipment_1"), Some(&5400));
+        assert_eq!(ger.variables.get("ger_var_a"), Some(&-42.25));
+        assert!(ger.country_flags.contains("GER_flag_1"));
+
+        let state64 = &runner2.world().states[&64];
+        assert_eq!(state64.owner.as_deref(), Some("GER"));
+        assert_eq!(state64.buildings.get("industrial_complex"), Some(&14));
+        assert_eq!(state64.buildings.get("arms_factory"), Some(&9));
+        assert_eq!(state64.cores, vec!["GER"]);
+    }
+}
