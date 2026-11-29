@@ -340,25 +340,44 @@ impl TerrainData {
                             let dst = &mut id_band[ry * w * 4..(ry + 1) * w * 4];
                             // Interior columns: 0..w-1 (no x+1 clamp needed)
                             for x in 0..w - 1 {
-                                let lu = row0[x];
-                                let ru = row0[x + 1];
-                                let ld = row1[x];
-                                let rd = row1[x + 1];
-                                let same = lu == ru && ld == rd;
+                                let mut lu = row0[x];
+                                let mut ru = row0[x + 1];
+                                let mut ld = row1[x];
+                                let mut rd = row1[x + 1];
+                                // Replace NO_TILE (255, water/lakes) at coastal 2x2 corners with
+                                // a valid land neighbor so bilinear atlas blending never decodes
+                                // out-of-atlas tile index 255 along coastlines.
+                                if lu == NO_TILE || ru == NO_TILE || ld == NO_TILE || rd == NO_TILE {
+                                    let fallback = [lu, ru, ld, rd]
+                                        .into_iter()
+                                        .find(|&t| t < 16)
+                                        .unwrap_or(0);
+                                    if lu == NO_TILE { lu = fallback; }
+                                    if ru == NO_TILE { ru = fallback; }
+                                    if ld == NO_TILE { ld = fallback; }
+                                    if rd == NO_TILE { rd = fallback; }
+                                }
+                                let same = lu == ru && lu == ld && lu == rd;
                                 let o = x * 4;
                                 dst[o] = ld;
                                 dst[o + 1] = ru;
                                 dst[o + 2] = if same { lu.saturating_add(100) } else { lu };
                                 dst[o + 3] = rd;
                             }
-                            // Rightmost column: x = w - 1 (ru == lu, rd == ld -> same == true)
+                            // Rightmost column: x = w - 1 (ru == lu, rd == ld)
                             let x = w - 1;
-                            let lu = row0[x];
-                            let ld = row1[x];
+                            let mut lu = row0[x];
+                            let mut ld = row1[x];
+                            if lu == NO_TILE || ld == NO_TILE {
+                                let fallback = [lu, ld].into_iter().find(|&t| t < 16).unwrap_or(0);
+                                if lu == NO_TILE { lu = fallback; }
+                                if ld == NO_TILE { ld = fallback; }
+                            }
+                            let same = lu == ld;
                             let o = x * 4;
                             dst[o] = ld;
                             dst[o + 1] = lu;
-                            dst[o + 2] = lu.saturating_add(100);
+                            dst[o + 2] = if same { lu.saturating_add(100) } else { lu };
                             dst[o + 3] = ld;
                         }
                     });

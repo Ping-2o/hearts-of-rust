@@ -14,20 +14,24 @@ use std::sync::Arc;
 
 const LUT_W: u32 = 8192;
 
-/// The 8 shipped map DDS assets actually sampled by the terrain, water, and
-/// river shaders, preloaded off disk in parallel before GPU initialization.
+/// The 12 shipped map DDS assets sampled by the terrain, water, and river
+/// shaders, preloaded off disk in parallel before GPU initialization.
 pub struct PreloadedMapDds {
     pub atlas0: Vec<u8>,
     pub atlas_normal0: Vec<u8>,
+    pub terrain_colormap: cw_ui::Rgba,
     pub colormap_water: Vec<u8>,
+    pub waterspec: Vec<u8>,
     pub citylights: Vec<u8>,
     pub river_diffuse: Vec<u8>,
+    pub river_masks: Vec<u8>,
+    pub river_normal: Vec<u8>,
     pub lean1: cw_ui::Rgba,
     pub lean2: cw_ui::Rgba,
     pub reflection: Vec<cw_ui::Rgba>,
 }
 
-/// Read and (where uncompressed) decode the 8 used map DDS files in parallel
+/// Read and (where uncompressed) decode the 12 used map DDS files in parallel
 /// using `std::thread::scope`.
 pub fn preload_map_dds(game_dir: &Path) -> Result<PreloadedMapDds, String> {
     let read_raw = |rel: &str| -> Result<Vec<u8>, String> {
@@ -43,34 +47,58 @@ pub fn preload_map_dds(game_dir: &Path) -> Result<PreloadedMapDds, String> {
         cw_ui::dds::dds_cube_rgba(&bytes).map_err(|e| format!("{rel}: {e}"))
     };
 
-    let (atlas0, atlas_normal0, colormap_water, citylights, river_diffuse, lean1, lean2, reflection) =
-        std::thread::scope(|s| {
-            let h_atlas0 = s.spawn(|| read_raw("map/terrain/atlas0.dds"));
-            let h_atlas_nrm = s.spawn(|| read_raw("map/terrain/atlas_normal0.dds"));
-            let h_cwater = s.spawn(|| read_raw("map/terrain/colormap_water_0.dds"));
-            let h_city = s.spawn(|| read_raw("map/terrain/citylights_rgb_snowmask_a_0.dds"));
-            let h_river = s.spawn(|| read_raw("map/terrain/RiverSurface_diffuse_0.dds"));
-            let h_lean1 = s.spawn(|| read_rgba("map/terrain/lean1.dds"));
-            let h_lean2 = s.spawn(|| read_rgba("map/terrain/lean2.dds"));
-            let reflection = read_cube("map/terrain/reflection.dds");
-            (
-                h_atlas0.join().expect("atlas0 loader panicked"),
-                h_atlas_nrm.join().expect("atlas_normal0 loader panicked"),
-                h_cwater.join().expect("colormap_water loader panicked"),
-                h_city.join().expect("citylights loader panicked"),
-                h_river.join().expect("river_diffuse loader panicked"),
-                h_lean1.join().expect("lean1 loader panicked"),
-                h_lean2.join().expect("lean2 loader panicked"),
-                reflection,
-            )
-        });
+    let (
+        atlas0,
+        atlas_normal0,
+        terrain_colormap,
+        colormap_water,
+        waterspec,
+        citylights,
+        river_diffuse,
+        river_masks,
+        river_normal,
+        lean1,
+        lean2,
+        reflection,
+    ) = std::thread::scope(|s| {
+        let h_atlas0 = s.spawn(|| read_raw("map/terrain/atlas0.dds"));
+        let h_atlas_nrm = s.spawn(|| read_raw("map/terrain/atlas_normal0.dds"));
+        let h_tcmap = s.spawn(|| read_rgba("map/terrain/colormap_rgb_cityemissivemask_a.dds"));
+        let h_cwater = s.spawn(|| read_raw("map/terrain/colormap_water_0.dds"));
+        let h_wspec = s.spawn(|| read_raw("map/terrain/fow_rgb_waterspec_a.dds"));
+        let h_city = s.spawn(|| read_raw("map/terrain/citylights_rgb_snowmask_a_0.dds"));
+        let h_river = s.spawn(|| read_raw("map/terrain/RiverSurface_diffuse_0.dds"));
+        let h_rmask = s.spawn(|| read_raw("map/terrain/RiverSurface_masks.dds"));
+        let h_rnrm = s.spawn(|| read_raw("map/terrain/RiverSurface_normal_0.dds"));
+        let h_lean1 = s.spawn(|| read_rgba("map/terrain/lean1.dds"));
+        let h_lean2 = s.spawn(|| read_rgba("map/terrain/lean2.dds"));
+        let reflection = read_cube("map/terrain/reflection.dds");
+        (
+            h_atlas0.join().expect("atlas0 loader panicked"),
+            h_atlas_nrm.join().expect("atlas_normal0 loader panicked"),
+            h_tcmap.join().expect("terrain_colormap loader panicked"),
+            h_cwater.join().expect("colormap_water loader panicked"),
+            h_wspec.join().expect("waterspec loader panicked"),
+            h_city.join().expect("citylights loader panicked"),
+            h_river.join().expect("river_diffuse loader panicked"),
+            h_rmask.join().expect("river_masks loader panicked"),
+            h_rnrm.join().expect("river_normal loader panicked"),
+            h_lean1.join().expect("lean1 loader panicked"),
+            h_lean2.join().expect("lean2 loader panicked"),
+            reflection,
+        )
+    });
 
     Ok(PreloadedMapDds {
         atlas0: atlas0?,
         atlas_normal0: atlas_normal0?,
+        terrain_colormap: terrain_colormap?,
         colormap_water: colormap_water?,
+        waterspec: waterspec?,
         citylights: citylights?,
         river_diffuse: river_diffuse?,
+        river_masks: river_masks?,
+        river_normal: river_normal?,
         lean1: lean1?,
         lean2: lean2?,
         reflection: reflection?,
@@ -484,11 +512,25 @@ pub fn init_gpu(
         use_bc,
         true,
     );
+    let terrain_cmap_tex = upload_rgba_single_mip(
+        &device,
+        &queue,
+        "terrain_colormap",
+        &preloaded.terrain_colormap,
+    );
     let cwater_tex = upload_bc3_or_rgba(
         &device,
         &queue,
         "colormap_water",
         &preloaded.colormap_water,
+        use_bc,
+        false,
+    );
+    let waterspec_tex = upload_bc3_or_rgba(
+        &device,
+        &queue,
+        "waterspec",
+        &preloaded.waterspec,
         use_bc,
         false,
     );
@@ -505,6 +547,22 @@ pub fn init_gpu(
         &queue,
         "river_diffuse",
         &preloaded.river_diffuse,
+        use_bc,
+        false,
+    );
+    let river_masks_tex = upload_bc3_or_rgba(
+        &device,
+        &queue,
+        "river_masks",
+        &preloaded.river_masks,
+        use_bc,
+        false,
+    );
+    let river_nrm_tex = upload_bc3_or_rgba(
+        &device,
+        &queue,
+        "river_normal",
+        &preloaded.river_normal,
         use_bc,
         false,
     );
@@ -800,7 +858,7 @@ pub fn init_gpu(
     };
     let view_of = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
 
-    // --- Terrain pipeline (TERRAIN_WGSL: 14 bindings, 0..=13) ---
+    // --- Terrain pipeline (TERRAIN_WGSL: 16 bindings, 0..=15) ---
     let terrain_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("terrain uniforms"),
         size: std::mem::size_of::<TerrainUniforms>() as u64,
@@ -824,6 +882,8 @@ pub fn init_gpu(
             tex_f(11),
             tex_f(12),
             tex_f(13),
+            tex_f(14),
+            tex_f(15),
         ],
     });
     let terrain_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -886,6 +946,14 @@ pub fn init_gpu(
                 binding: 13,
                 resource: wgpu::BindingResource::TextureView(&view_of(&cwater_tex)),
             },
+            wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(&view_of(&terrain_cmap_tex)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 15,
+                resource: wgpu::BindingResource::TextureView(&view_of(&height_tex)),
+            },
         ],
     });
     let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -927,7 +995,7 @@ pub fn init_gpu(
         cache: None,
     });
 
-    // --- Water pipeline (WATER_WGSL: 8 bindings, 0..=7) ---
+    // --- Water pipeline (WATER_WGSL: 9 bindings, 0..=8) ---
     let water_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("water layout"),
         entries: &[
@@ -948,6 +1016,7 @@ pub fn init_gpu(
                 count: None,
             },
             tex_f(7),
+            tex_f(8),
         ],
     });
     let water_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -991,6 +1060,10 @@ pub fn init_gpu(
             wgpu::BindGroupEntry {
                 binding: 7,
                 resource: wgpu::BindingResource::TextureView(&view_of(&water_tex)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&view_of(&waterspec_tex)),
             },
         ],
     });
@@ -1044,10 +1117,19 @@ pub fn init_gpu(
         cache: None,
     });
 
-    // --- River pipeline (RIVER_WGSL: 3 bindings, 0..=2) ---
+    // --- River pipeline (RIVER_WGSL: 8 bindings, 0..=7) ---
     let river_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("river layout"),
-        entries: &[ubuf(0), tex_f(1), smp(2)],
+        entries: &[
+            ubuf(0),
+            tex_f(1),
+            smp(2),
+            tex_f(3),
+            tex_f(4),
+            tex_f(5),
+            tex_f(6),
+            tex_f(7),
+        ],
     });
     let river_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("river uniforms"),
@@ -1070,6 +1152,26 @@ pub fn init_gpu(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(&atlas_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&view_of(&cwater_tex)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&view_of(&river_masks_tex)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&view_of(&river_nrm_tex)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&view_of(&lean1_tex)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&view_of(&lean2_tex)),
             },
         ],
     });

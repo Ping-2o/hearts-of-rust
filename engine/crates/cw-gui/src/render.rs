@@ -158,28 +158,32 @@ struct Uniforms {
     time: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
-// TerrainDiffuse — the 4x4 atlas of 512px tiles (2048^2, DXT5)
+// TerrainDiffuse — 4x4 atlas of 512px tiles (2048^2, DXT5)
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var atlas_s: sampler;
-// TerrainIDMap — the 4-channel tile-id raster
+// TerrainIDMap — 4-channel tile-id raster
 @group(0) @binding(3) var idmap: texture_2d<f32>;
 // HeightNormal — world_normal.bmp (.rbg - 0.5)
 @group(0) @binding(4) var height_normal: texture_2d<f32>;
-// TerrainColorTint — the political colormap (+ city-light emissive mask in .a)
+// Political colormap (view.pixels — per-province country color RGB)
 @group(0) @binding(5) var colormap: texture_2d<f32>;
-// TerrainNormal — the per-tile detail normal atlas (atlas_normal0.dds)
+// TerrainNormal — per-tile detail normal atlas (atlas_normal0.dds)
 @group(0) @binding(6) var terrain_normal: texture_2d<f32>;
-// CityLightsAndSnowNoise (night city lights + the snow noise channel)
+// CityLightsAndSnowNoise (citylights_rgb_snowmask_a_0.dds)
 @group(0) @binding(7) var city_lights: texture_2d<f32>;
-// the province/owner/state LUTs + pid raster (map-mode colouring)
+// Province/owner/state LUTs + pid raster
 @group(0) @binding(8) var pid: texture_2d<u32>;
 @group(0) @binding(9) var owner_lut: texture_2d<u32>;
 @group(0) @binding(10) var state_lut: texture_2d<u32>;
 @group(0) @binding(11) var state_col: texture_2d<f32>;
-// the sea/land selector (terrain table's is_water, 1 = sea)
+// Sea/land selector (1 = sea)
 @group(0) @binding(12) var water_mask: texture_2d<f32>;
-// colormap_water_%d — the shipped deep-water tint for submerged terrain
+// colormap_water_0.dds — shipped deep-water tint for submerged seabed
 @group(0) @binding(13) var wm: texture_2d<f32>;
+// TerrainColorTint — colormap_rgb_cityemissivemask_a.dds (RGB = geo tint, A = city lights mask)
+@group(0) @binding(14) var terrain_cmap: texture_2d<f32>;
+// heightmap.bmp — elevation / coastal bathymetry
+@group(0) @binding(15) var height_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -190,7 +194,6 @@ struct VsOut {
 @vertex
 fn vs(@location(0) position: vec3<f32>) -> VsOut {
     var out: VsOut;
-    // pdxmap.shader VS: uv = (pos.xz + 0.5) / MAP_SIZE
     out.uv = (position.xz + vec2<f32>(0.5)) / u.map_mode_sel.xy;
     out.prepos = position;
     out.pos = u.view_proj * vec4<f32>(position, 1.0);
@@ -200,17 +203,65 @@ fn vs(@location(0) position: vec3<f32>) -> VsOut {
 fn sat3(v: vec3<f32>) -> vec3<f32> { return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)); }
 fn sat(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
 fn fmod_loop(a: f32) -> f32 { return a - floor(a); }
-fn to_gamma(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(0.45)); }
+fn to_gamma(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(0.45454545)); }
 fn to_linear(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)); }
 
-// GetOverlay (standardfuncsgfx.fxh:159) — photoshop overlay in GAMMA space
-fn get_overlay(base: vec3<f32>, over: vec3<f32>, amount: f32) -> vec3<f32> {
-    let b = to_gamma(base);
-    let o = to_gamma(over);
+// Uncharted2Tonemap (restorescene.shader:155-204) + exposure (MiddleGrey 0.5 / AvgLum ~0.19)
+fn uc2_curve(x: vec3<f32>) -> vec3<f32> {
+    let a = 0.22;
+    let b = 0.30;
+    let c = 0.10;
+    let d = 0.20;
+    let e = 0.01;
+    let f = 0.30;
+    return ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f;
+}
+
+fn tonemap_srgb(linear_col: vec3<f32>) -> vec3<f32> {
+    let exposure = 2.6;
+    let curr = uc2_curve(max(linear_col, vec3<f32>(0.0)) * exposure);
+    let white_scale = vec3<f32>(1.0) / uc2_curve(vec3<f32>(11.2));
+    return to_gamma(sat3(curr * white_scale));
+}
+
+// RGBtoHSV / HSVtoRGB (standardfuncsgfx.fxh:112-157)
+fn rgb_to_hsv(rgb: vec3<f32>) -> vec3<f32> {
+    let cmax = max(rgb.r, max(rgb.g, rgb.b));
+    let cmin = min(rgb.r, min(rgb.g, rgb.b));
+    let diff = cmax - cmin;
+    var h = 0.0;
+    var s = 0.0;
+    if (diff > 1e-5) {
+        s = diff / max(cmax, 1e-5);
+        if (cmax == rgb.r) {
+            h = ((rgb.g - rgb.b) / diff + 6.0) / 6.0;
+        } else if (cmax == rgb.g) {
+            h = ((rgb.b - rgb.r) / diff + 2.0) / 6.0;
+        } else {
+            h = ((rgb.r - rgb.g) / diff + 4.0) / 6.0;
+        }
+        h = fract(h);
+    }
+    return vec3<f32>(h, s, cmax);
+}
+
+fn hsv_to_rgb_gamma(hsv: vec3<f32>) -> vec3<f32> {
+    let h = hsv.x;
+    let r = abs(h * 6.0 - 3.0) - 1.0;
+    let g = 2.0 - abs(h * 6.0 - 2.0);
+    let b = 2.0 - abs(h * 6.0 - 4.0);
+    let hue = sat3(vec3<f32>(r, g, b));
+    return ((hue - vec3<f32>(1.0)) * hsv.y + vec3<f32>(1.0)) * hsv.z;
+}
+
+// GetOverlay (standardfuncsgfx.fxh:159) — Photoshop Overlay in gamma space, returns linear
+fn get_overlay(base_lin: vec3<f32>, over_lin: vec3<f32>, amount: f32) -> vec3<f32> {
+    let b = to_gamma(base_lin);
+    let o = to_gamma(over_lin);
     let lo = 2.0 * o * b;
     let hi = 1.0 - 2.0 * (1.0 - o) * (1.0 - b);
     let r = select(hi, lo, o < vec3<f32>(0.5));
-    return mix(base, to_linear(r), amount);
+    return mix(base_lin, to_linear(sat3(r)), amount);
 }
 
 // RotateVectorByVector (standardfuncsgfx.fxh:59)
@@ -223,9 +274,7 @@ fn rotate_vector_by_vector(v1: vec3<f32>, v2: vec3<f32>) -> vec3<f32> {
     return xaxis * v2.x + zaxis * v2.y + yaxis * v2.z;
 }
 
-// calculate_map_tex_index (standardfuncsgfx.fxh:1069) — the GAME's decode:
-//   IDs *= 255; vAllSame = saturate(IDs.z - 98); IDs.z -= vAllSame*100
-//   IndexV = trunc((IDs + 0.5) / 4); IndexU = trunc(IDs - IndexV*4 + 0.5)
+// calculate_map_tex_index (standardfuncsgfx.fxh:1069)
 struct Idx4 { iu: vec4<f32>, iv: vec4<f32>, all_same: f32 };
 fn calculate_map_tex_index(ids_in: vec4<f32>) -> Idx4 {
     var ids = ids_in * 255.0;
@@ -236,8 +285,6 @@ fn calculate_map_tex_index(ids_in: vec4<f32>) -> Idx4 {
     return Idx4(iu, iv, all_same);
 }
 
-// mipmapLevel (standardfuncsgfx.fxh:1113) — the engine's own LOD law:
-//   0.5 * log2( max(dot(dx,dx), dot(dy,dy)) )  with dx = ddx(uv*TEXELS_PER_TILE)
 fn mipmap_level(uv: vec2<f32>) -> f32 {
     let dx = dpdx(uv * 512.0);
     let dy = dpdy(uv * 512.0);
@@ -245,52 +292,50 @@ fn mipmap_level(uv: vec2<f32>) -> f32 {
     return 0.5 * log2(max(d, 1e-8));
 }
 
-// sample_terrain (standardfuncsgfx.fxh:1130) — returns the atlas uv.
 fn sample_terrain_uv(ix: f32, iy: f32, vrep: vec2<f32>, mip_texels: f32) -> vec2<f32> {
     let tpt = mip_texels / 4.0;
     let v = vrep * ((tpt - 1.0) / tpt);
     return (vec2<f32>(ix, iy) + v) / 4.0 + 0.5 / mip_texels;
 }
 
-// CalcGlobeNormal (standardfuncsgfx.fxh:347)
+// CalcGlobeNormal (standardfuncsgfx.fxh:347) — top-down Z flipped to south=0, north=1
 fn calc_globe_normal(world_xz: vec2<f32>) -> vec3<f32> {
     let x = fmod_loop((world_xz.x - 2793.0) / u.map_mode_sel.x + u.hour_sun.x);
-    var y = world_xz.y / u.map_mode_sel.y;
+    var y = 1.0 - world_xz.y / u.map_mode_sel.y;
     y = 0.17 + (0.93 - 0.17) * y;
     y = -cos(y * 3.1415);
     let xz_len = 1.0 - abs(y);
     return normalize(vec3<f32>(sin(x * 6.2831) * xz_len, y, cos(x * 6.2831) * xz_len));
 }
 
-// DayNightFactor(g) = DayNightFactor(g, FEATHER_MIN, FEATHER_MAX)
 fn day_night_factor_range(g: vec3<f32>, lo: f32, hi: f32) -> f32 {
     return sat((dot(g, u.hour_sun.yzw) - lo) / (hi - lo));
 }
 fn day_night_factor(g: vec3<f32>) -> f32 {
-    return day_night_factor_range(g, -0.012, 0.012);
+    return day_night_factor_range(g, -0.025, 0.025);
 }
 
 // NightifyColor (standardfuncsgfx.fxh:370)
 fn nightify_color(day: vec3<f32>, blend: f32) -> vec3<f32> {
-    let desat = mix(0.0, 0.8, blend * blend * blend);
-    let grey = dot(day, vec3<f32>(0.4, 0.3, 0.05));
-    let night = sat3(mix(vec3<f32>(grey), grey * vec3<f32>(0.2, 0.7, 1.2), vec3<f32>(0.25)));
-    return mix(day, night, vec3<f32>(desat)) * 0.5;
+    let desat = mix(0.0, 0.72, blend * blend * blend);
+    let grey = dot(day, vec3<f32>(0.28, 0.52, 0.20));
+    let night = max(vec3<f32>(0.0), mix(vec3<f32>(grey), grey * vec3<f32>(0.32, 0.62, 1.25), vec3<f32>(0.42)));
+    return mix(day, night, vec3<f32>(desat)) * 0.24;
 }
 
-// DayNightWithBlend (standardfuncsgfx.fxh:381) — accepts precomputed nf = day_night_factor(g)
 fn day_night_with_blend(day: vec3<f32>, nf: f32, blend: f32) -> vec3<f32> {
     return mix(day, nightify_color(day, blend), vec3<f32>(nf * 0.85));
 }
 
-// CalculateSunDirection (standardfuncsgfx.fxh:598) — the four virtual
-// bodies with the map-width wrap + the smoothstep(0.5,1) seam blend.
+// CalculateSunDirection (standardfuncsgfx.fxh:598) — southern tropic Z = map_h - 848
 fn calc_sun_direction(world: vec3<f32>, g: vec3<f32>) -> vec3<f32> {
     let sel = day_night_factor_range(g, 0.0, 0.0001);
-    let sun = vec3<f32>(u.sun_pos.x, 600.0, 848.0);
-    let moon = vec3<f32>(u.sun_pos.y, 600.0, 848.0);
-    let sun2 = vec3<f32>(u.sun_pos.z, 600.0, 100.0);
-    let moon2 = vec3<f32>(u.sun_pos.w, 600.0, 100.0);
+    let sun_z = u.map_mode_sel.y - 848.0;
+    let sun2_z = u.map_mode_sel.y - 100.0;
+    let sun = vec3<f32>(u.sun_pos.x, 600.0, sun_z);
+    let moon = vec3<f32>(u.sun_pos.y, 600.0, sun_z);
+    let sun2 = vec3<f32>(u.sun_pos.z, 600.0, sun2_z);
+    let moon2 = vec3<f32>(u.sun_pos.w, 600.0, sun2_z);
     var src = mix(sun, moon, vec3<f32>(sel));
     var src2 = mix(sun2, moon2, vec3<f32>(sel));
     let half_w = u.map_mode_sel.x * 0.5;
@@ -303,7 +348,7 @@ fn calc_sun_direction(world: vec3<f32>, g: vec3<f32>) -> vec3<f32> {
     return normalize(world - src);
 }
 
-// AmbientLight (standardfuncsgfx.fxh:456) with the constants.fxh maps
+// AmbientLight (standardfuncsgfx.fxh:456) with constants.fxh directional ambient maps
 fn amb_pair(day_p: vec3<f32>, day_n: vec3<f32>, night_p: vec3<f32>, night_n: vec3<f32>, neg: bool, night: f32) -> vec3<f32> {
     let d = select(day_p, day_n, neg);
     let nn = select(night_p, night_n, neg);
@@ -313,104 +358,127 @@ fn ambient_light(n_in: vec3<f32>, night: f32) -> vec3<f32> {
     let n = normalize(n_in - smoothstep(-0.6, 0.5, dot(n_in, vec3<f32>(0.0, -1.0, 0.0))) * vec3<f32>(0.0, 0.9, 0.0));
     let sq = n * n;
     return sq.x * amb_pair(
-            vec3<f32>(0.1, 0.1, 0.05), vec3<f32>(0.15, 0.15, 0.15),
-            vec3<f32>(0.2, 0.2, 0.2), vec3<f32>(0.0, 0.0, 0.0), n.x < 0.0, night)
+            vec3<f32>(0.12, 0.12, 0.09), vec3<f32>(0.16, 0.16, 0.16),
+            vec3<f32>(0.18, 0.20, 0.24), vec3<f32>(0.04, 0.05, 0.08), n.x < 0.0, night)
          + sq.y * amb_pair(
-            vec3<f32>(0.03, 0.03, 0.06), vec3<f32>(0.0, 0.0, 0.0),
-            vec3<f32>(0.01, 0.01, 0.01), vec3<f32>(0.0, 0.0, 0.1), n.y < 0.0, night)
+            vec3<f32>(0.12, 0.14, 0.17), vec3<f32>(0.0, 0.0, 0.0),
+            vec3<f32>(0.04, 0.06, 0.10), vec3<f32>(0.0, 0.0, 0.05), n.y < 0.0, night)
          + sq.z * amb_pair(
-            vec3<f32>(0.0502, 0.05023, 0.1023), vec3<f32>(0.03, 0.033, 0.033),
-            vec3<f32>(0.06, 0.1, 0.15), vec3<f32>(0.14, 0.14, 0.2), n.z < 0.0, night);
+            vec3<f32>(0.08, 0.09, 0.13), vec3<f32>(0.06, 0.06, 0.07),
+            vec3<f32>(0.06, 0.10, 0.16), vec3<f32>(0.12, 0.13, 0.18), n.z < 0.0, night);
 }
 
-// CalculateDistanceFogFactor (standardfuncsgfx.fxh:203)
 fn distance_fog(world: vec3<f32>) -> f32 {
     let diff = u.cam_pos.xyz - world;
     let vfog = 1.0 - abs(normalize(diff).y);
     let sqd = dot(diff, diff);
-    let b = 1.0 * 1.0;
-    let e = 150.0 * 150.0;
-    return sat(min((sqd - b) / (e - b), 0.35)) * vfog;
+    let b = 200.0 * 200.0;
+    let e = 2200.0 * 2200.0;
+    return sat(min((sqd - b) / (e - b), 0.28)) * vfog * vfog;
 }
 
-// CalculateSunLight + ComposeLightSnow (standardfuncsgfx.fxh:642/696)
 fn sun_light(world: vec3<f32>, g: vec3<f32>, nf: f32, nrm: vec3<f32>, to_cam: vec3<f32>,
               spec_color: vec3<f32>, gloss_nl: f32, snow_alpha: f32, diffuse: vec3<f32>) -> vec3<f32> {
     let day_f = 1.0 - nf;
-    let night_f = day_night_factor_range(g, -0.01, 0.01);
+    let night_f = day_night_factor_range(g, -0.025, 0.025);
     let shadow_term = sat(day_f + night_f);
     let sun_intensity = u.sun_diffuse.rgb * u.sun_diffuse.a * shadow_term * day_f
-                      + u.moon_diffuse.rgb * u.moon_diffuse.a * shadow_term * night_f;
+                      + u.moon_diffuse.rgb * (u.moon_diffuse.a * 0.25) * shadow_term * night_f;
     let light_dir = -calc_sun_direction(world, g);
-    // ImprovedBlinnPhong
     let h = normalize(to_cam + light_dir);
     let ndl = sat(dot(nrm, light_dir));
     let ndh = sat(dot(nrm, h));
     let norm = (gloss_nl + 2.0) / 8.0;
     let fres = spec_color + (vec3<f32>(1.0) - spec_color) * pow(1.0 - sat(dot(light_dir, h)), 5.0);
     let spec = norm * pow(ndh, gloss_nl) * fres;
-    let diff_light = sun_intensity * ndl;
-    let spec_light = spec * sun_intensity * ndl;
-    // ComposeLightSnow
+    let diff_light = sun_intensity * (0.28 + 0.72 * ndl);
+    let spec_light = spec * sun_intensity * ndl * 0.35;
     let amb = ambient_light(nrm, nf);
-    let snow_amb = vec3<f32>(0.2, 0.7, 1.0) * 0.07 * smoothstep(0.0, 0.1, snow_alpha);
+    let snow_amb = vec3<f32>(0.2, 0.5, 0.85) * 0.04 * smoothstep(0.0, 0.1, snow_alpha);
     return ((snow_amb + amb + diff_light) * diffuse) + spec_light;
 }
 
 fn lut_xy(i: u32) -> vec2<i32> { return vec2<i32>(i32(i % 8192u), i32(i / 8192u)); }
 
+fn wrap_ti(p: vec2<i32>, dims_i: vec2<i32>) -> vec2<i32> {
+    let wx = ((p.x % dims_i.x) + dims_i.x) % dims_i.x;
+    let wy = clamp(p.y, 0, dims_i.y - 1);
+    return vec2<i32>(wx, wy);
+}
+
+fn load_pid_wrap(p: vec2<i32>, dims_i: vec2<i32>) -> u32 {
+    return textureLoad(pid, wrap_ti(p, dims_i), 0).r;
+}
+
+fn load_owner(p_id: u32) -> u32 {
+    if (p_id == 0u) { return 0u; }
+    return textureLoad(owner_lut, lut_xy(p_id), 0).r;
+}
+
+fn load_state(p_id: u32) -> u32 {
+    if (p_id == 0u) { return 0u; }
+    return textureLoad(state_lut, lut_xy(p_id), 0).r;
+}
+
+fn is_land_at(p: vec2<i32>, dims_i: vec2<i32>) -> bool {
+    return textureLoad(water_mask, wrap_ti(p, dims_i), 0).r <= 0.5;
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(idmap));
-    let ti = vec2<i32>(in.uv * dims);
-    if (ti.x < 0 || ti.y < 0 || ti.x >= i32(dims.x) || ti.y >= i32(dims.y)) {
+    let dims_i = vec2<i32>(dims);
+    let tc = in.uv * dims;
+    let ti = vec2<i32>(floor(tc));
+    let f_sub = fract(tc);
+
+    // Uniform-control-flow screen-space derivatives (REQUIRED before any non-uniform branch).
+    var tile_repeat = in.uv * u.map_params.z;
+    tile_repeat.x = tile_repeat.x * (u.map_mode_sel.x / u.map_mode_sel.y);
+    let lod = clamp(mipmap_level(tile_repeat) - 0.5, 0.0, 6.0);
+    let px_per_screen = max(max(length(dpdx(tc)), length(dpdy(tc))), 0.05);
+
+    if (ti.x < 0 || ti.y < 0 || ti.x >= dims_i.x || ti.y >= dims_i.y) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
 
-    // Compute globe normal and day/night factor ONCE per fragment.
+    let map_uv = vec2<f32>(in.uv.x, clamp(in.uv.y, 0.0005, 0.9995));
     let g = calc_globe_normal(in.prepos.xz);
     let nf = day_night_factor(g);
 
     // ==================================================================
-    // PixelShaderUnderwater (pdxmap.shader:407) — the submerged terrain.
-    // Early-out BEFORE fetching the 46 MB R32Uint `pid` raster so ocean
-    // pixels skip province/owner/state texture loads entirely.
+    // PixelShaderUnderwater (pdxmap.shader:407) — submerged coastal seabed
     // ==================================================================
-    let is_sea = textureSampleLevel(water_mask, atlas_s, in.uv, 0.0).r > 0.5;
+    let is_sea = textureSampleLevel(water_mask, atlas_s, map_uv, 0.0).r > 0.5;
     if (is_sea) {
-        let hn_uv_w = vec2<f32>((in.prepos.x + 0.5) / u.map_mode_sel.x, (in.prepos.z + 0.5) / u.map_mode_sel.y);
-        let n_w = normalize(textureSampleLevel(height_normal, atlas_s, hn_uv_w, 0.0).rbg - vec3<f32>(0.5));
-        let dw = in.uv * vec2<f32>(u.map_mode_sel.x / 32.0, u.map_mode_sel.y / 32.0);
-        let diff_w = textureSampleLevel(atlas, atlas_s, dw, 0.0).rgb;
-        let tint_w = textureSampleLevel(wm, atlas_s, in.uv, 0.0).rgb * 0.5;
+        let hn_w = textureSampleLevel(height_normal, atlas_s, map_uv, 0.0).rbg - vec3<f32>(0.5);
+        let n_w = normalize(vec3<f32>(hn_w.x, hn_w.y, -hn_w.z));
+        let dw = map_uv * vec2<f32>(u.map_mode_sel.x / 32.0, u.map_mode_sel.y / 32.0);
+        let diff_w = to_linear(textureSampleLevel(atlas, atlas_s, dw, 0.0).rgb);
+        let tint_w = to_linear(textureSampleLevel(wm, atlas_s, map_uv, 0.0).rgb) * 0.5;
         let wa = sat((in.prepos.y - 5.3) / (13.0 - 5.3));
         let sun_w = sun_light(in.prepos, g, nf, n_w, normalize(u.cam_pos.xyz - in.prepos),
-            u.sun_diffuse.rgb * 0.1, 1.0 + 15.0 * 8.0, 0.0, diff_w);
-        var out_w = mix(tint_w, sun_w, vec3<f32>(wa));
-        out_w = mix(tint_w * 2.0, out_w, vec3<f32>(wa * 0.55));
-        out_w = mix(out_w, vec3<f32>(0.12, 0.28, 0.6), vec3<f32>(distance_fog(in.prepos) * 0.6));
-        out_w = day_night_with_blend(out_w, nf, 0.2);
-        return vec4<f32>(out_w, 1.0);
+            u.sun_diffuse.rgb * 0.08, 1.0 + 15.0 * 4.0, 0.0, diff_w);
+        var out_w = mix(tint_w, sun_w, vec3<f32>(wa * 0.65));
+        out_w = mix(out_w, to_linear(vec3<f32>(0.12, 0.28, 0.6)), vec3<f32>(distance_fog(in.prepos) * 0.5));
+        out_w = day_night_with_blend(out_w, nf, 0.25);
+        return vec4<f32>(tonemap_srgb(out_w), 1.0);
     }
 
     // ==================================================================
-    // PixelShaderTerrain — the dry land
+    // PixelShaderTerrain (pdxmap.shader:227) — dry land
     // ==================================================================
     let pid_here = textureLoad(pid, ti, 0).r;
+    let own_here = load_owner(pid_here);
+    let st_here = load_state(pid_here);
 
-    // ---- calculate_map_tex_index at uv + (-0.5/MAP_SIZE)
+    // ---- calculate_map_tex_index + 4-corner bilinear atlas blend
     let offs = vec2<f32>(-0.5, -0.5) / dims;
-    let ids = textureSampleLevel(idmap, atlas_s, in.uv + offs, 0.0);
+    let ids = textureSampleLevel(idmap, atlas_s, map_uv + offs, 0.0);
     let idx = calculate_map_tex_index(ids);
-
-    // ---- vTileRepeat = uv2 * TERRAIN_TILE_FREQ, x scaled by aspect
-    var tile_repeat = in.uv * u.map_params.z;
-    tile_repeat.x = tile_repeat.x * (u.map_mode_sel.x / u.map_mode_sel.y);
-    let lod = clamp(mipmap_level(tile_repeat) - 0.5, 0.0, 6.0);
     let mip_texels = pow(2.0, 11.0 - lod);
-
-    // ---- diffuse (the engine's 4-corner bilinear blend in ATLAS space)
     let vrep = fract(tile_repeat);
+
     var diffuse = textureSampleLevel(atlas, atlas_s, sample_terrain_uv(idx.iu.w, idx.iv.w, vrep, mip_texels), lod);
     var tnraw = textureSampleLevel(terrain_normal, atlas_s, sample_terrain_uv(idx.iu.w, idx.iv.w, vrep, mip_texels), lod);
     if (idx.all_same < 1.0) {
@@ -421,81 +489,209 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         let tn_lu = textureSampleLevel(terrain_normal, atlas_s, sample_terrain_uv(idx.iu.y, idx.iv.y, vrep, mip_texels), lod);
         let tn_ru = textureSampleLevel(terrain_normal, atlas_s, sample_terrain_uv(idx.iu.z, idx.iv.z, vrep, mip_texels), lod);
         let vfrac = fract(vec2<f32>(in.uv.x * u.map_mode_sel.x - 0.5, in.uv.y * u.map_mode_sel.y - 0.5));
-        // pdxmap.shader: lerp(lerp(RU,LU,fx), lerp(RD,cur,fx), fy)
         diffuse = mix(mix(ru, lu, vec4<f32>(vfrac.x)), mix(rd, diffuse, vec4<f32>(vfrac.x)), vec4<f32>(vfrac.y));
         tnraw = mix(mix(tn_ru, tn_lu, vec4<f32>(vfrac.x)), mix(tn_rd, tnraw, vec4<f32>(vfrac.x)), vec4<f32>(vfrac.y));
     }
     let v_gloss = diffuse.a;
 
-    // ---- the surface normal: HeightNormal × per-tile detail
-    let hn_uv = vec2<f32>((in.prepos.x + 0.5) / u.map_mode_sel.x, (in.prepos.z + 0.5) / u.map_mode_sel.y);
-    let hn = textureSampleLevel(height_normal, atlas_s, hn_uv, 0.0).rbg - vec3<f32>(0.5);
-    var normal = normalize(hn);
-    let detail = normalize(tnraw.rbg - vec3<f32>(0.5));
+    // ---- Surface normal: world_normal.bmp (mountain relief) × atlas_normal0 detail
+    let hn_raw = textureSampleLevel(height_normal, atlas_s, map_uv, 0.0).rbg - vec3<f32>(0.5);
+    var normal = normalize(vec3<f32>(hn_raw.x * 1.45, hn_raw.y, -hn_raw.z * 1.45));
+    let detail_raw = tnraw.rbg - vec3<f32>(0.5);
+    let detail = normalize(vec3<f32>(detail_raw.x * 0.7, detail_raw.y, detail_raw.z * 0.7));
     normal = normalize(rotate_vector_by_vector(normal, detail));
-    let v_spec = tnraw.a;
+    let v_spec = tnraw.a * tnraw.a * 0.35;
 
-    // ---- the colour source per map mode
-    var col = diffuse.rgb;
-    var city_mask = 0.0;
-    var tint = vec3<f32>(1.0);
-    if (u.map_mode_sel.z == 2.0) {
-        // natural terrain
-    } else if (u.map_mode_sel.z == 1.0) {
-        let sid = textureLoad(state_lut, lut_xy(pid_here), 0).r;
-        col = get_overlay(diffuse.rgb, textureLoad(state_col, lut_xy(sid), 0).rgb, 0.75);
-    } else {
-        let cmds = vec2<f32>(textureDimensions(colormap));
-        let cuv = in.uv * vec2<f32>(u.map_mode_sel.x / cmds.x, u.map_mode_sel.y / cmds.y);
-        let c = textureSampleLevel(colormap, atlas_s, cuv, 0.0);
-        tint = c.rgb;
-        city_mask = c.a;
-        col = get_overlay(diffuse.rgb, tint, 0.75);
-    }
-    let diffuse_rgb = col;
+    // ---- Real geographic terrain base (atlas0 overlaid with colormap_rgb_cityemissivemask_a.dds)
+    let tc_sample = textureSampleLevel(terrain_cmap, atlas_s, map_uv, 0.0);
+    let city_mask = tc_sample.a;
+    let atlas_lin = to_linear(diffuse.rgb);
+    let geo_tint_lin = to_linear(tc_sample.rgb);
+    let terrain_lin = get_overlay(atlas_lin, geo_tint_lin, 0.75);
 
-    // ---- borders + selection highlight from the pid raster
-    var border = 0.0;
-    let nx = textureLoad(pid, ti + vec2<i32>(1, 0), 0).r;
-    let ny = textureLoad(pid, ti + vec2<i32>(0, 1), 0).r;
-    if (nx != pid_here || ny != pid_here) { border = 1.0; }
-    if (u.map_mode_sel.w > 0.0) {
-        if (pid_here == u32(u.map_mode_sel.w)) {
-            col = mix(col, vec3<f32>(1.0, 0.93, 0.45), 0.35);
-        }
-        let sel_own = u32(u.mode_params.x);
-        if (sel_own != 0u) {
-            let own = textureLoad(owner_lut, lut_xy(pid_here), 0).r;
-            if (own == sel_own) {
-                col = mix(col, col * 1.18 + vec3<f32>(0.06), 0.5);
+    // ---- Crisp anti-aliased Country, Coast, State & Province Border Detection
+    // 8-connected neighbor distances in continuous texel space -> converted to screen pixels!
+    var d_country = 99.0;
+    var d_coast = 99.0;
+    var d_state = 99.0;
+    var d_prov = 99.0;
+
+    let step_c = clamp(i32(round(px_per_screen * 0.9)), 1, 2);
+    var offs8 = array<vec2<i32>, 8>(
+        vec2<i32>( 1,  0), vec2<i32>(-1,  0), vec2<i32>( 0,  1), vec2<i32>( 0, -1),
+        vec2<i32>( 1,  1), vec2<i32>(-1,  1), vec2<i32>( 1, -1), vec2<i32>(-1, -1)
+    );
+    var edge_d = array<f32, 8>(
+        1.0 - f_sub.x, f_sub.x, 1.0 - f_sub.y, f_sub.y,
+        length(vec2<f32>(1.0 - f_sub.x, 1.0 - f_sub.y)),
+        length(vec2<f32>(f_sub.x, 1.0 - f_sub.y)),
+        length(vec2<f32>(1.0 - f_sub.x, f_sub.y)),
+        length(vec2<f32>(f_sub.x, f_sub.y))
+    );
+
+    for (var k = 0; k < 8; k = k + 1) {
+        let np = ti + offs8[k];
+        let ed = edge_d[k];
+        let npid = load_pid_wrap(np, dims_i);
+        if (npid != pid_here) {
+            d_prov = min(d_prov, ed);
+            let n_land = is_land_at(np, dims_i);
+            if (!n_land) {
+                d_coast = min(d_coast, ed);
+            } else {
+                let nown = load_owner(npid);
+                if (nown != own_here) {
+                    d_country = min(d_country, ed);
+                } else {
+                    let nst = load_state(npid);
+                    if (nst != st_here) {
+                        d_state = min(d_state, ed);
+                    }
+                }
             }
         }
     }
-    let shaded = sun_light(in.prepos, g, nf, normal, normalize(u.cam_pos.xyz - in.prepos),
-        vec3<f32>(v_spec), 1.0 + v_gloss * 8.0, 1.0 - v_spec, col);
-
-    // border pixels keep 80% of the unlit diffuse (BORDER_LIGHT_REMOVAL_FACTOR)
-    var v_out = mix(shaded, diffuse_rgb * (1.0 - border * 0.22), 0.8 * border);
-
-    // ---- city lights at night (CITY_LIGHTS_* + the emissive mask)
-    if (u.map_mode_sel.z == 0.0 || u.map_mode_sel.z == 2.0) {
-        let cl = textureSampleLevel(city_lights, atlas_s, in.prepos.xz * 0.09103, 0.0).rgb;
-        v_out = v_out + cl * 5.5 * city_mask * nf;
+    // Second ring at step_c + 1 when zoomed out so country borders never break into dots
+    if (step_c > 1 && d_country > 1.0) {
+        for (var k = 0; k < 4; k = k + 1) {
+            let np = ti + offs8[k] * step_c;
+            let npid = load_pid_wrap(np, dims_i);
+            if (npid != pid_here && is_land_at(np, dims_i) && load_owner(npid) != own_here) {
+                d_country = min(d_country, edge_d[k] + f32(step_c - 1));
+            }
+        }
     }
 
-    // ---- fog, then the day/night blend
-    v_out = mix(v_out, vec3<f32>(0.12, 0.28, 0.6), vec3<f32>(distance_fog(in.prepos)));
-    v_out = day_night_with_blend(v_out, nf, mix(0.2, 1.0, 1.0 - border));
+    // Inner country gradient border band (HOI4's iconic colored rim along national borders & coasts)
+    var band_hits = 0.0;
+    let r1 = clamp(i32(round(2.5 + px_per_screen * 1.5)), 2, 5);
+    let r2 = clamp(i32(round(5.5 + px_per_screen * 3.0)), 4, 10);
+    for (var k = 0; k < 4; k = k + 1) {
+        let p1 = ti + offs8[k] * r1;
+        let id1 = load_pid_wrap(p1, dims_i);
+        if (!is_land_at(p1, dims_i) || load_owner(id1) != own_here) {
+            band_hits = band_hits + 0.35;
+        }
+        let p2 = ti + offs8[k + 4] * r2;
+        let id2 = load_pid_wrap(p2, dims_i);
+        if (!is_land_at(p2, dims_i) || load_owner(id2) != own_here) {
+            band_hits = band_hits + 0.18;
+        }
+    }
+    let inner_band = sat(band_hits);
 
-    // the alpha channel is the city-light bloom mask the post-process uses
-    return vec4<f32>(v_out, sat(city_mask * nf * 0.3));
+    // Convert texel edge distances to screen-space pixels & compute smooth AA masks
+    let cam_y = u.cam_pos.y;
+    let country_w = mix(1.55, 1.25, sat((cam_y - 120.0) / 900.0));
+    let country_mask = 1.0 - smoothstep(max(country_w - 0.6, 0.0), country_w + 0.65, d_country / px_per_screen);
+    let coast_mask = 1.0 - smoothstep(0.35, 1.35, d_coast / px_per_screen);
+
+    // State border fade: STATE_BORDER_FADE_NEAR=400, FAR=680 (00_graphics.lua:767-768)
+    let state_fade = 1.0 - smoothstep(400.0, 680.0, cam_y);
+    let state_mask = (1.0 - smoothstep(0.2, 1.05, d_state / px_per_screen)) * state_fade;
+
+    // Province border fade: PROVINCE_BORDER_FADE_NEAR=200, FAR=380 (00_graphics.lua:765-766)
+    let prov_fade = 1.0 - smoothstep(200.0, 380.0, cam_y);
+    let prov_mask = (1.0 - smoothstep(0.1, 0.85, d_prov / px_per_screen)) * prov_fade;
+
+    // ---- Zoom-dependent Political vs Terrain Blend (constants.fxh GB_CAM_MIN=100, MAX=350)
+    let cam_dist = sat((cam_y - 100.0) / (420.0 - 100.0));
+    var col = terrain_lin;
+    var country_col_lin = terrain_lin;
+
+    if (u.map_mode_sel.z == 2.0) {
+        // Natural Terrain mode: pure vivid geographic terrain + crisp subtle relief
+        col = terrain_lin * 1.12;
+    } else if (u.map_mode_sel.z == 1.0) {
+        // States mode
+        let sc_srgb = textureLoad(state_col, lut_xy(st_here), 0).rgb;
+        var hsv = rgb_to_hsv(sc_srgb);
+        hsv.y = sat(hsv.y * 0.78);
+        hsv.z = sat(hsv.z * 0.85);
+        let sc_lin = to_linear(hsv_to_rgb_gamma(hsv));
+        country_col_lin = sc_lin;
+        let terrain_luma = dot(terrain_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let detail_mod = clamp(0.62 + terrain_luma * 2.1, 0.42, 1.25);
+        col = mix(terrain_lin, sc_lin * detail_mod, 0.65);
+    } else {
+        // Political mode: HOI4 Gradient Border + Zoom-dependent fill
+        let pol_srgb = textureLoad(colormap, ti, 0).rgb;
+        // Apply 00_graphics.lua COUNTRY_COLOR_SATURATION/BRIGHTNESS_MODIFIER
+        var hsv = rgb_to_hsv(pol_srgb);
+        hsv.y = sat(hsv.y * 0.78);
+        hsv.z = sat(hsv.z * 0.90);
+        let pol_lin = to_linear(hsv_to_rgb_gamma(hsv));
+        country_col_lin = pol_lin;
+
+        // Preserve mountain/forest/plain luminance texture under the political tint!
+        let terrain_luma = dot(terrain_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let relief_mod = clamp(0.60 + terrain_luma * 2.30, 0.38, 1.32);
+        let pol_shaded = pol_lin * relief_mod;
+
+        // Near (y~100): interior 0.22 political + rich 0.78 inner border band (HOI4 gradient border!)
+        // Far  (y>420): interior 0.70 political + rich 0.88 inner border band
+        let base_fill = mix(0.22, 0.70, cam_dist);
+        let band_fill = mix(0.78, 0.88, cam_dist);
+        let fill = max(base_fill, inner_band * band_fill);
+        col = mix(terrain_lin, pol_shaded, fill);
+    }
+
+    // Selection highlight (selected province + selected country)
+    if (u.map_mode_sel.w > 0.0) {
+        if (pid_here == u32(u.map_mode_sel.w)) {
+            col = mix(col, to_linear(vec3<f32>(1.0, 0.90, 0.42)), 0.38);
+        }
+        let sel_own = u32(u.mode_params.x);
+        if (sel_own != 0u && own_here == sel_own) {
+            col = mix(col, col * 1.24 + vec3<f32>(0.025), 0.55);
+        }
+    }
+
+    // Apply border tinting in linear space (hierarchy: country > coast > state > province)
+    let is_natural = u.map_mode_sel.z == 2.0;
+    let border_dark_country = mix(vec3<f32>(0.015, 0.015, 0.018), country_col_lin * 0.14, 0.5);
+    let border_dark_coast = mix(vec3<f32>(0.02, 0.03, 0.045), col * 0.32, 0.45);
+    let border_dark_state = col * 0.48;
+    let border_dark_prov = col * 0.74;
+
+    var pre_lit = col;
+    if (!is_natural) {
+        pre_lit = mix(pre_lit, border_dark_prov, prov_mask * 0.55);
+        pre_lit = mix(pre_lit, border_dark_state, state_mask * 0.72);
+        pre_lit = mix(pre_lit, border_dark_coast, coast_mask * 0.72);
+        pre_lit = mix(pre_lit, border_dark_country, country_mask * 0.92);
+    } else {
+        pre_lit = mix(pre_lit, border_dark_coast, coast_mask * 0.45);
+        pre_lit = mix(pre_lit, border_dark_country, country_mask * 0.45);
+    }
+
+    let strong_border = max(country_mask, max(coast_mask * 0.7, state_mask * 0.4));
+    let shaded = sun_light(in.prepos, g, nf, normal, normalize(u.cam_pos.xyz - in.prepos),
+        vec3<f32>(v_spec), 1.0 + v_gloss * 8.0, 1.0 - v_spec, pre_lit);
+
+    // BORDER_LIGHT_REMOVAL_FACTOR = 0.8 (constants.fxh:206) keeps outlines crisp at all sun angles
+    var v_out = mix(shaded, pre_lit * 0.82, 0.65 * strong_border);
+
+    // Distance fog + day/night terminator
+    v_out = mix(v_out, to_linear(vec3<f32>(0.12, 0.28, 0.6)), vec3<f32>(distance_fog(in.prepos)));
+    v_out = day_night_with_blend(v_out, nf, mix(0.2, 1.0, 1.0 - strong_border));
+
+    // ---- Authentic City Lights at Night (ONLY where colormap_rgb_cityemissivemask_a.dds .a > 0!)
+    if (city_mask > 0.01 && nf > 0.01) {
+        let cl_raw = textureSampleLevel(city_lights, atlas_s, in.prepos.xz * 0.09103, 0.0).rgb;
+        let cl_lin = to_linear(cl_raw);
+        let warm_glow = cl_lin * vec3<f32>(1.35, 0.98, 0.52) + vec3<f32>(0.22, 0.14, 0.04) * city_mask;
+        v_out = v_out + warm_glow * 5.2 * city_mask * nf;
+    }
+
+    return vec4<f32>(tonemap_srgb(v_out), 1.0);
 }
 "#;
 
 /// The ocean surface — `pdxwater.shader`'s `PixelShader`, folded onto a
-/// flat plane at WATER_HEIGHT, with the engine's shore alpha
-/// (`waterShore = saturate((height/(95.7/255) - 0.954) * 25)`) driving
-/// the terrain-through-water blend.
+/// flat plane at WATER_HEIGHT (9.5), with SpecularMap wave attenuation,
+/// fixed LEAN Beckmann specular (`sigma`), bathymetry shallow-to-deep tint,
+/// coastal foam edge, Fresnel cubemap reflection, and Uncharted2 tonemap.
 pub const WATER_WGSL: &str = r#"
 struct U {
     view_proj: mat4x4<f32>,
@@ -509,15 +705,13 @@ struct U {
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var height_tex: texture_2d<f32>;
-// colormap_water_%d — the shipped deep-water map
 @group(0) @binding(2) var wm: texture_2d<f32>;
 @group(0) @binding(3) var lean1: texture_2d<f32>;
 @group(0) @binding(4) var lean2: texture_2d<f32>;
 @group(0) @binding(5) var s: sampler;
-// ReflectionCubeMap — map/terrain/reflection.dds (6 faces)
 @group(0) @binding(6) var reflection_cube: texture_cube<f32>;
-// the sea mask (terrain table is_water) — the ocean plane's early discard
 @group(0) @binding(7) var sea_mask: texture_2d<f32>;
+@group(0) @binding(8) var waterspec: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -538,6 +732,25 @@ fn vs(@location(0) p: vec2<f32>) -> VsOut {
 fn sat(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
 fn sat3(v: vec3<f32>) -> vec3<f32> { return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)); }
 fn fmod_loop(a: f32) -> f32 { return a - floor(a); }
+fn to_gamma(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(0.45454545)); }
+fn to_linear(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)); }
+
+fn uc2_curve(x: vec3<f32>) -> vec3<f32> {
+    let a = 0.22;
+    let b = 0.30;
+    let c = 0.10;
+    let d = 0.20;
+    let e = 0.01;
+    let f = 0.30;
+    return ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f;
+}
+
+fn tonemap_srgb(linear_col: vec3<f32>) -> vec3<f32> {
+    let exposure = 2.6;
+    let curr = uc2_curve(max(linear_col, vec3<f32>(0.0)) * exposure);
+    let white_scale = vec3<f32>(1.0) / uc2_curve(vec3<f32>(11.2));
+    return to_gamma(sat3(curr * white_scale));
+}
 
 // SampleLEAN (standardfuncsgfx.fxh:1183)
 fn sample_lean(uv: vec2<f32>) -> array<f32, 5> {
@@ -564,15 +777,20 @@ fn blend_lean(t: f32, a: array<f32, 5>, b: array<f32, 5>) -> array<f32, 5> {
 
 fn calc_globe_normal(world_xz: vec2<f32>) -> vec3<f32> {
     let x = fmod_loop((world_xz.x - 2793.0) / u.map_size.x + u.hour_sun.x);
-    var y = world_xz.y / u.map_size.y;
+    var y = 1.0 - world_xz.y / u.map_size.y;
     y = 0.17 + (0.93 - 0.17) * y;
     y = -cos(y * 3.1415);
     let xz_len = 1.0 - abs(y);
     return normalize(vec3<f32>(sin(x * 6.2831) * xz_len, y, cos(x * 6.2831) * xz_len));
 }
-fn dnf(g: vec3<f32>) -> f32 { return sat((dot(g, u.hour_sun.yzw) + 0.012) / 0.024); }
+fn dnf(g: vec3<f32>) -> f32 { return sat((dot(g, u.hour_sun.yzw) + 0.025) / 0.05); }
 
-// AmbientLight (standardfuncsgfx.fxh:456) — constants.fxh maps, verbatim
+fn nightify_water(day: vec3<f32>) -> vec3<f32> {
+    let grey = dot(day, vec3<f32>(0.28, 0.52, 0.20));
+    let night = max(vec3<f32>(0.0), mix(vec3<f32>(grey), grey * vec3<f32>(0.25, 0.58, 1.35), vec3<f32>(0.5)));
+    return mix(day, night, vec3<f32>(0.55)) * 0.24;
+}
+
 fn amb_pair_w(day_p: vec3<f32>, day_n: vec3<f32>, night_p: vec3<f32>, night_n: vec3<f32>, neg: bool, night: f32) -> vec3<f32> {
     let d = select(day_p, day_n, neg);
     let nn = select(night_p, night_n, neg);
@@ -582,21 +800,23 @@ fn ambient_light(n_in: vec3<f32>, night: f32) -> vec3<f32> {
     let n = normalize(n_in - smoothstep(-0.6, 0.5, dot(n_in, vec3<f32>(0.0, -1.0, 0.0))) * vec3<f32>(0.0, 0.9, 0.0));
     let sq = n * n;
     return sq.x * amb_pair_w(
-            vec3<f32>(0.1, 0.1, 0.05), vec3<f32>(0.15, 0.15, 0.15),
-            vec3<f32>(0.2, 0.2, 0.2), vec3<f32>(0.0, 0.0, 0.0), n.x < 0.0, night)
+            vec3<f32>(0.10, 0.11, 0.09), vec3<f32>(0.14, 0.15, 0.16),
+            vec3<f32>(0.18, 0.20, 0.24), vec3<f32>(0.04, 0.05, 0.08), n.x < 0.0, night)
          + sq.y * amb_pair_w(
-            vec3<f32>(0.03, 0.03, 0.06), vec3<f32>(0.0, 0.0, 0.0),
-            vec3<f32>(0.01, 0.01, 0.01), vec3<f32>(0.0, 0.0, 0.1), n.y < 0.0, night)
+            vec3<f32>(0.10, 0.13, 0.18), vec3<f32>(0.0, 0.0, 0.0),
+            vec3<f32>(0.03, 0.05, 0.09), vec3<f32>(0.0, 0.0, 0.05), n.y < 0.0, night)
          + sq.z * amb_pair_w(
-            vec3<f32>(0.0502, 0.05023, 0.1023), vec3<f32>(0.03, 0.033, 0.033),
-            vec3<f32>(0.06, 0.1, 0.15), vec3<f32>(0.14, 0.14, 0.2), n.z < 0.0, night);
+            vec3<f32>(0.07, 0.09, 0.14), vec3<f32>(0.05, 0.06, 0.08),
+            vec3<f32>(0.06, 0.10, 0.16), vec3<f32>(0.12, 0.13, 0.18), n.z < 0.0, night);
 }
 
 fn calc_sun_dir_water(world: vec3<f32>, sel: f32) -> vec3<f32> {
-    let sun = vec3<f32>(u.sun_pos.x, 5000.0, 848.0);
-    let moon = vec3<f32>(u.sun_pos.y, 550.0, 848.0);
-    let sun2 = vec3<f32>(u.sun_pos.z, 5000.0, 100.0);
-    let moon2 = vec3<f32>(u.sun_pos.w, 550.0, 100.0);
+    let sun_z = u.map_size.y - 848.0;
+    let sun2_z = u.map_size.y - 100.0;
+    let sun = vec3<f32>(u.sun_pos.x, 5000.0, sun_z);
+    let moon = vec3<f32>(u.sun_pos.y, 550.0, sun_z);
+    let sun2 = vec3<f32>(u.sun_pos.z, 5000.0, sun2_z);
+    let moon2 = vec3<f32>(u.sun_pos.w, 550.0, sun2_z);
     var src = mix(sun, moon, vec3<f32>(sel));
     var src2 = mix(sun2, moon2, vec3<f32>(sel));
     let half_w = u.map_size.x * 0.5;
@@ -610,94 +830,100 @@ fn calc_sun_dir_water(world: vec3<f32>, sel: f32) -> vec3<f32> {
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    // Early discard on land pixels BEFORE the 9-tap height_tex shore loop.
-    if (textureSampleLevel(sea_mask, s, in.uv, 0.0).r < 0.5) { discard; }
+    let map_uv = vec2<f32>(in.uv.x, clamp(in.uv.y, 0.0005, 0.9995));
+    if (textureSampleLevel(sea_mask, s, map_uv, 0.0).r < 0.5) { discard; }
 
-    // MultiSampleTexX(HeightTexture) — shore fade against WATER_HEIGHT (9.5).
+    // MultiSampleTexX(HeightTexture) — pdxwater.shader:257-282
     var h = 0.0;
     let px = 1.0 / vec2<f32>(textureDimensions(height_tex));
     for (var i = -1; i <= 1; i = i + 1) {
         for (var j = -1; j <= 1; j = j + 1) {
-            h = h + textureSampleLevel(height_tex, s, in.uv + vec2<f32>(f32(i), f32(j)) * px * 0.5, 0.0).r;
+            h = h + textureSampleLevel(height_tex, s, map_uv + vec2<f32>(f32(i), f32(j)) * px * 0.5, 0.0).r;
         }
     }
     let world_h = (h / 9.0) * (255.0 * 0.1);
     let water_shore = sat((world_h / 9.57 - 0.954) * 25.0);
+    let shallow = sat(1.0 - (9.5 - world_h) / 3.8);
 
-    // SampleWater
+    // SampleWater — 4-octave animated LEAN wave advection (standardfuncsgfx.fxh:1230)
     let t = u.time.x * (1.0 / 50.0);
-    let a1 = sample_lean(in.uv * (1000.0 * vec2<f32>(0.9, 1.0)) + vec2<f32>(t, t * 0.1));
-    let a2 = sample_lean(in.uv * (700.0 * vec2<f32>(0.95, 1.05)) + vec2<f32>(t * 0.1, t * 2.0));
+    let a1 = sample_lean(map_uv * (1000.0 * vec2<f32>(0.9, 1.0)) + vec2<f32>(t, t * 0.1));
+    let a2 = sample_lean(map_uv * (700.0 * vec2<f32>(0.95, 1.05)) + vec2<f32>(t * 0.1, t * 2.0));
     let b1 = blend_lean(0.5, a1, a2);
-    let c1 = sample_lean(in.uv * (534.0 * vec2<f32>(1.05, 0.95)) + vec2<f32>(-t * 0.2, -t * 2.0));
-    let c2 = sample_lean(in.uv * (300.0 * vec2<f32>(1.0)) + vec2<f32>(-t, -t * 0.1));
+    let c1 = sample_lean(map_uv * (534.0 * vec2<f32>(1.05, 0.95)) + vec2<f32>(-t * 0.2, -t * 2.0));
+    let c2 = sample_lean(map_uv * (300.0 * vec2<f32>(1.0)) + vec2<f32>(-t, -t * 0.1));
     let b2 = blend_lean(0.5, c1, c2);
     let m = blend_lean(0.5, b1, b2);
-    let normal = normalize(vec3<f32>(m[0], 1.0, m[1]));
 
-    // Compute globe normal & day/night factor ONCE per ocean fragment.
+    // SpecularMap wave flattening (pdxwater.shader:289-296)
+    let v_spec_map = textureSampleLevel(waterspec, s, map_uv, 0.0).a;
+    let flatten = mix(0.35, 1.0, v_spec_map);
+    var normal = normalize(vec3<f32>(m[0] * flatten * 0.6, 1.0 + (1.0 - flatten), m[1] * flatten * 0.6));
+    let bvec = vec2<f32>(m[0], m[1]) * flatten;
+    let mvec = vec3<f32>(m[2], m[3], m[4]) * (flatten * flatten);
+
     let g = calc_globe_normal(in.world.xz);
     let night_f = dnf(g);
     let day_f = 1.0 - night_f;
 
-    // Bisbee specular (the Beckmann lobe the shader builds from B/M)
-    let bvec = vec2<f32>(m[0], m[1]);
+    // LEAN Beckmann specular (pdxwater.shader:303-310 — fixed sigma components!)
     let sun_dir = calc_sun_dir_water(in.world, night_f);
     let to_cam = normalize(u.cam_pos.xyz - in.world);
     let hh = normalize(to_cam.xzy + -sun_dir.xzy);
-    let hwave = hh.xy / hh.z - bvec;
-    let sigma = vec3<f32>(m[2], m[3], m[4]) - vec3<f32>(bvec.x * bvec.x, bvec.x * bvec.y, bvec.y * bvec.y).yzx;
+    let hwave = hh.xy / max(abs(hh.z), 0.05) - bvec;
+    let sigma = mvec - vec3<f32>(bvec.x * bvec.x, bvec.y * bvec.y, bvec.x * bvec.y);
     let det = sigma.x * sigma.y - sigma.z * sigma.z;
     let e = hwave.x * hwave.x * sigma.y + hwave.y * hwave.y * sigma.x - 2.0 * hwave.x * hwave.y * sigma.z;
-    let spec = select(0.0, exp(-0.5 * e / det) / sqrt(det), det > 0.0);
-    let gloss = spec / 9.0;
+    let lean_spec = select(0.0, exp(-0.5 * e / max(det, 1e-4)) / sqrt(max(det, 1e-4)), det > 1e-4);
 
-    // CalculateSunLight on water (gloss from the B/M wave statistics)
+    // Sun specular glint + directional light
     let shadow_term = sat(day_f + night_f);
     let sun_i = u.sun_diffuse.rgb * u.sun_diffuse.a * shadow_term * day_f
-              + u.moon_diffuse.rgb * u.moon_diffuse.a * shadow_term * night_f;
+              + u.moon_diffuse.rgb * (u.moon_diffuse.a * 0.28) * shadow_term * night_f;
     let to_light = -sun_dir;
     let hv = normalize(to_cam + to_light);
     let ndl = sat(dot(normal, to_light));
     let ndh = sat(dot(normal, hv));
-    let gloss_nl = 1.0 + gloss * 8.0;
-    let fres_spec = vec3<f32>(0.010) + (vec3<f32>(1.0) - vec3<f32>(0.010)) * pow(1.0 - sat(dot(to_light, hv)), 5.0);
-    let spec_c = (gloss_nl + 2.0) / 8.0 * pow(ndh, gloss_nl) * fres_spec;
+    let spec_pow = 48.0 + sat(lean_spec) * 96.0;
+    let fres_spec = vec3<f32>(0.025) + vec3<f32>(0.975) * pow(1.0 - sat(dot(to_light, hv)), 5.0);
+    let spec_glint = pow(ndh, spec_pow) * fres_spec * sun_i * ndl * (0.65 + 0.35 * v_spec_map);
 
-    // Water body + sky cube reflection (NO_REFRACTIONS path)
+    // Deep-to-shallow ocean bathymetry + reflection cubemap (linear space)
+    let wcm_lin = to_linear(textureSampleLevel(wm, s, map_uv, 0.0).rgb);
+    let shallow_tint = to_linear(vec3<f32>(0.18, 0.44, 0.56));
+    let body = mix(wcm_lin * 1.15, mix(wcm_lin * 1.35, shallow_tint, 0.48), shallow * shallow);
+
     let eye_dir = -to_cam;
-    let reflective = textureSampleLevel(reflection_cube, s, reflect(eye_dir, normal), 0.0).rgb;
-    let f0 = sat(dot(to_cam, normal)) * 0.5;
-    let fresnel = sat(0.5 + 0.5 * pow(1.0 - f0, 10.0));
-    let wcm = textureSampleLevel(wm, s, in.uv, 0.0).rgb;
-    let body = wcm * 1.25;
-    let absorb = mix(vec3<f32>(1.0), normalize(body + vec3<f32>(0.001)), 0.85);
-    let diffuse_col = mix(body, reflective * absorb, vec3<f32>(fresnel * 0.4));
-    // CWGUI_WATER_DEBUG: isolate terms (1 = body, 2 = reflection, 3 = fresnel)
-    if (u.time.z > 1.5 && u.time.z < 2.5) { return vec4<f32>(body, 1.0); }
-    if (u.time.z > 2.5 && u.time.z < 3.5) { return vec4<f32>(reflective, 1.0); }
-    if (u.time.z > 3.5 && u.time.z < 4.5) { return vec4<f32>(vec3<f32>(fresnel), 1.0); }
-    if (u.time.z > 4.5 && u.time.z < 5.5) { return vec4<f32>(vec3<f32>(water_shore), 1.0); }
-    if (u.time.z > 5.5 && u.time.z < 6.5) { return vec4<f32>(in.uv, 0.0, 1.0); }
-    if (u.time.z > 6.5 && u.time.z < 7.5) { return vec4<f32>(wcm, 1.0); }
+    let refl_lin = to_linear(textureSampleLevel(reflection_cube, s, reflect(eye_dir, normal), 0.0).rgb);
+    let ndotv = sat(dot(to_cam, normal));
+    let fresnel = sat(0.08 + 0.42 * pow(1.0 - ndotv, 4.0));
+    var diffuse_col = mix(body, refl_lin * vec3<f32>(0.55, 0.72, 0.92), vec3<f32>(fresnel * 0.45));
 
-    // ComposeLight (standardfuncsgfx.fxh:679)
+    // Subtle coastal shoreline foam right next to land
+    let foam_band = smoothstep(0.08, 0.55, water_shore) * (1.0 - smoothstep(0.75, 1.0, water_shore));
+    let foam_wave = 0.65 + 0.35 * sin(in.world.x * 0.55 + in.world.z * 0.45 + u.time.x * 1.6);
+    diffuse_col = mix(diffuse_col, to_linear(vec3<f32>(0.62, 0.76, 0.84)), foam_band * foam_wave * 0.32);
+
+    // ComposeLight
     let amb = ambient_light(normal, night_f);
-    var v_out = ((amb + sun_i * ndl) * diffuse_col) + spec_c * sun_i * ndl;
+    var v_out = ((amb + sun_i * (0.28 + 0.72 * ndl)) * diffuse_col) + spec_glint;
 
-    // fog + day/night
+    // Distance fog + day/night terminator
     let diff = u.cam_pos.xyz - in.world;
     let vfog = 1.0 - abs(to_cam.y);
     let sqd = dot(diff, diff);
-    let fog = sat(min((sqd - 1.0) / (150.0 * 150.0 - 1.0), 0.35)) * vfog;
-    v_out = mix(v_out, vec3<f32>(0.12, 0.28, 0.6), vec3<f32>(fog));
-    let night_col = mix(v_out, v_out * 0.5, vec3<f32>(night_f * 0.85));
-    return vec4<f32>(night_col, 1.0 - water_shore);
+    let fog = sat(min((sqd - 200.0 * 200.0) / (2200.0 * 2200.0 - 200.0 * 200.0), 0.28)) * vfog * vfog;
+    v_out = mix(v_out, to_linear(vec3<f32>(0.12, 0.28, 0.6)), vec3<f32>(fog));
+    v_out = mix(v_out, nightify_water(v_out), vec3<f32>(night_f * 0.85));
+
+    return vec4<f32>(tonemap_srgb(v_out), 1.0 - water_shore);
 }
 "#;
 
-/// River ribbons — `river.shader`, drawn from the mesh the generator
-/// builds off `map/rivers.bmp`.
+/// River ribbons — `river.shader`, using `RiverSurface_diffuse_0.dds`,
+/// `colormap_water_0.dds`, `RiverSurface_masks.dds`, `RiverSurface_normal_0.dds`,
+/// and `lean1`/`lean2` animated flow with riverbank alpha feathering, lighting,
+/// day/night terminator, and Uncharted2 tonemap.
 pub const RIVER_WGSL: &str = r#"
 struct U {
     view_proj: mat4x4<f32>,
@@ -707,14 +933,19 @@ struct U {
     time: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
-@group(0) @binding(1) var water_color: texture_2d<f32>;
+@group(0) @binding(1) var river_diffuse: texture_2d<f32>;
 @group(0) @binding(2) var s: sampler;
+@group(0) @binding(3) var water_color: texture_2d<f32>;
+@group(0) @binding(4) var river_masks: texture_2d<f32>;
+@group(0) @binding(5) var river_normal: texture_2d<f32>;
+@group(0) @binding(6) var lean1: texture_2d<f32>;
+@group(0) @binding(7) var lean2: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) uv: vec2<f32>,
-    @location(2) fade: f32,
+    @location(2) world_uv: vec2<f32>,
 };
 
 @vertex
@@ -722,26 +953,95 @@ fn vs(@location(0) p: vec4<f32>, @location(1) uv_tan: vec4<f32>) -> VsOut {
     var out: VsOut;
     out.pos = u.view_proj * vec4<f32>(p.xyz, 1.0);
     out.world = p.xyz;
+    // river.shader:213-214: along-river U, cross-river V in [0, 1]
     out.uv = vec2<f32>(uv_tan.x * 0.15, uv_tan.y);
-    out.fade = sat(1.0 - uv_tan.y);
+    out.world_uv = (p.xz + vec2<f32>(0.5)) / u.map_size.xy;
     return out;
 }
 
 fn sat(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
+fn sat3(v: vec3<f32>) -> vec3<f32> { return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)); }
+fn fmod_loop(a: f32) -> f32 { return a - floor(a); }
+fn to_gamma(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(0.45454545)); }
+fn to_linear(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)); }
+
+fn uc2_curve(x: vec3<f32>) -> vec3<f32> {
+    let a = 0.22;
+    let b = 0.30;
+    let c = 0.10;
+    let d = 0.20;
+    let e = 0.01;
+    let f = 0.30;
+    return ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f;
+}
+
+fn tonemap_srgb(linear_col: vec3<f32>) -> vec3<f32> {
+    let exposure = 2.6;
+    let curr = uc2_curve(max(linear_col, vec3<f32>(0.0)) * exposure);
+    let white_scale = vec3<f32>(1.0) / uc2_curve(vec3<f32>(11.2));
+    return to_gamma(sat3(curr * white_scale));
+}
+
+fn calc_globe_normal(world_xz: vec2<f32>) -> vec3<f32> {
+    let x = fmod_loop((world_xz.x - 2793.0) / u.map_size.x + u.hour_sun.x);
+    var y = 1.0 - world_xz.y / u.map_size.y;
+    y = 0.17 + (0.93 - 0.17) * y;
+    y = -cos(y * 3.1415);
+    let xz_len = 1.0 - abs(y);
+    return normalize(vec3<f32>(sin(x * 6.2831) * xz_len, y, cos(x * 6.2831) * xz_len));
+}
 
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    // waterColor = tex2D(WaterColor, vWorldUV) — the river's tint
-    let uv = in.uv;
-    var nuv = uv;
-    if (uv.y < 0.5) { nuv.y = 1.0 - nuv.y; }
-    nuv.y = sat(nuv.y * 4.0 - 3.0);
-    let wc = textureSampleLevel(water_color, s, nuv, 0.0).rgb;
-    // the ribbon's cross-section alpha: the engine's waterSideAlpha
-    let side = sat(1.0 - nuv.y) * 0.8;
-    let fade = in.fade * in.fade;
-    let alpha = side * sat(fade + 0.25) * 0.85;
-    return vec4<f32>(wc * 0.9, alpha);
+    // Symmetric cross-section profile (river.shader:266-288)
+    var nuv = in.uv;
+    if (nuv.y < 0.5) { nuv.y = 1.0 - nuv.y; }
+    let edge_v = sat(nuv.y * 4.0 - 3.0);
+    let flow_u = in.uv.x - u.time.x * 0.06;
+    let bank_uv = vec2<f32>(flow_u, 1.0 - edge_v);
+
+    // Real shipped water color + animated river surface diffuse + riverbank mask
+    let world_uv = vec2<f32>(in.world_uv.x, clamp(in.world_uv.y, 0.0005, 0.9995));
+    let wc_lin = to_linear(textureSampleLevel(water_color, s, world_uv, 0.0).rgb) * 1.15;
+    let diff_lin = to_linear(textureSampleLevel(river_diffuse, s, bank_uv, 0.0).rgb);
+    let mask_sample = textureSampleLevel(river_masks, s, vec2<f32>(flow_u * 0.5, edge_v), 0.0);
+
+    var bank_mix = mask_sample.b;
+    var river_alpha = mask_sample.r;
+    if (abs(in.uv.y - 0.5) <= 0.25) {
+        bank_mix = 0.0;
+        river_alpha = 1.0;
+    }
+
+    // Animated wave normal from lean2 + riverbank normal
+    let l1 = textureSampleLevel(lean1, s, vec2<f32>(flow_u * 2.2, in.uv.y * 1.5), 0.0);
+    let l2 = textureSampleLevel(lean2, s, vec2<f32>(flow_u * 3.1, in.uv.y * 2.0) + vec2<f32>(0.0, u.time.x * 0.02), 0.0);
+    let w_nrm = normalize(vec3<f32>((l2.x * 2.0 - 1.0) * 0.5, 1.0, (l2.y * 2.0 - 1.0) * 0.5 + (l1.w - 0.5) * 0.2));
+    let b_nrm = normalize(textureSampleLevel(river_normal, s, bank_uv, 0.0).rbg - vec3<f32>(0.5));
+    let nrm = normalize(mix(w_nrm, b_nrm, bank_mix));
+
+    // Blend river water body with riverbank diffuse + specular glint
+    var col = mix(wc_lin * vec3<f32>(0.82, 1.02, 1.18), diff_lin, bank_mix * 0.65);
+
+    let g = calc_globe_normal(in.world.xz);
+    let nf = sat((dot(g, u.hour_sun.yzw) + 0.025) / 0.05);
+    let day_f = 1.0 - nf;
+    let to_cam = normalize(u.cam_pos.xyz - in.world);
+    let light_dir = normalize(vec3<f32>(0.25, 0.85, 0.45));
+    let ndl = sat(dot(nrm, light_dir));
+    let hv = normalize(to_cam + light_dir);
+    let spec = pow(sat(dot(nrm, hv)), 32.0) * (1.0 - bank_mix) * 0.12 * day_f;
+
+    let lit = col * (0.28 + 0.72 * ndl * day_f + 0.14 * nf) + vec3<f32>(spec);
+    let grey = dot(lit, vec3<f32>(0.28, 0.52, 0.20));
+    let night_lit = mix(lit, vec3<f32>(grey) * vec3<f32>(0.28, 0.58, 1.30), vec3<f32>(0.55)) * 0.24;
+    let final_lin = mix(lit, night_lit, vec3<f32>(nf * 0.85));
+
+    // Crisp riverbank alpha feathering + subtle fade when zoomed far out
+    let cam_fade = 1.0 - smoothstep(1100.0, 2200.0, u.cam_pos.y);
+    let cross_feather = smoothstep(0.0, 0.22, 0.5 - abs(in.uv.y - 0.5));
+    let alpha = sat(river_alpha * cross_feather * 0.88 * cam_fade);
+    return vec4<f32>(tonemap_srgb(final_lin), alpha);
 }
 "#;
 
