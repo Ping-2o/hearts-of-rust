@@ -12,7 +12,7 @@ use crate::panel_focus::{
     build_focus_screen, focus_tooltip_lines, handle_focus_click, FocusPanelAction, FocusPanelState,
 };
 use crate::panel_politics::{
-    append_politics_interactive, build_decisions_screen, handle_decisions_click,
+    build_decisions_screen, build_politics_screen, handle_decisions_click,
     handle_politics_click, DecisionRowData, DecisionsAction, DecisionsPanelState, PoliticsAction,
     PoliticsPanelState,
 };
@@ -20,7 +20,7 @@ use crate::panel_tech::{
     build_tech_screen, handle_tech_click, tech_tooltip_lines, TechPanelAction, TechPanelState,
 };
 use crate::screens::{Screen, TextureSink, Ui, UiViewState};
-use crate::ui_bind::format_manpower;
+use crate::ui_bind::{build_diplomacy_bindings, build_state_view_bindings, format_manpower};
 use crate::ui_widgets::TooltipContent;
 use cw_world::decisions_rt::DecisionView;
 use cw_world::economy::compute_country_economy;
@@ -103,9 +103,15 @@ pub fn build_panel_screen(
     let tag = view.player_tag();
     match name {
         "countrypoliticsview" => {
-            let mut screen = Screen::load(ui, name, vp, state, sink)?;
-            append_politics_interactive(&mut screen, ui, &view.world, tag, panels.pol, vp_size, sink);
-            Ok(screen)
+            build_politics_screen(ui, &view.world, tag, state, panels.pol, vp, sink)
+        }
+        "countrystateview" => {
+            let bindings = build_state_view_bindings(state);
+            Screen::load_with_bindings(ui, name, vp, state, &bindings, sink)
+        }
+        "countrydiplomacyview" => {
+            let bindings = build_diplomacy_bindings(&view.world, &ui.loc, tag);
+            Screen::load_with_bindings(ui, name, vp, state, &bindings, sink)
         }
         "focus_tree" => Ok(build_focus_screen(ui, &view.world, tag, panels.focus, vp_size, sink)),
         "countrytechnologyview" => {

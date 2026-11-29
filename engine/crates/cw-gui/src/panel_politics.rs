@@ -162,6 +162,7 @@ pub fn build_politics_screen(
 /// laws & advisors (`country_politics_idea_category_entry` / `political_idea_entry`),
 /// and optional idea picker (`political_ideas_window`) onto an existing
 /// `countrypoliticsview` [`Screen`].
+#[allow(dead_code)]
 pub fn append_politics_interactive(
     screen: &mut Screen,
     ui: &Ui,
@@ -354,8 +355,8 @@ fn build_politics_bindings(
         b.shown.insert("focus_cost".into());
         b.shown.insert("pol_power_icon".into());
     } else {
-        b.texts
-            .insert("title".into(), "Select a National Focus".into());
+        // Leave `active_goal/title` on its `.gui` loc key (`POLITICS_ACTIVE_GOAL`) so we
+        // don't clobber sibling `national_spirit/title` (`POLITICS_NATIONAL_SPIRIT`).
         b.sprites
             .insert("goal_icon".into(), "GFX_goal_unknown".into());
         b.hidden.insert("progress".into());
@@ -363,6 +364,7 @@ fn build_politics_bindings(
         b.hidden.insert("focus_cost".into());
         b.hidden.insert("pol_power_icon".into());
     }
+    b.hidden.insert("faction_icon".into());
 
     // Leader portrait override when available in character roster + GFX DB.
     if let Some(portrait) = resolve_leader_portrait(ui, world, country_state, &state.ruling_ideology)
@@ -1221,6 +1223,7 @@ fn slot_display_name(ui: &Ui, slot: &str) -> String {
         .unwrap_or_else(|| pretty_id(slot))
 }
 
+#[allow(dead_code)]
 fn synthesize_view_state(ui: &Ui, world: &cw_world::World, tag: &str) -> UiViewState {
     let mut state = UiViewState {
         player_tag: tag.to_string(),
@@ -1260,6 +1263,7 @@ fn synthesize_view_state(ui: &Ui, world: &cw_world::World, tag: &str) -> UiViewS
     state
 }
 
+#[allow(dead_code)]
 fn find_widget_rect(screen: &Screen, name: &str) -> Option<(f32, f32, f32, f32)> {
     screen
         .widgets
@@ -1268,6 +1272,7 @@ fn find_widget_rect(screen: &Screen, name: &str) -> Option<(f32, f32, f32, f32)>
         .map(|w| w.rect)
 }
 
+#[allow(dead_code)]
 fn clamp_scissor(rect: (f32, f32, f32, f32), viewport: (f32, f32)) -> [u32; 4] {
     let x0 = rect.0.max(0.0).min(viewport.0);
     let y0 = rect.1.max(0.0).min(viewport.1);

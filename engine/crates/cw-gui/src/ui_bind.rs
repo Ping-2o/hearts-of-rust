@@ -95,6 +95,7 @@ pub fn is_widget_hidden(window: &str, name: &str, state: &UiViewState) -> bool {
         },
         "countrypoliticsview" => match name {
             "original_in_faction"
+            | "faction_icon"
             | "power_balance_button"
             | "nat_spirit_glow_overlay"
             | "continuous_glow"
@@ -237,12 +238,20 @@ pub fn text_override(
             }
             "leader_name" => {
                 if !state.leader_name.is_empty() {
-                    Some(state.leader_name.clone())
+                    Some(
+                        loc.get(&state.leader_name)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| state.leader_name.clone()),
+                    )
                 } else {
                     None
                 }
             }
-            "faction_name" => state.faction_name.clone(),
+            "faction_name" => state.faction_name.as_ref().map(|f| {
+                loc.get(f)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| f.clone())
+            }),
             _ => None,
         },
         "countrystateview" => match name {
@@ -348,7 +357,6 @@ pub fn fill_override(window: &str, name: &str, state: &UiViewState) -> Option<f3
 /// Build live [`GuiBindings`] for the shipped `countrystateview` `.gui` window,
 /// binding state header fields and stamping real `state_building_entry` and
 /// `state_shared_slot_building_entry` templates.
-#[allow(dead_code)]
 pub fn build_state_view_bindings(state: &UiViewState) -> GuiBindings {
     let mut b = GuiBindings::default();
     b.hidden.insert("resistance_container".into());
@@ -462,7 +470,6 @@ fn make_shared_slot_entry(id: &str, label: &str, frame: u32, idx: usize) -> Grid
 /// Build live [`GuiBindings`] for `countrydiplomacyview`, hiding the overlapping
 /// detail panels by default and populating `countries_grid` with real
 /// `diplomacy_country_list_country_entry` templates (flags, localized names, ideology).
-#[allow(dead_code)]
 pub fn build_diplomacy_bindings(world: &World, loc: &LocDb, player_tag: &str) -> GuiBindings {
     let mut b = GuiBindings::default();
     b.hidden.insert("country_info".into());
