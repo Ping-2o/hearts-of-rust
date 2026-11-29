@@ -37,6 +37,7 @@ pub mod runtime;
 pub mod economy;
 pub mod decisions_rt;
 pub mod units;
+pub mod recruit;
 
 pub use commands::{PendingEvent, PendingEventOption, PlayerCommand, TickOutcome};
 pub use tick::{HistoryRunner, HistoryRunnerState};
