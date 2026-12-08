@@ -8,10 +8,11 @@
 //! immediately.
 
 use crate::ui_bind::{
-    build_flag_rgba, build_pie_chart_rgba, decode_image_file, fill_override, frame_override,
-    is_widget_hidden, normalize_tex_path, text_override,
+    apply_mask, build_flag_rgba, build_pie_chart_rgba, decode_image_file, expand_loc,
+    fill_override, frame_override, is_widget_hidden, normalize_tex_path, text_override,
 };
 pub use crate::ui_bind::UiViewState;
+use crate::ui_widgets::ScrollbarGeom;
 
 use cw_ui::fonts::{FontDb, MergedFont};
 use cw_ui::loc::{styled_runs, LocDb};
@@ -264,6 +265,10 @@ enum ResolvedSprite {
         fill: Option<(TexId, u32, u32)>,
         horizontal: bool,
     },
+    LineChart {
+        values: Vec<f32>,
+        color: [f32; 4],
+    },
 }
 
 impl Screen {
@@ -283,12 +288,39 @@ impl Screen {
     /// visibility, live text, sprite/flag/frame/fill overrides, semantic click IDs,
     /// hover tooltips, scroll offsets, prerequisite connector lines, and dynamic
     /// `.gui` template stamping).
+    ///
+    /// Animation time is taken from the process-wide monotonic clock so
+    /// `frameAnimatedSpriteType` widgets play in the running game. Tests that
+    /// need a fixed frame use [`Screen::load_with_bindings_at`].
     pub fn load_with_bindings(
         ui: &Ui,
         window: &str,
         viewport: (f32, f32, f32, f32),
         state: &UiViewState,
         bindings: &GuiBindings,
+        sink: &mut impl TextureSink,
+    ) -> Result<Screen, String> {
+        Self::load_with_bindings_at(
+            ui,
+            window,
+            viewport,
+            state,
+            bindings,
+            animation_clock_secs(),
+            sink,
+        )
+    }
+
+    /// Deterministic variant of [`Screen::load_with_bindings`] with an explicit
+    /// animation `time` in seconds (used to advance `frameAnimatedSpriteType`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_bindings_at(
+        ui: &Ui,
+        window: &str,
+        viewport: (f32, f32, f32, f32),
+        state: &UiViewState,
+        bindings: &GuiBindings,
+        time: f32,
         sink: &mut impl TextureSink,
     ) -> Result<Screen, String> {
         let root = ui
@@ -314,6 +346,7 @@ impl Screen {
             state,
             bindings,
             false,
+            time,
             sink,
         );
         Ok(s)
@@ -359,6 +392,7 @@ impl Screen {
             state,
             bindings,
             true,
+            animation_clock_secs(),
             sink,
         );
         self.dirty = true;
@@ -376,6 +410,7 @@ impl Screen {
         state: &UiViewState,
         bindings: &GuiBindings,
         is_template_root: bool,
+        time: f32,
         sink: &mut impl TextureSink,
     ) {
         let wname = w.name();
@@ -473,6 +508,37 @@ impl Screen {
                         horizontal: def.horizontal(),
                     }
                 }
+                SpriteKind::MaskedSprite | SpriteKind::MaskingTexture => {
+                    let base_rel = def.texture().or_else(|| def.texture_file1());
+                    let mask_rel = def.masking_texture();
+                    let key = TexKey::Sprite(format!(
+                        "masked:{}|{}",
+                        base_rel.unwrap_or(""),
+                        mask_rel.unwrap_or("")
+                    ));
+                    let entry = if let Some(hit) = sink.get(&key) {
+                        Some(hit)
+                    } else {
+                        let base = base_rel
+                            .and_then(|rel| normalize_tex_path(&ui.game_dir, rel))
+                            .and_then(|p| decode_image_file(&p));
+                        let mask = mask_rel
+                            .and_then(|rel| normalize_tex_path(&ui.game_dir, rel))
+                            .and_then(|p| decode_image_file(&p));
+                        base.map(|base| sink.upload(key, &apply_mask(&base, mask.as_ref())))
+                    };
+                    match entry {
+                        Some(tex) => ResolvedSprite::Single { tex, is_tile: false },
+                        None => ResolvedSprite::None,
+                    }
+                }
+                SpriteKind::LineChart => ResolvedSprite::LineChart {
+                    values: def.numeric_series(),
+                    color: def
+                        .color()
+                        .map(|c| [c[0], c[1], c[2], 1.0])
+                        .unwrap_or([0.80, 0.75, 0.30, 1.0]),
+                },
                 _ => {
                     let entry = def
                         .texture()
@@ -503,6 +569,7 @@ impl Screen {
                     ResolvedSprite::ProgressBar { bg, fill, .. } => bg
                         .or(*fill)
                         .map(|(_, tw, th)| (tw as f32, th as f32)),
+                    ResolvedSprite::LineChart { .. } => None,
                     ResolvedSprite::None => None,
                 }),
             Some(SpriteKind::PieChart) => {
@@ -562,6 +629,26 @@ impl Screen {
             y -= size.1 * 0.5;
         }
 
+        // Scrollbar thumb geometry: the `.gui` `slider` child is repositioned
+        // along the track from the bound scroll value (or `startValue`).
+        let scrollbar_geom = if w.kind.is_scrollbar() {
+            let value = if wname.is_empty() {
+                None
+            } else {
+                bindings.scroll_offsets.get(wname).map(|(sx, sy)| {
+                    if w.scroll_horizontal() {
+                        *sx
+                    } else {
+                        *sy
+                    }
+                })
+            }
+            .unwrap_or_else(|| w.scroll_start_value());
+            Some(ScrollbarGeom::from_widget(w, value))
+        } else {
+            None
+        };
+
         // 6. Frame selection (0-based, clamped to 0..frames).
         let raw_frame = if wname.is_empty() {
             None
@@ -569,7 +656,16 @@ impl Screen {
             bindings.frames.get(wname).copied()
         }
         .or_else(|| frame_override(window, wname, state))
-        .unwrap_or_else(|| w.frame().map(|f| f.saturating_sub(1)).unwrap_or(0));
+        .unwrap_or_else(|| {
+            // `frameAnimatedSpriteType` plays at `animation_rate_fps` unless a
+            // binding or game-state override pinned a frame above.
+            if kind == Some(SpriteKind::FrameAnimatedSprite) {
+                if let Some(def) = sprite_def {
+                    return animation_frame(def, frames, time);
+                }
+            }
+            w.frame().map(|f| f.saturating_sub(1)).unwrap_or(0)
+        });
         let frame = if raw_frame >= frames { 0 } else { raw_frame };
 
         // 7. Quad emission.
@@ -656,9 +752,19 @@ impl Screen {
                     });
                 }
             }
+            ResolvedSprite::LineChart { values, color } => {
+                self.push_line_chart(
+                    (x, y),
+                    size,
+                    &values,
+                    color,
+                    scissor,
+                    sink,
+                    &mut widget_quads,
+                );
+            }
             ResolvedSprite::None => {}
         }
-
         // 8. Text layer (`instantTextBoxType` / `textBoxType` / `editBoxType`) and `buttonText`.
         if w.kind.is_text() {
             let added = self.push_text(ui, window, w, (x, y), size, scissor, state, bindings, sink);
@@ -706,8 +812,14 @@ impl Screen {
         };
         let tooltip = if wname.is_empty() {
             None
+        } else if let Some(t) = bindings.tooltips.get(wname) {
+            Some(t.clone())
         } else {
-            bindings.tooltips.get(wname).cloned()
+            // `.gui` `tooltip` / `tooltip_text` is a loc key (sometimes already
+            // a literal); expand it against the live view state.
+            w.tooltip_key()
+                .map(|key| resolve_tooltip(&ui.loc, key, state))
+                .filter(|(title, body)| !title.is_empty() || !body.is_empty())
         };
         let is_button = w.kind.is_button() || click_id.is_some();
         let always_transparent = if click_id.is_some() {
@@ -747,11 +859,38 @@ impl Screen {
             (size.1 - mt - mb).max(0.0),
         );
         for c in &w.children {
-            let child_parent = if c.kind.is_background() {
+            let mut child_parent = if c.kind.is_background() {
                 own_rect
             } else {
                 inset_rect
             };
+            if let Some(geom) = scrollbar_geom {
+                let cn = c.name();
+                let is_track = w
+                    .track_name()
+                    .map(|n| n.eq_ignore_ascii_case(cn))
+                    .unwrap_or(false);
+                let is_slider = w
+                    .slider_name()
+                    .map(|n| n.eq_ignore_ascii_case(cn))
+                    .unwrap_or(false);
+                if is_track {
+                    child_parent = own_rect;
+                } else if is_slider {
+                    let thumb = geom.thumb_rect(own_rect);
+                    // Cancel the slider child's own .gui position so it lands
+                    // exactly on the computed thumb rect.
+                    let ((px, px_pct), (py, py_pct)) = c.position_raw();
+                    let off_x = if px_pct { 0 } else { px };
+                    let off_y = if py_pct { 0 } else { py };
+                    child_parent = (
+                        thumb.0 - off_x as f32,
+                        thumb.1 - off_y as f32,
+                        thumb.2,
+                        thumb.3,
+                    );
+                }
+            }
             self.walk(
                 ui,
                 window,
@@ -762,6 +901,7 @@ impl Screen {
                 state,
                 bindings,
                 false,
+                time,
                 sink,
             );
         }
@@ -809,6 +949,7 @@ impl Screen {
                         viewport,
                         scroll,
                         state,
+                        time,
                         sink,
                     );
                 }
@@ -905,6 +1046,93 @@ impl Screen {
         }
     }
 
+    /// Emit a `lineChartType`: a faint 4-line horizontal grid plus a step
+    /// polyline through the numeric series, normalized to its own min..max
+    /// (a flat series sits on the mid line). Every segment is an axis-aligned
+    /// quad so it clips under the widget scissor like all other UI quads.
+    #[allow(clippy::too_many_arguments)]
+    fn push_line_chart(
+        &mut self,
+        pos: (f32, f32),
+        size: (f32, f32),
+        values: &[f32],
+        color: [f32; 4],
+        scissor: Option<[u32; 4]>,
+        sink: &mut impl TextureSink,
+        widget_quads: &mut Vec<usize>,
+    ) {
+        let (x, y) = pos;
+        let (w, h) = size;
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let white = resolve_white_1x1(sink);
+        let emit = |quads: &mut Vec<ScreenQuad>,
+                        wq: &mut Vec<usize>,
+                        qx: f32,
+                        qy: f32,
+                        qw: f32,
+                        qh: f32,
+                        col: [f32; 4]| {
+            if qw <= 0.0 || qh <= 0.0 {
+                return;
+            }
+            wq.push(quads.len());
+            quads.push(ScreenQuad {
+                pos: (qx, qy),
+                size: (qw, qh),
+                texture: white,
+                uv: (0.0, 0.0, 1.0, 1.0),
+                color: col,
+                desat: 0.0,
+                scissor,
+            });
+        };
+
+        // Faint grid.
+        let grid = [1.0, 1.0, 1.0, 0.10];
+        for i in 0..=4 {
+            let gy = (y + h * i as f32 / 4.0).min(y + h - 1.0);
+            emit(&mut self.quads, widget_quads, x, gy, w, 1.0, grid);
+        }
+        if values.len() < 2 {
+            return;
+        }
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &v in values {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if !lo.is_finite() {
+            return;
+        }
+        if (hi - lo).abs() < 1e-6 {
+            let mid = (lo + hi) * 0.5;
+            lo = mid - 1.0;
+            hi = mid + 1.0;
+        }
+        let n = values.len();
+        let px = |i: usize| x + w * i as f32 / (n - 1) as f32;
+        let py = |v: f32| {
+            let v = if v.is_finite() { v } else { lo };
+            let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+            (y + h - t * h).clamp(y, y + h - 1.0)
+        };
+        for i in 0..n - 1 {
+            let x0 = px(i);
+            let x1 = px(i + 1);
+            let y0 = py(values[i]);
+            let y1 = py(values[i + 1]);
+            // horizontal segment at y0
+            emit(&mut self.quads, widget_quads, x0, y0, (x1 - x0).max(1.0), 1.5, color);
+            // vertical connector at x1
+            let (top, bot) = if y1 < y0 { (y1, y0) } else { (y0, y1) };
+            emit(&mut self.quads, widget_quads, x1, top, 1.5, (bot - top).max(1.0), color);
+        }
+    }
+
     /// Dynamically stamp `.gui` template entries inside a `gridBoxType`,
     /// `overlappingElementsBoxType`, `smoothListboxType`/`listBoxType`, or
     /// `containerWindowType`, with scissor culling and scroll offset support.
@@ -919,6 +1147,7 @@ impl Screen {
         viewport: (f32, f32, f32, f32),
         scroll: (f32, f32),
         state: &UiViewState,
+        time: f32,
         sink: &mut impl TextureSink,
     ) {
         if container_scissor[2] == 0 || container_scissor[3] == 0 {
@@ -946,6 +1175,7 @@ impl Screen {
                         state,
                         &entry.bindings,
                         true,
+                        time,
                         sink,
                     );
                 }
@@ -1002,6 +1232,7 @@ impl Screen {
                             state,
                             &entry.bindings,
                             true,
+                            time,
                             sink,
                         );
                     }
@@ -1062,6 +1293,7 @@ impl Screen {
                         state,
                         &entry.bindings,
                         true,
+                        time,
                         sink,
                     );
                 }
@@ -1104,6 +1336,7 @@ impl Screen {
                             state,
                             &entries[ei].bindings,
                             true,
+                            time,
                             sink,
                         );
                     }
@@ -1132,6 +1365,7 @@ impl Screen {
                             state,
                             &entries[ei].bindings,
                             true,
+                            time,
                             sink,
                         );
                     }
@@ -1172,6 +1406,7 @@ impl Screen {
                         state,
                         &entry.bindings,
                         true,
+                        time,
                         sink,
                     );
                 }
@@ -1390,6 +1625,11 @@ impl Screen {
         if resolved.is_empty() {
             return 0;
         }
+        // Expand `$VAR$` / `[Scripted.Command]` against the live view state.
+        let resolved = expand_loc(&resolved, &ui.loc, state);
+        if resolved.is_empty() {
+            return 0;
+        }
         let Some(loaded) = ui.load_font_uploaded(font_name, sink) else {
             return 0;
         };
@@ -1437,6 +1677,7 @@ impl Screen {
             &format,
             &valign,
             clip_horiz,
+            w.truncate(),
             true,
             scissor,
         )
@@ -1479,6 +1720,10 @@ impl Screen {
         if resolved.is_empty() {
             return 0;
         }
+        let resolved = expand_loc(&resolved, &ui.loc, state);
+        if resolved.is_empty() {
+            return 0;
+        }
         let Some(loaded) = ui.load_font_uploaded(font_name, sink) else {
             return 0;
         };
@@ -1505,6 +1750,7 @@ impl Screen {
             "center",
             false,
             false,
+            false,
             scissor,
         )
     }
@@ -1526,6 +1772,7 @@ impl Screen {
         format: &str,
         valign: &str,
         clip_horiz: bool,
+        ellipsis: bool,
         word_wrap: bool,
         scissor: Option<[u32; 4]>,
     ) -> usize {
@@ -1539,6 +1786,17 @@ impl Screen {
             match lookup_glyph(font, ch) {
                 Some((si, g)) => (si, g.xadvance as f32),
                 None => (usize::MAX, space_adv),
+            }
+        };
+        let advance_of = |ch: char, si: usize| -> f32 {
+            if si != usize::MAX {
+                font.sources
+                    .get(si)
+                    .and_then(|src| src.glyph(ch as u32))
+                    .map(|g| g.xadvance as f32)
+                    .unwrap_or(space_adv)
+            } else {
+                space_adv
             }
         };
 
@@ -1642,6 +1900,31 @@ impl Screen {
         );
         if !cur.is_empty() || lines.is_empty() {
             lines.push(cur);
+        }
+
+        // `truncate = yes`: clip each overlong line and append `…` (or `.`
+        // when the font has no ellipsis glyph) so the cut is legible.
+        if ellipsis {
+            let ell_char = if lookup_glyph(font, '…').is_some() { '…' } else { '.' };
+            let ell_adv = lookup_glyph(font, ell_char)
+                .map(|(_, g)| g.xadvance as f32)
+                .unwrap_or(0.0);
+            for line in lines.iter_mut() {
+                let advances: Vec<f32> =
+                    line.iter().map(|(c, _, si)| advance_of(*c, *si)).collect();
+                let cut = ellipsis_cut(&advances, max_w, ell_adv);
+                if cut >= line.len() {
+                    continue;
+                }
+                let last_color = line
+                    .get(cut.saturating_sub(1))
+                    .map(|(_, col, _)| *col)
+                    .unwrap_or(base);
+                line.truncate(cut);
+                if let Some((si, _)) = lookup_glyph(font, ell_char) {
+                    line.push((ell_char, last_color, si));
+                }
+            }
         }
 
         // `maxHeight` clip: keep the lines that fit.
@@ -1846,6 +2129,37 @@ impl Screen {
     }
 }
 
+/// Process-wide monotonic clock used for `frameAnimatedSpriteType` playback.
+/// The epoch is initialised on first use so every `Screen` shares one timeline.
+fn animation_clock_secs() -> f32 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32()
+}
+
+/// 0-based animation frame of `def` at `time` seconds, honouring
+/// `animation_rate_fps` / `animation_time`, `looping` and `pause_on_loop`.
+fn animation_frame(def: &SpriteDef, frames: u32, time: f32) -> u32 {
+    if frames <= 1 || !time.is_finite() || time <= 0.0 {
+        return 0;
+    }
+    let per = def.frame_duration().max(1e-4);
+    let pause = if def.looping() { def.pause_on_loop().max(0.0) } else { 0.0 };
+    let cycle = per * frames as f32 + pause;
+    if def.looping() {
+        let t = time % cycle.max(per);
+        if t >= per * frames as f32 {
+            // parked on the last frame during the pause
+            frames - 1
+        } else {
+            (t / per) as u32 % frames
+        }
+    } else {
+        ((time / per) as u32).min(frames - 1)
+    }
+}
+
 #[inline]
 fn resolve_white_1x1(sink: &mut impl TextureSink) -> TexId {
     let key = TexKey::Sprite("__white_1x1__".to_string());
@@ -1918,6 +2232,20 @@ fn point_in_rect(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
     ww > 0.0 && wh > 0.0 && x >= wx && y >= wy && x < wx + ww && y < wy + wh
 }
 
+/// Number of leading glyphs of `advances` that fit in `max_w` while leaving
+/// room for an ellipsis glyph of width `ell_adv`. Returns `advances.len()`
+/// when the whole line fits.
+fn ellipsis_cut(advances: &[f32], max_w: f32, ell_adv: f32) -> usize {
+    let mut acc = 0.0f32;
+    for (i, &adv) in advances.iter().enumerate() {
+        if acc + adv + ell_adv > max_w {
+            return i;
+        }
+        acc += adv;
+    }
+    advances.len()
+}
+
 /// UV sub-rect for 0-based `frame` out of `frames` (horizontal default,
 /// vertical when `frame_dir_y == true`; `SPRITE_QUAD_LAW.md` Q4).
 #[inline]
@@ -1932,6 +2260,23 @@ fn frame_uv(frame: u32, frames: u32, frame_dir_y: bool) -> (f32, f32, f32, f32) 
     } else {
         (f * step, 0.0, (f + 1.0) * step, 1.0)
     }
+}
+
+/// Resolve a `.gui` tooltip loc key into `(title, body_lines)` against the live
+/// view state. Multi-line tooltips split on `\n`; the first non-empty line is
+/// the title and the rest are body lines (empty lines dropped).
+fn resolve_tooltip(loc: &LocDb, key: &str, state: &UiViewState) -> (String, Vec<String>) {
+    let base = loc
+        .get(key)
+        .map(str::to_string)
+        .unwrap_or_else(|| key.to_string());
+    let expanded = expand_loc(&base, loc, state);
+    let mut lines = expanded
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .filter(|l| !l.is_empty());
+    let title = lines.next().unwrap_or_default();
+    (title, lines.collect())
 }
 
 /// O(1) ASCII fast-path glyph lookup across a `MergedFont`'s sources.
@@ -2192,6 +2537,7 @@ mod tests {
             "left",
             "center",
             false,
+            false,
             true,
             None,
         );
@@ -2220,6 +2566,7 @@ mod tests {
             "left",
             "top",
             true,
+            false,
             true,
             None,
         );
@@ -2376,6 +2723,13 @@ mod tests {
                     name = "GFX_spr_b"
                     texturefile = "gfx/interface/spr_b.tga"
                     noOfFrames = 4
+                }
+                frameAnimatedSpriteType = {
+                    name = "GFX_anim"
+                    texturefile = "gfx/interface/spr_b.tga"
+                    noOfFrames = 4
+                    animation_rate_fps = 2
+                    looping = yes
                 }
                 progressbartype = {
                     name = "GFX_test_pbar"
@@ -2856,6 +3210,212 @@ mod tests {
         assert_eq!(st.rect, (250.0, 240.0, 80.0, 40.0));
         assert_eq!(screen.quads[st.quads[0]].scissor, Some([200, 200, 200, 100]));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn line_chart_emits_grid_and_step_segments() {
+        let mut screen = Screen {
+            quads: Vec::new(),
+            widgets: Vec::new(),
+            text_quads: 0,
+            dirty: false,
+        };
+        let mut sink = DummySink::new();
+        let mut wq = Vec::new();
+        screen.push_line_chart(
+            (10.0, 20.0),
+            (100.0, 40.0),
+            &[0.0, 1.0, 0.5],
+            [1.0, 1.0, 0.0, 1.0],
+            None,
+            &mut sink,
+            &mut wq,
+        );
+        // 5 grid lines + (2 segments × (horizontal + vertical)) = 9 quads.
+        assert_eq!(wq.len(), 9);
+        assert_eq!(screen.quads.len(), 9);
+        // All quads stay inside the widget rect.
+        for q in &screen.quads {
+            assert!(q.pos.0 >= 10.0 && q.pos.0 <= 110.0);
+            assert!(q.pos.1 >= 20.0 && q.pos.1 <= 60.0);
+        }
+        // A single value draws only the grid.
+        let mut wq2 = Vec::new();
+        screen.push_line_chart((0.0, 0.0), (50.0, 20.0), &[1.0], [1.0; 4], None, &mut sink, &mut wq2);
+        assert_eq!(wq2.len(), 5);
+    }
+
+    #[test]
+    fn ellipsis_cut_leaves_room_for_the_ellipsis() {
+        let adv = [8.0f32; 5];
+        assert_eq!(ellipsis_cut(&adv, 100.0, 8.0), 5); // whole line fits
+        assert_eq!(ellipsis_cut(&adv, 25.0, 8.0), 2); // 2 glyphs + … = 24px
+        assert_eq!(ellipsis_cut(&adv, 8.0, 8.0), 0); // no room at all
+        assert_eq!(ellipsis_cut(&[], 10.0, 8.0), 0);
+    }
+
+    #[test]
+    fn frame_animated_sprite_advances_with_time() {
+        let gui_src = r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "anim_host"
+                    position = { x = 0 y = 0 }
+                    size = { width = 100 height = 100 }
+                    iconType = {
+                        name = "anim_icon"
+                        position = { x = 0 y = 0 }
+                        spriteType = "GFX_anim"
+                    }
+                }
+            }
+        "#;
+        let (root, ui) = make_test_ui("anim", gui_src);
+        let state = UiViewState::default();
+        let bindings = GuiBindings::default();
+        let frame_at = |t: f32| {
+            let mut sink = DummySink::new();
+            let s = Screen::load_with_bindings_at(
+                &ui,
+                "anim_host",
+                (0.0, 0.0, 100.0, 100.0),
+                &state,
+                &bindings,
+                t,
+                &mut sink,
+            )
+            .expect("load");
+            s.widgets
+                .iter()
+                .find(|w| w.name == "anim_icon")
+                .expect("anim_icon")
+                .frame
+        };
+        // 4 frames at 2 fps = 0.5 s per frame, looping every 2 s.
+        assert_eq!(frame_at(0.0), 0);
+        assert_eq!(frame_at(0.5), 1);
+        assert_eq!(frame_at(1.0), 2);
+        assert_eq!(frame_at(1.5), 3);
+        assert_eq!(frame_at(2.5), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scrollbar_slider_follows_scroll_offset() {
+        let gui_src = r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "sb_host"
+                    position = { x = 0 y = 0 }
+                    size = { width = 200 height = 100 }
+                    scrollbarType = {
+                        name = "sb"
+                        position = { x = 10 y = 10 }
+                        size = { x = 100 y = 20 }
+                        horizontal = 1
+                        minValue = 0
+                        maxValue = 1
+                        startValue = 0
+                        sliderSize = { x = 10 y = 10 }
+                        slider = "thumb"
+                        track = "trk"
+                        guiButtonType = {
+                            name = "trk"
+                            position = { x = 0 y = 0 }
+                            size = { x = 100 y = 20 }
+                            spriteType = "GFX_spr_a"
+                        }
+                        guiButtonType = {
+                            name = "thumb"
+                            position = { x = 0 y = 0 }
+                            size = { x = 10 y = 10 }
+                            spriteType = "GFX_spr_a"
+                        }
+                    }
+                }
+            }
+        "#;
+        let (root, ui) = make_test_ui("scrollbar", gui_src);
+        let state = UiViewState::default();
+        let thumb_x = |offset: f32| {
+            let mut sink = DummySink::new();
+            let mut b = GuiBindings::default();
+            b.scroll_offsets.insert("sb".into(), (offset, 0.0));
+            let s = Screen::load_with_bindings(
+                &ui,
+                "sb_host",
+                (0.0, 0.0, 200.0, 100.0),
+                &state,
+                &b,
+                &mut sink,
+            )
+            .expect("load");
+            s.widgets
+                .iter()
+                .find(|w| w.name == "thumb")
+                .expect("thumb")
+                .rect
+                .0
+        };
+        assert_eq!(thumb_x(0.0), 10.0);
+        assert_eq!(thumb_x(0.5), 55.0);
+        assert_eq!(thumb_x(1.0), 100.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gui_tooltip_and_dynamic_text_expand_from_view_state() {
+        let gui_src = r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "loc_host"
+                    position = { x = 0 y = 0 }
+                    size = { width = 300 height = 100 }
+                    iconType = {
+                        name = "tip_icon"
+                        position = { x = 10 y = 10 }
+                        size = { width = 40 height = 20 }
+                        spriteType = "GFX_spr_a"
+                        tooltip = "MY_TIP"
+                    }
+                    instantTextBoxType = {
+                        name = "greet"
+                        position = { x = 10 y = 50 }
+                        size = { width = 200 height = 20 }
+                        font = "test_font"
+                        text = "GREETING"
+                        maxWidth = 200
+                        maxHeight = 20
+                    }
+                }
+            }
+        "#;
+        let (root, mut ui) = make_test_ui("loctip", gui_src);
+        ui.loc
+            .entries
+            .insert("my_tip".into(), "Tip for [Root.GetName]".into());
+        ui.loc
+            .entries
+            .insert("greeting".into(), "Hi [Root.GetName] on $DATE$".into());
+        let mut sink = DummySink::new();
+        let state = UiViewState {
+            country_name: "Germany".into(),
+            date_text: "1936.01.01".into(),
+            ..Default::default()
+        };
+        let screen = Screen::load_with_bindings(
+            &ui,
+            "loc_host",
+            (0.0, 0.0, 300.0, 100.0),
+            &state,
+            &GuiBindings::default(),
+            &mut sink,
+        )
+        .expect("load");
+        let tip = screen.hovered_tooltip(20.0, 15.0).expect("tooltip");
+        assert_eq!(tip.0, "Tip for Germany");
+        assert!(screen.text_quads > 0, "dynamic text must emit glyph quads");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
