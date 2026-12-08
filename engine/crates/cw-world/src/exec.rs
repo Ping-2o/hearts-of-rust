@@ -331,6 +331,71 @@ pub struct CountryState {
     /// bonus surface: category-matched, Σ capped at
     /// MAX_TECH_SHARING_BONUS — session-47 research evidence).
     pub tech_bonuses: Vec<TechBonus>,
+    // ---- S7 coverage batch (fidelity/script-vm): effects whose
+    // start-state result is a recorded value, plus the trigger
+    // stores they feed. Semantics from documentation/
+    // effects_documentation.md + triggers_documentation.html.
+    /// `add_manpower = N` (STATE, COUNTRY): country manpower pool
+    /// accumulator.
+    pub manpower: f64,
+    /// `add_opinion_modifier = { target = TAG modifier = X }`:
+    /// target tag → the opinion modifier names added toward it.
+    pub opinion_modifiers: BTreeMap<String, BTreeSet<String>>,
+    /// `add_relation_modifier = { target = TAG modifier = X }`.
+    pub relation_modifiers: BTreeMap<String, BTreeSet<String>>,
+    /// `add_opinion = { target = TAG value = N }` / raw opinion
+    /// values (has_opinion reads them).
+    pub opinions: BTreeMap<String, f64>,
+    /// `add_non_aggression_pact = TAG` / `non_aggression_pact`:
+    /// countries this country has a non-aggression pact with.
+    pub non_aggression_pacts: BTreeSet<String>,
+    /// `set_government_in_exile = yes` (is_government_in_exile).
+    pub government_in_exile: bool,
+    /// `set_character_flag = { character = X flag = Y }`:
+    /// character id → flags.
+    pub character_flags: BTreeMap<String, BTreeSet<String>>,
+    /// `save_event_target_as = NAME` / `save_global_event_target_as`:
+    /// name → the saved scope's tag.
+    pub event_targets: BTreeMap<String, String>,
+    pub global_event_targets: BTreeMap<String, String>,
+    /// `add_core_of = TAG` (STATE scope) / `add_state_core`:
+    /// states made core of this country.
+    pub added_cores: BTreeSet<i64>,
+    /// `transfer_state` / `transfer_state_to` records, in order:
+    /// (state id, new owner tag).
+    pub state_transfers: Vec<(i64, String)>,
+    /// `add_claim_by = TAG` (STATE scope): claimant → claimed
+    /// states (is_claimed_by).
+    pub claims_by: BTreeMap<String, BTreeSet<i64>>,
+    /// `annex_country = { target = TAG }`.
+    pub annexed: BTreeSet<String>,
+    /// `release = TAG` / `release_puppet`.
+    pub released: BTreeSet<String>,
+    /// `create_equipment_variant = { name = X … }` names.
+    pub equipment_variants: Vec<String>,
+    /// `activate_mission = X` ids.
+    pub activated_missions: Vec<String>,
+    /// `add_ai_strategy = { type = T id = I value = N }`.
+    pub ai_strategies: Vec<(String, String, f64)>,
+    /// `set_rule = { <rule> = yes }` overrides.
+    pub rules: BTreeMap<String, bool>,
+    /// `create_ship = { type = … name = … }` names/types.
+    pub created_ships: Vec<String>,
+    /// `add_offsite_building = { type = T level = N }`.
+    pub offsite_buildings: Vec<(String, i64)>,
+    /// `add_resource = { type = T amount = N state = S }`:
+    /// state → resource → amount.
+    pub state_resources: BTreeMap<i64, BTreeMap<String, i64>>,
+    /// `set_nationality = { character = X target_country = Y }`:
+    /// character → new country.
+    pub nationality_changes: BTreeMap<String, String>,
+    /// `political_power_growth` (political_power_growth trigger):
+    /// the daily PP growth accumulator, set by effects/modifiers.
+    pub political_power_growth: f64,
+    /// `set_war_support`-style support for `surrender_progress`
+    /// (the surrender machinery accumulates in play; a history
+    /// effect may seed it).
+    pub surrender_progress: f64,
 }
 
 /// One research slot's runtime state — the save `technology.slots`
@@ -649,8 +714,36 @@ fn round_var(st: &mut CountryState, kind: &str, name: &str) {
     }
 }
 
-fn as_f64(v: &Val) -> Option<f64> {
-    match v {
+/// Deterministic stand-in for the engine RNG behind `random`,/// `random_list` and `random_state`. The engine draws from a seeded
+/// scope RNG; the seed is not part of the script data, so this model
+/// derives a stable uniform value in `[0,1)` from the block index and
+/// the evaluating tag. Same input → same choice, which keeps
+/// start-state execution reproducible and testable.
+fn roll01(salt: u32, tag: &str) -> f64 {
+    // FNV-1a over the tag, mixed with the salt.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in tag.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= salt as u64;
+    h = h.wrapping_mul(0x100000001b3);
+    h ^= h >> 33;
+    // take the top 53 bits → exact f64 in [0,1)
+    ((h >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+/// Numeric comparison by engine operator lexeme (`=`, `>`, `<`; other
+/// lexemes fall back to equality, matching the reader's accepted set).
+fn cmp_f64(have: f64, want: f64, op: u16) -> bool {
+    match cw_parser::reader::Op::from_lexeme(op) {
+        cw_parser::reader::Op::GreaterThan => have > want,
+        cw_parser::reader::Op::LessThan => have < want,
+        _ => (have - want).abs() < 1e-9,
+    }
+}
+
+fn as_f64(v: &Val) -> Option<f64> {    match v {
         Val::F32(x) | Val::F64(x) => Some(*x),
         Val::I32(x) => Some(*x as f64),
         Val::I64(x) => Some(*x as f64),
@@ -750,6 +843,81 @@ fn elements_text(doc: &Doc, idx: u32) -> Vec<String> {
         }
     }
     out
+}
+
+/// The text value of the first member named `key` in container `idx`.
+fn child_text(doc: &Doc, idx: u32, key: &str) -> Option<String> {
+    for f in doc.members(idx) {
+        if f.key.as_deref().map_or(false, |k| k.eq_ignore_ascii_case(key)) {
+            return as_text(&f.val);
+        }
+    }
+    None
+}
+
+/// Substitute `[NAME]` placeholders in a meta_effect template string
+/// from the parameter map. `None` when a placeholder has no parameter
+/// (or the parameter itself is a runtime loc command, i.e. it still
+/// contains a bracket after substitution).
+fn subst_params(s: &str, params: &BTreeMap<String, String>) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(']') else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let name = &after[..close];
+        let key = name.to_ascii_uppercase();
+        let Some(v) = params.get(&key) else { return None };
+        if v.contains('[') {
+            // the parameter resolves at runtime (loc command) — the
+            // resulting script text is not statically known
+            return None;
+        }
+        out.push_str(v);
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Serialize one parsed block back to script text with meta_effect
+/// parameter substitution. `None` when a template slot cannot be
+/// resolved statically.
+fn serialize_with_params(
+    doc: &Doc,
+    idx: u32,
+    params: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut out = String::new();
+    for m in doc.members(idx) {
+        let key = m.key.as_deref()?;
+        let key = subst_params(key, params)?;
+        match &m.val {
+            Val::Container(_) => {
+                let inner = serialize_with_params(doc, m.idx, params)?;
+                out.push_str(&format!("{key} = {{ {inner} }}\n"));
+            }
+            v => {
+                let val = match v {
+                    Val::Bare(s) | Val::Str(s) => subst_params(s, params)?,
+                    Val::Bool(b) => (if *b { "yes" } else { "no" }).to_string(),
+                    Val::I32(x) => x.to_string(),
+                    Val::U32(x) => x.to_string(),
+                    Val::I64(x) => x.to_string(),
+                    Val::F32(x) => x.to_string(),
+                    Val::F64(x) => x.to_string(),
+                    _ => return None,
+                };
+                out.push_str(&format!("{key} = {val}\n"));
+            }
+        }
+    }
+    Some(out)
 }
 
 /// `<name>^num` — the array count variable key.
@@ -1688,6 +1856,554 @@ fn exec_member(
                 bodies += 1;
             }
         }
+        // ---- S7 coverage batch (fidelity/script-vm) ----
+        // Flag clearing (clr_country_flag / clr_global_flag).
+        "clr_country_flag" => {
+            if let Some(s) = as_text(&m.val) {
+                st.country_flags.remove(&s);
+            }
+        }
+        "clr_global_flag" => {
+            if let Some(s) = as_text(&m.val) {
+                st.global_flags.remove(&s.to_ascii_lowercase());
+            }
+        }
+        "remove_dynamic_modifier" => {
+            let name = match &m.val {
+                Val::Container(_) => child_text(doc, m.idx, "modifier"),
+                v => as_text(v),
+            };
+            if let Some(n) = name {
+                st.dynamic_modifiers.retain(|d| !d.eq_ignore_ascii_case(&n));
+            }
+        }
+        // Manpower accumulator (STATE, COUNTRY): `add_manpower = N`.
+        "add_manpower" => {
+            if let Some(v) = var_value(st, &m.val) {
+                st.manpower += v;
+            }
+        }
+        // Opinion / relation modifiers: `{ target = TAG modifier = X
+        // days = N }` (COUNTRY scope, any target).
+        "add_opinion_modifier" | "add_relation_modifier" => {
+            if let Val::Container(_) = m.val {
+                let mut target = None;
+                let mut modifier = None;
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "target" => target = as_text(&f.val),
+                        Some(ref k) if k == "modifier" => modifier = as_text(&f.val),
+                        _ => {}
+                    }
+                }
+                if let (Some(t), Some(md)) = (target, modifier) {
+                    let map = if kl == "add_opinion_modifier" {
+                        &mut st.opinion_modifiers
+                    } else {
+                        &mut st.relation_modifiers
+                    };
+                    map.entry(t.to_ascii_uppercase()).or_default().insert(md);
+                }
+            }
+        }
+        // raw opinion value (`add_opinion = { target = TAG value = N }`)
+        "add_opinion" | "set_opinion" => {
+            if let Val::Container(_) = m.val {
+                let mut target = None;
+                let mut value = 0.0;
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "target" => target = as_text(&f.val),
+                        Some(ref k) if k == "value" => value = as_f64(&f.val).unwrap_or(0.0),
+                        _ => {}
+                    }
+                }
+                if let Some(t) = target {
+                    *st.opinions.entry(t.to_ascii_uppercase()).or_default() += value;
+                }
+            }
+        }
+        "add_non_aggression_pact" | "non_aggression_pact" => {
+            if let Some(t) = as_text(&m.val) {
+                st.non_aggression_pacts.insert(t.to_ascii_uppercase());
+            }
+        }
+        "set_government_in_exile" => {
+            st.government_in_exile = as_bool(&m.val).unwrap_or(true);
+        }
+        // STATE-scope core/claim/transfer recorders.
+        "add_core_of" | "add_state_core" => {
+            if let Some(sid) = st.ambient_state {
+                st.added_cores.insert(sid);
+            }
+        }
+        "add_claim_by" => {
+            if let Some(tag) = as_text(&m.val) {
+                if let Some(sid) = st.ambient_state {
+                    st.claims_by.entry(tag.to_ascii_uppercase()).or_default().insert(sid);
+                }
+            }
+        }
+        "transfer_state" => {
+            // COUNTRY scope: scalar state id (`transfer_state = 273`)
+            // transfers that state to the current country; a scope
+            // link / tag transfers the ambient state to it. Container
+            // form: `{ state = N target = TAG }`.
+            match &m.val {
+                Val::Container(_) => {
+                    let mut sid = st.ambient_state;
+                    let mut target = st.tag.to_ascii_uppercase();
+                    for f in doc.members(m.idx) {
+                        match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                            Some(ref k) if k == "state" => sid = as_i64(&f.val),
+                            Some(ref k) if k == "target" || k == "country" || k == "owner" => {
+                                if let Some(t) = as_text(&f.val) {
+                                    target = t.to_ascii_uppercase();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(sid) = sid {
+                        st.state_transfers.push((sid, target));
+                    }
+                }
+                v => {
+                    if let Some(sid) = as_i64(v) {
+                        st.state_transfers.push((sid, st.tag.to_ascii_uppercase()));
+                    } else if let Some(t) = as_text(v) {
+                        if let Some(sid) = st.ambient_state {
+                            st.state_transfers.push((sid, t.to_ascii_uppercase()));
+                        }
+                    }
+                }
+            }
+        }
+        "transfer_state_to" => {
+            // STATE scope: set owner and controller to a country.
+            if let Some(sid) = st.ambient_state {
+                if let Some(t) = as_text(&m.val) {
+                    st.state_transfers.push((sid, t.to_ascii_uppercase()));
+                }
+            }
+        }
+        "annex_country" => {
+            let target = match &m.val {
+                Val::Container(_) => child_text(doc, m.idx, "target"),
+                v => as_text(v),
+            };
+            if let Some(t) = target {
+                st.annexed.insert(t.to_ascii_uppercase());
+            }
+        }
+        "release" | "release_puppet" => {
+            if let Some(t) = as_text(&m.val) {
+                st.released.insert(t.to_ascii_uppercase());
+            }
+        }
+        // Character bookkeeping.
+        "set_character_flag" => {
+            let (character, flag) = match &m.val {
+                Val::Container(_) => {
+                    let mut c = String::new();
+                    let mut fl = None;
+                    for f in doc.members(m.idx) {
+                        match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                            Some(ref k) if k == "character" => c = as_text(&f.val).unwrap_or_default(),
+                            Some(ref k) if k == "flag" => fl = as_text(&f.val),
+                            _ => {}
+                        }
+                    }
+                    (c, fl)
+                }
+                v => (String::new(), as_text(v)),
+            };
+            if let Some(fl) = flag {
+                st.character_flags.entry(character).or_default().insert(fl);
+            }
+        }
+        "add_trait" => {
+            if let Val::Container(_) = m.val {
+                for f in doc.members(m.idx) {
+                    if f.key.as_deref().map_or(false, |k| k.eq_ignore_ascii_case("trait")) {
+                        if let Some(t) = as_text(&f.val) {
+                            st.leader_traits.insert(t);
+                        }
+                    }
+                }
+            }
+        }
+        "promote_leader" => {
+            let id = match &m.val {
+                Val::Container(_) => child_text(doc, m.idx, "character"),
+                v => as_text(v),
+            };
+            if let Some(id) = id {
+                if !st.roster.iter().any(|r| r.eq_ignore_ascii_case(&id)) {
+                    st.roster.push(id);
+                }
+            }
+        }
+        "add_country_leader_role" => {
+            if let Val::Container(_) = m.val {
+                let mut l = CreatedLeader::default();
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "character" => l.name = as_text(&f.val),
+                        Some(ref k) if k == "country_leader" => {
+                            for g in doc.members(f.idx) {
+                                match g.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                                    Some(ref k) if k == "ideology" => l.ideology = as_text(&g.val),
+                                    Some(ref k) if k == "traits" => {
+                                        if let Val::Container(_) = g.val {
+                                            l.traits.extend(elements_text(doc, g.idx));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for t in &l.traits {
+                    st.leader_traits.insert(t.clone());
+                }
+                // NOTE: add_country_leader_role adds a ROLE to an
+                // existing character; it does not create a new leader.
+                // Keeping it out of `created_leaders` preserves the
+                // start-state differential (the role's traits feed
+                // `leader_traits` / has_country_leader).
+            }
+        }
+        "set_nationality" => {
+            let (character, target) = match &m.val {
+                Val::Container(_) => {
+                    let mut c = None;
+                    let mut t = None;
+                    for f in doc.members(m.idx) {
+                        match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                            Some(ref k) if k == "character" => c = as_text(&f.val),
+                            Some(ref k) if k == "target_country" => t = as_text(&f.val),
+                            _ => {}
+                        }
+                    }
+                    (c, t)
+                }
+                v => (None, as_text(v)),
+            };
+            if let Some(t) = target {
+                st.nationality_changes
+                    .insert(character.unwrap_or_else(|| "scope".into()), t.to_ascii_uppercase());
+            }
+        }
+        // Event-target saves (has_event_target reads them).
+        "save_event_target_as" => {
+            if let Some(n) = as_text(&m.val) {
+                st.event_targets.insert(n, st.tag.to_ascii_uppercase());
+            }
+        }
+        "save_global_event_target_as" => {
+            if let Some(n) = as_text(&m.val) {
+                st.global_event_targets.insert(n, st.tag.to_ascii_uppercase());
+            }
+        }
+        // Equipment variants / missions (history residue: GER 1936
+        // ships create_equipment_variant ×4 and activate_mission).
+        "create_equipment_variant" => {
+            if let Val::Container(_) = m.val {
+                if let Some(name) = child_text(doc, m.idx, "name") {
+                    st.equipment_variants.push(name);
+                } else if let Some(typ) = child_text(doc, m.idx, "type") {
+                    st.equipment_variants.push(typ);
+                }
+            }
+        }
+        "activate_mission" => match &m.val {
+            Val::Container(_) => {
+                if let Some(id) = child_text(doc, m.idx, "id") {
+                    st.activated_missions.push(id);
+                }
+            }
+            v => {
+                if let Some(id) = as_text(v) {
+                    st.activated_missions.push(id);
+                }
+            }
+        },
+        "add_ai_strategy" => {
+            if let Val::Container(_) = m.val {
+                let mut typ = String::new();
+                let mut id = String::new();
+                let mut value = 0.0;
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "type" => typ = as_text(&f.val).unwrap_or_default(),
+                        Some(ref k) if k == "id" => id = as_text(&f.val).unwrap_or_default(),
+                        Some(ref k) if k == "value" => value = as_f64(&f.val).unwrap_or(0.0),
+                        _ => {}
+                    }
+                }
+                if !typ.is_empty() {
+                    st.ai_strategies.push((typ, id, value));
+                }
+            }
+        }
+        "set_rule" => {
+            if let Val::Container(_) = m.val {
+                for f in doc.members(m.idx) {
+                    let Some(k) = &f.key else { continue };
+                    if k.eq_ignore_ascii_case("desc") || k.eq_ignore_ascii_case("tooltip") {
+                        continue;
+                    }
+                    if let Some(b) = as_bool(&f.val) {
+                        st.rules.insert(k.to_ascii_lowercase(), b);
+                    }
+                }
+            }
+        }
+        "create_ship" => {
+            if let Val::Container(_) = m.val {
+                let mut label = String::new();
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "name" => {
+                            label = as_text(&f.val).unwrap_or_default()
+                        }
+                        Some(ref k) if k == "type" && label.is_empty() => {
+                            label = as_text(&f.val).unwrap_or_default()
+                        }
+                        _ => {}
+                    }
+                }
+                if !label.is_empty() {
+                    st.created_ships.push(label);
+                }
+            }
+        }
+        "add_offsite_building" => {
+            if let Val::Container(_) = m.val {
+                let mut typ = String::new();
+                let mut level = 1i64;
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "type" || k == "building" => {
+                            typ = as_text(&f.val).unwrap_or_default()
+                        }
+                        Some(ref k) if k == "level" => level = as_i64(&f.val).unwrap_or(1),
+                        _ => {}
+                    }
+                }
+                if !typ.is_empty() {
+                    st.offsite_buildings.push((typ, level));
+                }
+            }
+        }
+        "add_resource" => {
+            if let Val::Container(_) = m.val {
+                let mut typ = None;
+                let mut amount = 0i64;
+                let mut sid = st.ambient_state;
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "type" => typ = as_text(&f.val),
+                        Some(ref k) if k == "amount" => amount = as_i64(&f.val).unwrap_or(0),
+                        Some(ref k) if k == "state" => sid = as_i64(&f.val).or(sid),
+                        _ => {}
+                    }
+                }
+                if let (Some(t), Some(sid)) = (typ, sid) {
+                    *st.state_resources
+                        .entry(sid)
+                        .or_default()
+                        .entry(t.to_ascii_lowercase())
+                        .or_default() += amount;
+                }
+            }
+        }
+        // `random = { chance = N <effects…> }` (documentation: execute
+        // the children with N% chance). Deterministic model of the
+        // engine RNG (see roll01).
+        "random" => {
+            if let Val::Container(_) = m.val {
+                let mut chance = 100.0f64;
+                for f in doc.members(m.idx) {
+                    if f.key.as_deref().map_or(false, |k| k.eq_ignore_ascii_case("chance")) {
+                        chance = as_f64(&f.val).unwrap_or(100.0);
+                    }
+                }
+                if roll01(m.idx, &st.tag) * 100.0 < chance {
+                    for f in doc.members(m.idx).collect::<Vec<_>>() {
+                        if f.key.as_deref().map_or(false, |k| k.eq_ignore_ascii_case("chance")) {
+                            continue;
+                        }
+                        exec_member(st, doc, &f, cfg);
+                    }
+                }
+            }
+        }
+        // `random_list = { <weight> = { … } … }` (weighted pick).
+        "random_list" => {
+            if let Val::Container(_) = m.val {
+                let mut branches: Vec<(f64, u32)> = Vec::new();
+                let mut total = 0.0;
+                for f in doc.members(m.idx) {
+                    let Some(k) = &f.key else { continue };
+                    let kl2 = k.to_ascii_lowercase();
+                    if kl2 == "log" || kl2 == "seed" {
+                        continue;
+                    }
+                    let Ok(w) = k.parse::<f64>() else { continue };
+                    if w <= 0.0 || !matches!(f.val, Val::Container(_)) {
+                        continue;
+                    }
+                    total += w;
+                    branches.push((total, f.idx));
+                }
+                if total > 0.0 {
+                    let roll = roll01(m.idx, &st.tag) * total;
+                    if let Some((_, idx)) = branches.iter().find(|(cum, _)| roll < *cum) {
+                        exec_effects(st, doc, *idx, cfg);
+                    }
+                }
+            }
+        }
+        // `for_each_loop = { array = A value = v index = i break = b … }`
+        // (documentation: iterate an array; current value/index in temp
+        // variables; a non-zero break variable stops the loop).
+        "for_each_loop" | "for_each_scope_loop" => {
+            if let Val::Container(_) = m.val {
+                let mut array = None;
+                let mut value_name = "v".to_string();
+                let mut index_name = "i".to_string();
+                let mut break_name = "break".to_string();
+                let mut body: Vec<cw_parser::reader::Member> = Vec::new();
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "array" => array = as_text(&f.val),
+                        Some(ref k) if k == "value" => {
+                            value_name = as_text(&f.val).unwrap_or(value_name)
+                        }
+                        Some(ref k) if k == "index" => {
+                            index_name = as_text(&f.val).unwrap_or(index_name)
+                        }
+                        Some(ref k) if k == "break" => {
+                            break_name = as_text(&f.val).unwrap_or(break_name)
+                        }
+                        Some(ref k) if k == "tooltip" => {}
+                        _ => body.push(f),
+                    }
+                }
+                let Some(array) = array else { return };
+                let elems = st.array(&array);
+                for (i, elem) in elems.iter().enumerate() {
+                    st.temp_variables.insert(vkey(&value_name), *elem);
+                    st.temp_variables.insert(vkey(&index_name), i as f64);
+                    for b in &body {
+                        exec_member(st, doc, b, cfg);
+                    }
+                    let br = st.temp_variables.get(&vkey(&break_name)).copied().unwrap_or(0.0);
+                    if br != 0.0 {
+                        break;
+                    }
+                }
+            }
+        }
+        // `meta_effect = { text = {…template…} PARAM = value … }`
+        // (documentation: build script text from a template and run it).
+        "meta_effect" => {
+            if let Val::Container(_) = m.val {
+                let mut text_idx = None;
+                let mut params: BTreeMap<String, String> = BTreeMap::new();
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "text" => text_idx = Some(f.idx),
+                        Some(ref k) if k == "debug" => {}
+                        Some(k) => {
+                            if let Some(v) = as_text(&f.val) {
+                                params.insert(k.to_ascii_uppercase(), v);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                let Some(text_idx) = text_idx else { return };
+                if let Some(script) = serialize_with_params(doc, text_idx, &params) {
+                    let bytes = script.as_bytes().to_vec();
+                    if let Ok(parsed) = cw_parser::text::parse(&bytes, 0) {
+                        let sub = Doc {
+                            path: "<meta_effect>".into(),
+                            data: bytes,
+                            nodes: parsed.nodes,
+                            strkeys: parsed.strkeys,
+                            binkeys: Vec::new(),
+                            fmt: cw_parser::Format::Text,
+                            start: 0,
+                            tokens: cw_tokens::Tokens::default(),
+                        };
+                        exec_effects(st, &sub, 0, cfg);
+                    } else {
+                        *st.skipped_effects
+                            .entry("meta_effect:unparseable".into())
+                            .or_default() += 1;
+                    }
+                } else {
+                    *st.skipped_effects
+                        .entry("meta_effect:unresolved-param".into())
+                        .or_default() += 1;
+                }
+            }
+        }
+        // State-scope iterators over the whole map (state facts
+        // snapshot supplies the ids; deterministic pick for random).
+        "every_state" | "random_state" | "every_owned_state_or_default" => {
+            let Val::Container(_) = m.val else { return };
+            let ids: Vec<i64> = match &cfg.state_facts {
+                Some(facts) => facts.buildings.keys().copied().collect(),
+                None => st.owned_states.iter().copied().collect(),
+            };
+            let picked: Vec<i64> = if kl.starts_with("every") {
+                ids
+            } else {
+                ids.first().copied().into_iter().collect()
+            };
+            for id in picked {
+                let prev = st.ambient_state.replace(id);
+                let mut limit_ok = true;
+                let hm = HotM::new(doc, &m);
+                for f in hm.kids() {
+                    if f.key.map_or(false, |k| k.eq_ignore_ascii_case("limit")) {
+                        if let Some(facts) = &cfg.state_facts {
+                            if let Some(sf) = facts.buildings.get(&id) {
+                                for cond in f.kids() {
+                                    match eval_state_member(sf, facts, id, &cond) {
+                                        Some(true) => {}
+                                        _ => {
+                                            limit_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if limit_ok {
+                    for f in doc.members(m.idx).collect::<Vec<_>>() {
+                        let ctl = f.key.as_deref().map(|k| {
+                            let k = k.to_ascii_lowercase();
+                            k == "limit" || k == "tooltip" || k == "prioritize"
+                                || k == "random_select_amount" || k == "display_individual_scopes"
+                        });
+                        if ctl.unwrap_or(false) {
+                            continue;
+                        }
+                        exec_member(st, doc, &f, cfg);
+                    }
+                }
+                st.ambient_state = prev;
+            }
+        }
         // honesty ledger: unmodeled effects vs scope blocks
         _ => {
             // the engine's own keyword surface decides: a registered
@@ -1890,6 +2606,15 @@ pub(crate) fn eval_one_ro(
             // threads the tag set through ExecConfig)
             let want = m.text()?;
             Some(cfg.known_tags.contains(&want.to_ascii_uppercase()))
+        }
+        // `exists = yes` (the current country) or `exists = TAG`.
+        "exists" => {
+            if let Some(b) = m.boolean() {
+                Some(b)
+            } else {
+                let want = m.text()?;
+                Some(cfg.known_tags.contains(&want.to_ascii_uppercase()))
+            }
         }
         "date" => {
             // `date > 1938.1.1` — the CURRENT game date (the tick
@@ -2334,6 +3059,368 @@ pub(crate) fn eval_one_ro(
             }
             _ => None,
         },
+        // ---- S7 coverage batch (fidelity/script-vm) ----
+        // `count_triggers = { amount = N <trigger> … }`: true when at
+        // least N sub-triggers hold (documentation/triggers).
+        "count_triggers" => match m.is_container() {
+            true => {
+                let mut amount = 1i64;
+                let mut count = 0i64;
+                let mut unknown = false;
+                for f in m.kids() {
+                    if f.key.map_or(false, |k| k.eq_ignore_ascii_case("amount")) {
+                        amount = f.int().unwrap_or(1);
+                        continue;
+                    }
+                    match eval_one_ro(st, doc, f, cfg) {
+                        Some(true) => count += 1,
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+                if count >= amount {
+                    Some(true)
+                } else if unknown {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            _ => Some(true),
+        },
+        // `any_of = { array = A value = v <trigger> }` (array loop; the
+        // shorthand form is OR over the members).
+        "any_of" => match m.is_container() {
+            true => {
+                let mut array = None;
+                let mut value_name = "value".to_string();
+                let mut index_name = "index".to_string();
+                let mut body: Vec<HotM<'_>> = Vec::new();
+                for f in m.kids() {
+                    match f.key.map(|k| k.to_ascii_lowercase()).as_deref() {
+                        Some("array") => array = f.text(),
+                        Some("value") => value_name = f.text().map(|s| s.to_string()).unwrap_or(value_name),
+                        Some("index") => index_name = f.text().map(|s| s.to_string()).unwrap_or(index_name),
+                        Some("tooltip") => {}
+                        _ => body.push(f),
+                    }
+                }
+                match array {
+                    Some(array) => {
+                        let elems = st.array(&array);
+                        let mut any = false;
+                        let mut unknown = false;
+                        for (i, elem) in elems.iter().enumerate() {
+                            let mut tmp = st.clone();
+                            tmp.temp_variables.insert(vkey(&value_name), *elem);
+                            tmp.temp_variables.insert(vkey(&index_name), i as f64);
+                            let mut all_true = true;
+                            for b in &body {
+                                match eval_one_ro(&tmp, doc, *b, cfg) {
+                                    Some(true) => {}
+                                    Some(false) => {
+                                        all_true = false;
+                                        break;
+                                    }
+                                    None => {
+                                        unknown = true;
+                                        all_true = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if all_true {
+                                any = true;
+                                break;
+                            }
+                        }
+                        if any {
+                            Some(true)
+                        } else if unknown {
+                            None
+                        } else {
+                            Some(false)
+                        }
+                    }
+                    None => {
+                        let mut any = false;
+                        let mut unknown = false;
+                        for b in body {
+                            match eval_one_ro(st, doc, b, cfg) {
+                                Some(true) => any = true,
+                                Some(false) => {}
+                                None => unknown = true,
+                            }
+                        }
+                        if any {
+                            Some(true)
+                        } else if unknown {
+                            None
+                        } else {
+                            Some(false)
+                        }
+                    }
+                }
+            }
+            _ => Some(true),
+        },
+        // `is_guaranteed_by = TAG` (reverse guarantee index).
+        "is_guaranteed_by" => {
+            let want = m.text()?;
+            let me = st.tag.to_ascii_uppercase();
+            match &cfg.peers {
+                Some(peers) => Some(
+                    peers
+                        .get(&want.to_ascii_uppercase())
+                        .map_or(false, |p| p.guarantees.contains(&me)),
+                ),
+                None => None,
+            }
+        }
+        // `is_claimed_by = TAG` (state scope approximated by the
+        // country's claimed-state set intersecting our owned states).
+        "is_claimed_by" => {
+            let want = m.text()?.to_ascii_uppercase();
+            match &cfg.peers {
+                Some(peers) => {
+                    let claims = peers.get(&want).map(|p| &p.claims_by).cloned().unwrap_or_default();
+                    let claimed: std::collections::BTreeSet<i64> =
+                        claims.values().flatten().copied().collect();
+                    Some(claimed.iter().any(|sid| st.owned_states.contains(sid)))
+                }
+                None => None,
+            }
+        }
+        // `any_country_with_original_tag = { original_tag_to_check = X … }`
+        "any_country_with_original_tag" => match m.is_container() {
+            true => {
+                let Some(peers) = &cfg.peers else { return None };
+                let mut want = None;
+                let mut body: Vec<HotM<'_>> = Vec::new();
+                for f in m.kids() {
+                    match f.key.map(|k| k.to_ascii_lowercase()).as_deref() {
+                        Some("original_tag_to_check") | Some("tag") => want = f.text(),
+                        Some("tooltip") => {}
+                        _ => body.push(f),
+                    }
+                }
+                let Some(want) = want else { return None };
+                let mut any = false;
+                let mut unknown = false;
+                for (tag, peer) in peers.iter() {
+                    if !tag.eq_ignore_ascii_case(&want) {
+                        continue;
+                    }
+                    let mut all_true = true;
+                    for b in &body {
+                        match eval_one_ro(peer, doc, *b, cfg) {
+                            Some(true) => {}
+                            Some(false) => {
+                                all_true = false;
+                                break;
+                            }
+                            None => {
+                                unknown = true;
+                                all_true = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_true {
+                        any = true;
+                        break;
+                    }
+                }
+                if any {
+                    Some(true)
+                } else if unknown {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            _ => Some(true),
+        },
+        // `all_other_country = { … }` / `all_country = { … }`: AND over
+        // the peer snapshot (self excluded for all_other_country).
+        "all_other_country" | "all_country" => match m.is_container() {
+            true => {
+                let Some(peers) = &cfg.peers else { return None };
+                let mut result = true;
+                let mut unknown = false;
+                for (tag, peer) in peers.iter() {
+                    if kl == "all_other_country" && *tag == st.tag.to_ascii_uppercase() {
+                        continue;
+                    }
+                    for b in m.kids() {
+                        match eval_one_ro(peer, doc, b, cfg) {
+                            Some(true) => {}
+                            Some(false) => {
+                                result = false;
+                                break;
+                            }
+                            None => {
+                                unknown = true;
+                                result = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !result {
+                        break;
+                    }
+                }
+                if result {
+                    Some(true)
+                } else if unknown {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            _ => Some(true),
+        },
+        // `has_event_target = NAME` (current or global event targets).
+        "has_event_target" => {
+            let want = m.text()?;
+            let local = st.event_targets.keys().any(|k| k.eq_ignore_ascii_case(&want));
+            let global = cfg.peers.as_ref().map_or(false, |peers| {
+                peers.values().any(|p| {
+                    p.global_event_targets.keys().any(|k| k.eq_ignore_ascii_case(&want))
+                })
+            });
+            Some(local || global)
+        }
+        // numeric comparisons against the executed state.
+        "command_power" => {
+            let want = m.num()?;
+            Some(cmp_f64(st.command_power, want, m.op))
+        }
+        "fuel_ratio" => {
+            let want = m.num()?;
+            Some(cmp_f64(st.fuel_ratio.unwrap_or(0.0), want, m.op))
+        }
+        "has_army_experience" => {
+            let want = m.num()?;
+            let have = st.experience.get("army").copied().unwrap_or(0.0);
+            Some(cmp_f64(have, want, m.op))
+        }
+        "political_power_growth" => {
+            let want = m.num()?;
+            Some(cmp_f64(st.political_power_growth, want, m.op))
+        }
+        "has_political_power" => {
+            let want = m.num()?;
+            Some(cmp_f64(st.political_power, want, m.op))
+        }
+        // `has_opinion_modifier = { target = X modifier = Y }` or
+        // scalar (any target).
+        "has_opinion_modifier" => match m.is_container() {
+            true => {
+                let mut target = None;
+                let mut modifier = None;
+                for f in m.kids() {
+                    match f.key.map(|k| k.to_ascii_lowercase()).as_deref() {
+                        Some("target") => target = f.text(),
+                        Some("modifier") => modifier = f.text(),
+                        _ => {}
+                    }
+                }
+                let (Some(target), Some(modifier)) = (target, modifier) else { return None };
+                Some(
+                    st.opinion_modifiers
+                        .get(&target.to_ascii_uppercase())
+                        .map_or(false, |s| s.iter().any(|x| x.eq_ignore_ascii_case(&modifier))),
+                )
+            }
+            _ => {
+                let want = m.text()?;
+                Some(
+                    st.opinion_modifiers
+                        .values()
+                        .any(|s| s.iter().any(|x| x.eq_ignore_ascii_case(&want))),
+                )
+            }
+        },
+        // `has_opinion = { target = TAG value > N }`.
+        "has_opinion" => match m.is_container() {
+            true => {
+                let mut target = None;
+                let mut want = None;
+                let mut op = cw_parser::reader::Op::Equal;
+                for f in m.kids() {
+                    match f.key.map(|k| k.to_ascii_lowercase()).as_deref() {
+                        Some("target") => target = f.text(),
+                        Some("value") => {
+                            want = f.num();
+                            op = cw_parser::reader::Op::from_lexeme(f.op);
+                        }
+                        _ => {}
+                    }
+                }
+                let (Some(target), Some(want)) = (target, want) else { return None };
+                let have = st.opinions.get(&target.to_ascii_uppercase()).copied().unwrap_or(0.0);
+                Some(cmp_f64(have, want, op.lexeme()))
+            }
+            _ => None,
+        },
+        "has_non_aggression_pact_with" => {
+            let want = m.text()?;
+            Some(st.non_aggression_pacts.contains(&want.to_ascii_uppercase()))
+        }
+        "is_government_in_exile" => {
+            let want = m.boolean().unwrap_or(true);
+            Some(st.government_in_exile == want)
+        }
+        // `has_character_flag = { flag = X }` or scalar flag.
+        "has_character_flag" => {
+            let want = match m.is_container() {
+                true => {
+                    let mut flag = None;
+                    for f in m.kids() {
+                        if f.key.map_or(false, |k| k.eq_ignore_ascii_case("flag")) {
+                            flag = f.text();
+                        }
+                    }
+                    flag?
+                }
+                false => m.text()?,
+            };
+            Some(
+                st.character_flags
+                    .values()
+                    .any(|s| s.iter().any(|x| x.eq_ignore_ascii_case(&want))),
+            )
+        }
+        "has_decision" => {
+            let want = m.text()?;
+            Some(st.decisions.iter().any(|d| d.eq_ignore_ascii_case(&want)))
+        }
+        // `is_in_array = { array = A value = V }` / `{ A = V }`.
+        "is_in_array" => match m.is_container() {
+            true => {
+                let mut array: Option<String> = None;
+                let mut value: Option<f64> = None;
+                for f in m.kids() {
+                    match f.key.map(|k| k.to_ascii_lowercase()).as_deref() {
+                        Some("array") => array = f.text().map(|s| s.to_string()),
+                        Some("value") => value = f.num(),
+                        Some(_) if array.is_none() => {
+                            array = f.key.map(|k| k.to_string());
+                            value = f.num();
+                        }
+                        _ => {}
+                    }
+                }
+                let (Some(array), Some(value)) = (array, value) else { return None };
+                Some(st.array(&array).iter().any(|v| (*v - value).abs() < 1e-9))
+            }
+            _ => None,
+        },
+        "has_trait" => {
+            let want = m.text()?;
+            Some(st.leader_traits.iter().any(|t| t.eq_ignore_ascii_case(&want)))
+        }
         _ => {
             // TAG-SCOPE blocks (`GER = { has_war_with = … }`): a
             // 3-char uppercase key with a container value, evaluated
@@ -2735,5 +3822,196 @@ fn exec_if(st: &mut CountryState, doc: &Doc, idx: u32, cfg: &ExecConfig) {
             }
             exec_member(st, doc, &m, cfg);
         }
+    }
+}
+
+/// S7 coverage batch tests (fidelity/script-vm) — synthetic docs for
+/// the newly modeled effect/trigger surface. Semantics from the shipped
+/// `documentation/effects_documentation.md` /
+/// `triggers_documentation.html`; the deterministic RNG model is
+/// pinned where the engine would draw from its seeded RNG.
+#[cfg(test)]
+mod s7_coverage_tests {
+    use super::*;
+
+    fn snippet(text: &str) -> (Doc, u32) {
+        let data = format!("root = {{ {text} }}").into_bytes();
+        let parsed = cw_parser::text::parse(&data, 0).unwrap();
+        let doc = Doc {
+            path: "inline".into(),
+            data,
+            nodes: parsed.nodes,
+            strkeys: parsed.strkeys,
+            binkeys: Vec::new(),
+            fmt: cw_parser::Format::Text,
+            start: 0,
+            tokens: cw_tokens::Tokens::default(),
+        };
+        let idx = doc.members(0).next().map(|m| m.idx).expect("snippet container");
+        (doc, idx)
+    }
+
+    fn run_effects(st: &mut CountryState, text: &str) {
+        let (doc, idx) = snippet(text);
+        exec_effects(st, &doc, idx, &ExecConfig::default());
+    }
+
+    fn eval(st: &mut CountryState, text: &str) -> Option<bool> {
+        let (doc, idx) = snippet(text);
+        eval_trigger_public(st, &doc, idx, &ExecConfig::default())
+    }
+
+    #[test]
+    fn effects_flags_manpower_and_records() {
+        let mut st = CountryState { tag: "GER".into(), ..Default::default() };
+        st.country_flags.insert("old_flag".into());
+        run_effects(
+            &mut st,
+            r#"
+            clr_country_flag = old_flag
+            add_manpower = 500
+            create_equipment_variant = { name = "T1" type = infantry_equipment_1 }
+            activate_mission = my_mission
+            set_rule = { can_not_declare_war = yes desc = why }
+            add_ai_strategy = { type = befriend id = BUL value = 200 }
+            create_ship = { type = ship_hull_submarine_1 name = "U-1" }
+            add_offsite_building = { type = industrial_complex level = 2 }
+            "#,
+        );
+        assert!(st.country_flags.is_empty(), "flag cleared");
+        assert_eq!(st.manpower, 500.0);
+        assert_eq!(st.equipment_variants, vec!["T1"]);
+        assert_eq!(st.activated_missions, vec!["my_mission"]);
+        assert_eq!(st.rules.get("can_not_declare_war"), Some(&true));
+        assert!(!st.rules.contains_key("desc"), "desc is metadata, not a rule");
+        assert_eq!(st.ai_strategies, vec![("befriend".into(), "BUL".into(), 200.0)]);
+        assert_eq!(st.created_ships, vec!["U-1"]);
+        assert_eq!(st.offsite_buildings, vec![("industrial_complex".into(), 2)]);
+    }
+
+    #[test]
+    fn effects_opinion_event_target_and_character() {
+        let mut st = CountryState { tag: "GER".into(), ..Default::default() };
+        run_effects(
+            &mut st,
+            r#"
+            add_opinion_modifier = { target = SOV modifier = faction_traitor }
+            add_relation_modifier = { target = POL modifier = border_friction }
+            add_opinion = { target = SOV value = 30 }
+            save_event_target_as = my_target
+            save_global_event_target_as = glob
+            set_character_flag = { character = GER_hitler flag = myflag }
+            add_trait = { trait = brilliant_strategist }
+            release = POL
+            annex_country = { target = AUS transfer_troops = yes }
+            set_nationality = { character = GER_hitler target_country = POL }
+            "#,
+        );
+        assert!(st.opinion_modifiers["SOV"].contains("faction_traitor"));
+        assert!(st.relation_modifiers["POL"].contains("border_friction"));
+        assert_eq!(st.opinions["SOV"], 30.0);
+        assert_eq!(st.event_targets["my_target"], "GER");
+        assert_eq!(st.global_event_targets["glob"], "GER");
+        assert!(st.character_flags["GER_hitler"].contains("myflag"));
+        assert!(st.leader_traits.contains("brilliant_strategist"));
+        assert!(st.released.contains("POL"));
+        assert!(st.annexed.contains("AUS"));
+        assert_eq!(st.nationality_changes["GER_hitler"], "POL");
+    }
+
+    #[test]
+    fn effects_random_is_deterministic() {
+        let mut st = CountryState { tag: "GER".into(), ..Default::default() };
+        run_effects(&mut st, "random = { chance = 100 add_political_power = 5 }");
+        assert_eq!(st.political_power, 5.0);
+        run_effects(&mut st, "random = { chance = 0 add_political_power = 100 }");
+        assert_eq!(st.political_power, 5.0);
+        run_effects(&mut st, "random_list = { 10 = { add_political_power = 7 } }");
+        assert_eq!(st.political_power, 12.0);
+        // the model is deterministic across runs
+        let mut a = CountryState { tag: "GER".into(), ..Default::default() };
+        let mut b = CountryState { tag: "GER".into(), ..Default::default() };
+        let script =
+            "random_list = { 50 = { add_stability = 0.1 } 50 = { add_stability = 0.2 } }";
+        run_effects(&mut a, script);
+        run_effects(&mut b, script);
+        assert_eq!(a.stability, b.stability);
+    }
+
+    #[test]
+    fn effects_for_each_loop_and_meta() {
+        let mut st = CountryState { tag: "GER".into(), ..Default::default() };
+        run_effects(
+            &mut st,
+            r#"
+            add_to_array = { array = arr value = 1 }
+            add_to_array = { array = arr value = 2 }
+            add_to_array = { array = arr value = 3 }
+            for_each_loop = {
+                array = arr
+                value = v
+                add_to_variable = { total = v }
+            }
+            "#,
+        );
+        assert_eq!(st.variables["total"], 6.0, "loop summed 1+2+3");
+
+        run_effects(
+            &mut st,
+            r#"
+            meta_effect = {
+                text = { add_political_power = [POW] }
+                POW = 42
+            }
+            "#,
+        );
+        assert_eq!(st.political_power, 42.0, "meta_effect substituted [POW]");
+    }
+
+    #[test]
+    fn trigger_coverage_synthetic() {
+        let mut st = CountryState { tag: "GER".into(), ..Default::default() };
+        st.command_power = 3.0;
+        st.fuel_ratio = Some(0.5);
+        st.political_power_growth = 1.5;
+        st.experience.insert("army".into(), 12.0);
+        st.non_aggression_pacts.insert("SOV".into());
+        st.government_in_exile = true;
+        st.character_flags.entry("GER_hitler".into()).or_default().insert("myflag".into());
+        st.decisions.push("d1".into());
+        st.leader_traits.insert("brilliant_strategist".into());
+        st.event_targets.insert("my_target".into(), "GER".into());
+        st.opinion_modifiers.entry("SOV".into()).or_default().insert("faction_traitor".into());
+        st.variables.insert("arr^num".into(), 3.0);
+        st.variables.insert("arr^0".into(), 1.0);
+        st.variables.insert("arr^1".into(), 2.0);
+        st.variables.insert("arr^2".into(), 3.0);
+
+        assert_eq!(
+            eval(&mut st, "count_triggers = { amount = 1 original_tag = GER original_tag = FRA }"),
+            Some(true)
+        );
+        assert_eq!(
+            eval(&mut st, "count_triggers = { amount = 2 original_tag = GER original_tag = FRA }"),
+            Some(false)
+        );
+        assert_eq!(eval(&mut st, "has_event_target = my_target"), Some(true));
+        assert_eq!(eval(&mut st, "has_event_target = nope"), Some(false));
+        assert_eq!(eval(&mut st, "has_non_aggression_pact_with = SOV"), Some(true));
+        assert_eq!(eval(&mut st, "is_government_in_exile = yes"), Some(true));
+        assert_eq!(eval(&mut st, "has_character_flag = myflag"), Some(true));
+        assert_eq!(eval(&mut st, "has_decision = d1"), Some(true));
+        assert_eq!(eval(&mut st, "is_in_array = { array = arr value = 2 }"), Some(true));
+        assert_eq!(eval(&mut st, "is_in_array = { array = arr value = 9 }"), Some(false));
+        assert_eq!(eval(&mut st, "has_trait = brilliant_strategist"), Some(true));
+        assert_eq!(eval(&mut st, "command_power > 1"), Some(true));
+        assert_eq!(eval(&mut st, "command_power < 1"), Some(false));
+        assert_eq!(eval(&mut st, "fuel_ratio > 0.4"), Some(true));
+        assert_eq!(eval(&mut st, "political_power_growth > 1"), Some(true));
+        assert_eq!(eval(&mut st, "has_army_experience > 10"), Some(true));
+        assert_eq!(
+            eval(&mut st, "has_opinion_modifier = { target = SOV modifier = faction_traitor }"),
+            Some(true)
+        );
     }
 }
