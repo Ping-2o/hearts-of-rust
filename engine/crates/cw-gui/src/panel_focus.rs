@@ -11,8 +11,8 @@ use crate::screens::{
 };
 use cw_ui::loc::LocDb;
 use cw_ui::Rgba;
-use cw_world::runtime::FOCUS_POINT_DAYS;
-use cw_world::{Focus, FocusDb, FocusTree, World};
+use cw_world::runtime::focus_cost_days;
+use cw_world::{eval_trigger_public, CountryState, Focus, FocusDb, FocusTree, World};
 use std::collections::{HashMap, HashSet};
 
 /// Persistent UI interaction state for the National Focus Tree panel.
@@ -81,6 +81,10 @@ pub struct FocusNodeView {
     pub grid_y: f32,
     pub cost_days: f32,
     pub status: FocusStatus,
+    /// First failing top-level gate member when status is
+    /// `Unavailable` because of `available` (the explicit
+    /// "blocked: <trigger>" reason).
+    pub blocked_reason: Option<String>,
     pub prerequisites: Vec<Vec<String>>,
     pub mutually_exclusive: Vec<String>,
 }
@@ -265,14 +269,49 @@ pub fn layout_focus_tree(world: &World, tag: &str, loc: &LocDb) -> Vec<FocusNode
         .map(|s| s.to_ascii_lowercase());
     let active_progress: f32 = country_state.map(|st| st.focus_progress as f32).unwrap_or(0.0);
 
+    // The gate environment: the SAME trigger evaluator (and day
+    // snapshot) the runtime uses. Only built when this tree actually
+    // has gate scripts and the documents are loaded.
+    let needs_gates = !world.focus_db.docs.is_empty()
+        && focuses
+            .iter()
+            .any(|f| f.available_idx.is_some() || f.visible_idx.is_some());
+    let gate_cfg = needs_gates.then(|| world.focus_gate_cfg(None));
+    let mut gate_st: CountryState = country_state.cloned().unwrap_or_default();
+
     let mut memo: HashMap<&str, (f32, f32)> = HashMap::with_capacity(focuses.len());
     let mut visiting: HashSet<&str> = HashSet::new();
     let mut out = Vec::with_capacity(focuses.len());
 
     for &f in &focuses {
         let (grid_x, grid_y) = resolve_grid_pos(f.id.as_str(), &by_id, &mut memo, &mut visiting);
-        let cost_days = (f.cost.unwrap_or(10).max(0) as f32) * (FOCUS_POINT_DAYS as f32);
+        let cost_days = focus_cost_days(country_state.unwrap_or(&gate_st), f.cost) as f32;
         let id_lc = f.id.to_ascii_lowercase();
+
+        // Real gates (available/visible) with the runtime evaluator.
+        // Tri-state: Some(false) hides/blocks; None (unmodelled) is
+        // passed-with-ledger, exactly like the daily pass.
+        let mut gate_ok = true;
+        let mut visible = true;
+        let mut blocked_reason = None;
+        if let Some(cfg) = &gate_cfg {
+            if let Some(doc) = world.focus_db.docs.get(f.doc_id) {
+                if let Some(av) = f.available_idx {
+                    if matches!(eval_trigger_public(&mut gate_st, doc, av, cfg), Some(false)) {
+                        gate_ok = false;
+                        blocked_reason = world.focus_gate_blocker(f.doc_id, &mut gate_st, av, cfg);
+                    }
+                }
+                if let Some(vi) = f.visible_idx {
+                    if matches!(eval_trigger_public(&mut gate_st, doc, vi, cfg), Some(false)) {
+                        visible = false;
+                    }
+                }
+            }
+        }
+        if !visible {
+            continue;
+        }
 
         let status = if completed.contains(&id_lc) {
             FocusStatus::Completed
@@ -291,6 +330,9 @@ pub fn layout_focus_tree(world: &World, tag: &str, loc: &LocDb) -> Vec<FocusNode
             });
             if mx_blocked {
                 FocusStatus::MutuallyExclusiveLocked
+            } else if active_focus_lc.is_some() {
+                // one focus at a time: selecting another requires a cancel
+                FocusStatus::Unavailable
             } else {
                 let prereqs_met = f.prerequisites.iter().all(|group| {
                     group.is_empty()
@@ -298,7 +340,7 @@ pub fn layout_focus_tree(world: &World, tag: &str, loc: &LocDb) -> Vec<FocusNode
                             .iter()
                             .any(|req| completed.contains(&req.to_ascii_lowercase()))
                 });
-                if prereqs_met {
+                if prereqs_met && gate_ok {
                     FocusStatus::Available
                 } else {
                     FocusStatus::Unavailable
@@ -318,6 +360,7 @@ pub fn layout_focus_tree(world: &World, tag: &str, loc: &LocDb) -> Vec<FocusNode
             grid_y,
             cost_days,
             status,
+            blocked_reason,
             prerequisites: f.prerequisites.clone(),
             mutually_exclusive: f.mutually_exclusive.clone(),
         });
@@ -366,6 +409,27 @@ fn completed_focus_set(world: &World, tag: &str) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// The country's honesty ledger for effects the focus executor could
+/// not run (rewards run against `CountryState` only): keyword → count,
+/// with non-country scope blocks bucketed as `scope:<kind>`.
+pub fn focus_skipped_effects(world: &World, tag: &str) -> Vec<(String, usize)> {
+    let Some(st) = world.countries.get(tag).and_then(|c| c.state.as_ref()) else {
+        return Vec::new();
+    };
+    let mut v: Vec<(String, usize)> = st
+        .skipped_effects
+        .iter()
+        .map(|(k, n)| (k.clone(), *n))
+        .collect();
+    v.extend(
+        st.scope_blocks
+            .iter()
+            .map(|(k, n)| (format!("scope:{k}"), *n)),
+    );
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v
+}
+
 fn focus_tooltip_for_node(
     node: &FocusNodeView,
     completed: &HashSet<String>,
@@ -391,6 +455,10 @@ fn focus_tooltip_for_node(
         }
     };
     lines.push(status_line);
+
+    if let Some(reason) = &node.blocked_reason {
+        lines.push(format!("Blocked by: {reason}"));
+    }
 
     for group in &node.prerequisites {
         if group.is_empty() {
@@ -552,9 +620,17 @@ fn build_focus_screen_gui(
     let tree_label = pick_focus_tree(&world.focus_db, tag)
         .map(|t| prettify_id(&t.id))
         .unwrap_or_else(|| "National Focus".to_string());
-    bindings
-        .texts
-        .insert("national_focus_title".into(), format!("{country_name} — {tree_label}"));
+    let skipped = focus_skipped_effects(world, tag);
+    let mut title = format!("{country_name} — {tree_label}");
+    if !skipped.is_empty() {
+        let shown: Vec<String> = skipped
+            .iter()
+            .take(4)
+            .map(|(k, n)| format!("{k}×{n}"))
+            .collect();
+        title.push_str(&format!(" · skipped: {}", shown.join(", ")));
+    }
+    bindings.texts.insert("national_focus_title".into(), title);
 
     for hidden in [
         "tutorial_glow_1",
@@ -712,7 +788,7 @@ fn build_focus_screen_gui(
     bindings.grid_items.insert("grid".into(), entries);
 
     let view_state = view_state_for(world, tag);
-    Screen::load_with_bindings(
+    let mut screen = Screen::load_with_bindings(
         ui,
         "nationalfocusview",
         (0.0, 0.0, vw, vh),
@@ -725,7 +801,63 @@ fn build_focus_screen_gui(
         widgets: Vec::new(),
         text_quads: 0,
         dirty: true,
-    })
+    });
+
+    // Real cancel affordance: the panel routes "focus_cancel_button"
+    // to PlayerCommand::CancelFocus. The shipped GUI's progress window
+    // is hidden in this view, so attach to it when visible and
+    // otherwise stamp a small dedicated button into the screen.
+    if nodes.iter().any(|n| matches!(n.status, FocusStatus::InProgress(_))) {
+        let mut tip = vec!["Click to cancel the current focus".to_string()];
+        if !skipped.is_empty() {
+            let shown: Vec<String> = skipped
+                .iter()
+                .take(6)
+                .map(|(k, n)| format!("{k}×{n}"))
+                .collect();
+            tip.push(format!("Skipped effects: {}", shown.join(", ")));
+        }
+        let tooltip = Some(("Cancel Focus".to_string(), tip));
+        if let Some(w) = screen
+            .widgets
+            .iter_mut()
+            .find(|w| w.name == "focus_progress_window" || w.name == "continuous_focus_progress")
+        {
+            w.click_id = Some("focus_cancel_button".into());
+            w.is_button = true;
+            w.tooltip = tooltip;
+        } else {
+            let rect = (16.0, 8.0, 110.0, 22.0);
+            let tex = white_tex(sink);
+            let qi = screen.quads.len();
+            screen.quads.push(ScreenQuad {
+                pos: (rect.0, rect.1),
+                size: (rect.2, rect.3),
+                texture: tex,
+                uv: (0.0, 0.0, 1.0, 1.0),
+                color: [0.55, 0.16, 0.16, 0.92],
+                desat: 0.0,
+                scissor: None,
+            });
+            screen.widgets.push(ScreenWidget {
+                name: "focus_cancel_button".into(),
+                kind: "buttonType",
+                rect,
+                quads: vec![qi],
+                frames: 1,
+                frame: 0,
+                frame_dir_y: false,
+                state: 0,
+                is_button: true,
+                always_transparent: false,
+                no_down_effect: false,
+                only_disable: false,
+                click_id: None,
+                tooltip,
+            });
+        }
+    }
+    screen
 }
 
 /// Lightweight synthetic fallback used only when `"nationalfocusview"` is not loaded
@@ -963,6 +1095,101 @@ mod tests {
         assert_eq!((self_c.grid_x, self_c.grid_y), (5.0, 6.0));
     }
 
+    fn doc_from(text: &str) -> cw_parser::model::Doc {
+        let data = text.as_bytes().to_vec();
+        let parsed = cw_parser::text::parse(&data, 0).expect("test doc parses");
+        cw_parser::model::Doc {
+            path: "<test>".into(),
+            data,
+            nodes: parsed.nodes,
+            strkeys: parsed.strkeys,
+            binkeys: Vec::new(),
+            fmt: cw_parser::model::Format::Text,
+            start: 0,
+            tokens: cw_tokens::Tokens::default(),
+        }
+    }
+
+    fn member_idx(doc: &cw_parser::model::Doc, key: &str) -> u32 {
+        doc.members_ro(doc.root())
+            .find(|m| m.key == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .idx
+    }
+
+    fn gated_world(doc: cw_parser::model::Doc, focus: Focus) -> World {
+        let mut w = World::default();
+        w.focus_db.trees.push(FocusTree {
+            id: "german_focus".into(),
+            countries: vec!["GER".into()],
+            focuses: vec![focus],
+            ..Default::default()
+        });
+        w.focus_db.docs = std::sync::Arc::new(vec![doc]);
+        w.countries.insert(
+            "GER".into(),
+            Country {
+                tag: "GER".into(),
+                name: "Germany".into(),
+                state: Some(CountryState {
+                    tag: "GER".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        w
+    }
+
+    #[test]
+    fn available_gate_false_blocks_and_reports_reason() {
+        let doc = doc_from("available = { has_completed_focus = GER_missing }\n");
+        let av = member_idx(&doc, "available");
+        let mut f = mk_focus("ger_gated", 0.0, 0.0);
+        f.available_idx = Some(av);
+        let w = gated_world(doc, f);
+
+        let nodes = layout_focus_tree(&w, "GER", &LocDb::default());
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].status, FocusStatus::Unavailable);
+        assert_eq!(nodes[0].blocked_reason.as_deref(), Some("has_completed_focus"));
+        // not clickable
+        assert_eq!(
+            handle_focus_click("focus_node:ger_gated", &w, "GER"),
+            FocusPanelAction::None
+        );
+    }
+
+    #[test]
+    fn unknown_available_trigger_passes_with_ledger() {
+        let doc = doc_from("available = { some_unmodelled_trigger = yes }\n");
+        let av = member_idx(&doc, "available");
+        let mut f = mk_focus("ger_unknown_gate", 0.0, 0.0);
+        f.available_idx = Some(av);
+        let w = gated_world(doc, f);
+
+        let nodes = layout_focus_tree(&w, "GER", &LocDb::default());
+        assert_eq!(nodes.len(), 1);
+        // tri-state: None is passed-with-ledger, never a permanent block
+        assert_eq!(nodes[0].status, FocusStatus::Available);
+        assert_eq!(nodes[0].blocked_reason, None);
+        assert_eq!(
+            handle_focus_click("focus_node:ger_unknown_gate", &w, "GER"),
+            FocusPanelAction::SelectFocus("ger_unknown_gate".into())
+        );
+    }
+
+    #[test]
+    fn invisible_focus_is_hidden() {
+        let doc = doc_from("visible = { has_completed_focus = GER_missing }\n");
+        let vi = member_idx(&doc, "visible");
+        let mut f = mk_focus("ger_invisible", 0.0, 0.0);
+        f.visible_idx = Some(vi);
+        let w = gated_world(doc, f);
+
+        assert!(layout_focus_tree(&w, "GER", &LocDb::default()).is_empty());
+    }
+
     #[test]
     fn focus_status_transitions_and_click_routing() {
         let mut w = sample_world();
@@ -1079,6 +1306,11 @@ mod tests {
         assert!(screen.widgets.iter().any(|w| w.name == "close_button" && w.is_button));
         assert!(screen.widgets.iter().any(|w| w.name == "zoom_in" && w.is_button));
         assert!(screen.widgets.iter().any(|w| w.name == "zoom_out" && w.is_button));
+        // The active focus's progress window is the real cancel affordance.
+        assert!(screen
+            .widgets
+            .iter()
+            .any(|w| w.action_key() == "focus_cancel_button" && w.is_button));
 
         // Hidden overlay/tutorial widgets must stay omitted
         for hidden in [

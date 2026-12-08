@@ -18,10 +18,12 @@
 //! `prerequisite` blocks are AND-of-ORs: one block's multiple
 //! `focus =` entries are alternatives.
 
-use crate::{par_map_indexed, ro_flag_yes, ro_text};
+use crate::exec::{CountryState, ExecConfig, StateFacts};
+use crate::{par_map_indexed, ro_flag_yes, ro_text, GameDate, World};
 use cw_parser::{Doc, Format};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 /// One focus (inline in a tree, or a shared_focus block).
 #[derive(Clone, Debug, Default)]
@@ -38,6 +40,10 @@ pub struct Focus {
     pub dynamic: bool,
     /// Raw member indices (script kept unexecuted — S7 surface).
     pub available_idx: Option<u32>,
+    /// `visible = {…}` — the second gate (an invisible focus is not
+    /// shown at all; evaluated with the same trigger evaluator as
+    /// `available`).
+    pub visible_idx: Option<u32>,
     pub reward_idx: Option<u32>,
     /// `bypass = {…}` — auto-complete condition (114 uses in
     /// germany.txt alone).
@@ -84,11 +90,28 @@ pub struct FocusTree {
 }
 
 /// The full focus database: all trees + the shared-focus pool.
-#[derive(Clone, Debug, Default)]
+///
+/// `docs` keeps the parsed focus documents alive: the runtime executes
+/// `available`/`visible`/reward scripts out of them, and the UI
+/// evaluates the same gates. It is `Arc`-shared so cloning the
+/// database (World, ExecConfig, SimRuntime) stays cheap.
+#[derive(Clone, Default)]
 pub struct FocusDb {
     pub trees: Vec<FocusTree>,
     /// shared_focus blocks (id → focus; tree = "shared").
     pub shared: BTreeMap<String, Focus>,
+    /// Parsed documents, indexed by [`Focus::doc_id`].
+    pub docs: Arc<Vec<Doc>>,
+}
+
+impl std::fmt::Debug for FocusDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FocusDb")
+            .field("trees", &self.trees)
+            .field("shared", &self.shared)
+            .field("docs", &self.docs.len())
+            .finish()
+    }
 }
 
 impl FocusDb {
@@ -224,6 +247,11 @@ fn parse_focus(
                     f.available_idx = Some(m.idx);
                 }
             }
+            "visible" => {
+                if doc.is_container(m.idx) {
+                    f.visible_idx = Some(m.idx);
+                }
+            }
             "completion_reward" => {
                 if doc.is_container(m.idx) {
                     f.reward_idx = Some(m.idx);
@@ -306,7 +334,7 @@ fn parse_tree(
     t
 }
 
-fn load_focus_db_inner(game_dir: &Path, keep_docs: bool) -> Result<(FocusDb, Vec<Doc>), String> {
+fn load_focus_db_inner(game_dir: &Path, keep_docs: bool) -> Result<(FocusDb, Arc<Vec<Doc>>), String> {
     let dir = game_dir.join("common/national_focus");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
         .map_err(|e| format!("read {}: {e}", dir.display()))?
@@ -370,18 +398,91 @@ fn load_focus_db_inner(game_dir: &Path, keep_docs: bool) -> Result<(FocusDb, Vec
             docs.push(d);
         }
     }
+    let docs = Arc::new(docs);
+    db.docs = docs.clone();
     Ok((db, docs))
 }
 
-/// Load the whole focus database from `common/national_focus/` —
-/// WITHOUT the parsed docs (the static surface only).
+/// Load the whole focus database from `common/national_focus/`.
+///
+/// The parsed documents are retained inside [`FocusDb::docs`] (the UI
+/// evaluates the same `available`/`visible` gates the runtime does).
 pub fn load_focus_db(game_dir: &Path) -> Result<FocusDb, String> {
-    Ok(load_focus_db_inner(game_dir, false)?.0)
+    Ok(load_focus_db_inner(game_dir, true)?.0)
 }
 
 /// Load the focus database + the parsed focus documents (the
 /// execution runtime runs completion_reward / select_effect /
 /// bypass blocks — it needs the docs).
-pub fn load_focus_db_with_docs(game_dir: &Path) -> Result<(FocusDb, Vec<Doc>), String> {
+pub fn load_focus_db_with_docs(game_dir: &Path) -> Result<(FocusDb, Arc<Vec<Doc>>), String> {
     load_focus_db_inner(game_dir, true)
+}
+
+impl World {
+    /// The cross-country + state-facts snapshot the trigger evaluator
+    /// needs (TAG-scope and state-scope triggers).
+    ///
+    /// This is the SAME snapshot `tick_day_for_player` installs into its
+    /// `ExecConfig` each day and `execute_command` installs before a
+    /// `SelectFocus`: one builder, so a command sees exactly what the
+    /// daily pass would.
+    pub fn scope_snapshot(&self) -> (BTreeMap<String, CountryState>, StateFacts) {
+        let peers = self
+            .countries
+            .iter()
+            .filter_map(|(t, c)| c.state.clone().map(|s| (t.clone(), s)))
+            .collect();
+        let facts = StateFacts {
+            buildings: self
+                .states
+                .iter()
+                .map(|(id, s)| (*id, s.buildings.clone()))
+                .collect(),
+            cores: self
+                .states
+                .iter()
+                .map(|(id, s)| (*id, s.cores.clone()))
+                .collect(),
+        };
+        (peers, facts)
+    }
+
+    /// Install the fresh day snapshot into `cfg` (peers + state facts).
+    pub fn install_scope_snapshot(&self, cfg: &mut ExecConfig) {
+        let (peers, facts) = self.scope_snapshot();
+        cfg.peers = Some(Arc::new(peers));
+        cfg.state_facts = Some(Arc::new(facts));
+    }
+
+    /// The trigger environment the focus panel uses to evaluate
+    /// `available`/`visible`: the day snapshot plus the start-state
+    /// defaults (the panel has no campaign DLC/date context).
+    pub fn focus_gate_cfg(&self, date: Option<GameDate>) -> ExecConfig {
+        let mut cfg = ExecConfig::default();
+        self.install_scope_snapshot(&mut cfg);
+        cfg.known_tags = self.countries.keys().cloned().collect();
+        cfg.current_date = date;
+        cfg
+    }
+
+    /// The first top-level member of focus gate block `idx` that
+    /// evaluates explicitly false (the panel's "blocked: <trigger>"
+    /// reason). Unknown members (None) are not reported as blockers.
+    pub fn focus_gate_blocker(
+        &self,
+        doc_id: usize,
+        st: &mut CountryState,
+        idx: u32,
+        cfg: &ExecConfig,
+    ) -> Option<String> {
+        let doc = self.focus_db.docs.get(doc_id)?;
+        for m in doc.members_ro(idx) {
+            let Some(k) = m.key else { continue };
+            let one = [(k.to_string(), m.idx)];
+            if matches!(crate::exec::eval_trigger_members(st, doc, &one, cfg), Some(false)) {
+                return Some(k.to_string());
+            }
+        }
+        None
+    }
 }
