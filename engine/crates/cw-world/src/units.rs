@@ -101,6 +101,9 @@ pub struct MovementHourReport {
     pub captures: Vec<ProvinceCaptured>,
     pub state_captures: Vec<StateCaptured>,
     pub arrivals: Vec<DivisionArrived>,
+    /// Retreating divisions destroyed on arrival because the retreat
+    /// province was hostile-controlled or occupied (overrun).
+    pub overruns: Vec<DivisionId>,
 }
 
 /// Derived base stats for a [`DivisionTemplate`].
@@ -555,6 +558,7 @@ impl UnitManager {
         dist_km_fn: impl Fn(u32, u32) -> f32,
     ) -> MovementHourReport {
         let mut report = MovementHourReport::default();
+        let mut overrun_ids: Vec<DivisionId> = Vec::new();
 
         for idx in 0..self.divisions.len() {
             if self.divisions[idx].in_combat.is_some() {
@@ -622,6 +626,26 @@ impl UnitManager {
                     div.retreating = false;
                 }
             }
+            // A retreating division that reaches a hostile-controlled or
+            // enemy-occupied province is overrun, not an arrival (and it
+            // never captures the province).
+            let hostile_ctrl = self
+                .province_controllers
+                .get(&next_prov)
+                .filter(|ctrl| ctrl.as_str() != div_owner.as_str() && is_hostile(&div_owner, ctrl))
+                .cloned();
+            let hostile_unit = retreating
+                && self.divisions.iter().any(|other| {
+                    other.id != div_id
+                        && other.province == next_prov
+                        && !other.retreating
+                        && is_hostile(&div_owner, &other.owner)
+                });
+            if retreating && (hostile_ctrl.is_some() || hostile_unit) {
+                overrun_ids.push(div_id);
+                report.overruns.push(div_id);
+                continue;
+            }
             report.arrivals.push(DivisionArrived {
                 division_id: div_id,
                 from: from_prov,
@@ -629,11 +653,6 @@ impl UnitManager {
             });
 
             // Capture hostile province and check majority state control.
-            let hostile_ctrl = self
-                .province_controllers
-                .get(&next_prov)
-                .filter(|ctrl| ctrl.as_str() != div_owner.as_str() && is_hostile(&div_owner, ctrl))
-                .cloned();
             if let Some(old_controller) = hostile_ctrl {
                 self.province_controllers.insert(next_prov, div_owner.clone());
                 report.captures.push(ProvinceCaptured {
@@ -687,6 +706,9 @@ impl UnitManager {
             }
         }
 
+        if !overrun_ids.is_empty() {
+            self.divisions.retain(|d| !overrun_ids.contains(&d.id));
+        }
         report
     }
 }
@@ -820,6 +842,36 @@ mod tests {
         w.oobs.insert("GER_1936".into(), ger_oob);
         w.oobs.insert("POL_1936".into(), pol_oob);
         w
+    }
+
+    #[test]
+    fn retreating_into_hostile_province_is_overrun_not_captured() {
+        let mut w = synthetic_world();
+        let mut mgr = UnitManager::spawn_from_world(&w);
+        let div_id = mgr
+            .divisions
+            .iter()
+            .find(|d| d.owner == "GER" && d.province == 1)
+            .unwrap()
+            .id;
+        {
+            let div = mgr.division_mut(div_id).unwrap();
+            div.path = vec![3];
+            div.retreating = true;
+            div.move_progress_hours = 0.0;
+            div.move_required_hours = 0.5;
+        }
+        let is_hostile = |a: &str, b: &str| {
+            (a == "GER" && b == "POL") || (a == "POL" && b == "GER")
+        };
+        let r = mgr.step_movement_hour(&mut w, is_hostile, |_, _| 24.0);
+        assert!(r.overruns.contains(&div_id), "retreat into POL province is an overrun");
+        assert!(mgr.division(div_id).is_none(), "overrun division is destroyed");
+        assert!(
+            !r.arrivals.iter().any(|a| a.division_id == div_id),
+            "an overrun retreat is not reported as an arrival"
+        );
+        assert_eq!(mgr.controller_of(3), Some("POL"), "a retreat never captures");
     }
 
     #[test]

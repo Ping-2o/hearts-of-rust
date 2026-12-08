@@ -166,6 +166,19 @@ impl TriggerCtx<'_> {
         self.overlord().is_some()
     }
 
+    /// Resolve a scope link (`event_target:NAME` or a bare saved name)
+    /// through the current country's event-target store.
+    pub fn resolve_event_target(&self, key: &str) -> Option<String> {
+        let name = key
+            .strip_prefix("event_target:")
+            .or_else(|| key.strip_prefix("EVENT_TARGET:"))
+            .unwrap_or(key);
+        self.country_state(&self.tag)?
+            .event_targets
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+    }
+
     pub fn has_autonomy_state(&self, want: &str) -> bool {
         self.overlord()
             .map(|(_, (auto, _))| auto.eq_ignore_ascii_case(want))
@@ -993,6 +1006,64 @@ impl TriggerCtx<'_> {
                     .and_then(|s| s.capital);
                 Some((capital == Some(sid)) == want)
             }
+            "is_major" | "major" => {
+                // set_major (the save's `major` member). The industry-based
+                // promotion is the engine's implicit rule, unmodeled.
+                let yes = as_bool(&m.val).unwrap_or(true);
+                let st = self.country_state(&self.tag)?;
+                Some(st.major.unwrap_or(false) == yes)
+            }
+            "has_character" => {
+                let want = as_text(&m.val)?;
+                let st = self.country_state(&self.tag)?;
+                Some(st.roster.iter().any(|r| r.eq_ignore_ascii_case(&want)))
+            }
+            "has_trait" => {
+                let want = as_text(&m.val)?;
+                let st = self.country_state(&self.tag)?;
+                let leader = st.leader_traits.iter().any(|t| t.eq_ignore_ascii_case(&want));
+                let roster = st.roster.iter().any(|id| {
+                    self.world.characters.get(id).map_or(false, |c| {
+                        c.roles
+                            .iter()
+                            .any(|r| r.traits.iter().any(|t| t.eq_ignore_ascii_case(&want)))
+                    })
+                });
+                Some(leader || roster)
+            }
+            "has_idea_with_trait" => {
+                let want = as_text(&m.val)?;
+                let st = self.country_state(&self.tag)?;
+                let ideas = match self.cfg.idea_trait_index.get(&want.to_ascii_lowercase()) {
+                    Some(v) => v,
+                    None => return Some(false),
+                };
+                Some(
+                    st.ideas
+                        .iter()
+                        .any(|held| ideas.iter().any(|i| i.eq_ignore_ascii_case(held))),
+                )
+            }
+            "has_event_target" => {
+                let want = as_text(&m.val)?;
+                let st = self.country_state(&self.tag)?;
+                Some(st.event_targets.contains_key(&want.to_ascii_lowercase()))
+            }
+            "is_claimed_by" => {
+                // state scope: `is_claimed_by = TAG` — the country's
+                // `add_state_claim` records (exec.rs `state_claims`).
+                let want = as_text(&m.val)?;
+                let Some(sid) = self.state_scope else {
+                    *v.unknown.entry(kl.clone()).or_default() += 1;
+                    return None;
+                };
+                Some(self.world.countries.values().any(|c| {
+                    c.tag.eq_ignore_ascii_case(&want)
+                        && c.state
+                            .as_ref()
+                            .map_or(false, |s| s.state_claims.contains(&sid))
+                }))
+            }
             // ---- any_* iterators ----
             "any_owned_state" => {
                 // iterate the country's owned states, inner in
@@ -1647,6 +1718,65 @@ impl TriggerCtx<'_> {
                 }
                 Some(false)
             }
+            "any_country_with_original_tag" => {
+                // iterator over every country whose original tag matches:
+                // `{ original_tag_to_check = ROM … }` (the selector is not a
+                // trigger; the rest of the block evaluates in that country).
+                let Val::Container(_) = m.val else { return None };
+                let mut want = None;
+                for f in doc.members(m.idx) {
+                    if f.key.as_deref().map_or(false, |k| {
+                        k.eq_ignore_ascii_case("original_tag_to_check")
+                            || k.eq_ignore_ascii_case("original_tag")
+                    }) {
+                        want = as_text(&f.val);
+                    }
+                }
+                let Some(want) = want else { return None };
+                for tag in self.world.countries.keys() {
+                    if !tag.eq_ignore_ascii_case(&want) {
+                        continue;
+                    }
+                    let inner = TriggerCtx {
+                        world: self.world,
+                        cfg: self.cfg,
+                        tag: tag.clone(),
+                        scripted: self.scripted,
+                        state_scope: None,
+                        country_adjacency: self.country_adjacency,
+                        idea_db: self.idea_db,
+                        from_tag: self.from_tag.clone(),
+                    };
+                    let mut vv = TriggerVerdict::default();
+                    let mut ok = true;
+                    for f in doc.members(m.idx) {
+                        if f.key.as_deref().map_or(false, |k| {
+                            k.eq_ignore_ascii_case("original_tag_to_check")
+                                || k.eq_ignore_ascii_case("original_tag")
+                        }) {
+                            continue;
+                        }
+                        match inner.eval_one(doc, &f, &mut vv) {
+                            Some(true) => {}
+                            Some(false) => {
+                                ok = false;
+                                break;
+                            }
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        return Some(true);
+                    }
+                    for (k, n2) in vv.unknown {
+                        *v.unknown.entry(k).or_default() += n2;
+                    }
+                }
+                Some(false)
+            }
             "always" => Some(as_bool(&m.val).unwrap_or(true)),
             "not" => {
                 let Val::Container(_) = m.val else { return None };
@@ -1711,12 +1841,18 @@ impl TriggerCtx<'_> {
                 // ---- scope keys: TAG = { … } (country-scoped
                 // trigger blocks — NOR = {…}, den = {…}, …) ----
                 let key_u = key.to_ascii_uppercase();
-                if self.world.countries.contains_key(&key_u) {
+                // event-target scope link (`event_target:NAME = {…}`)
+                let scope_tag = if self.world.countries.contains_key(&key_u) {
+                    Some(key_u.clone())
+                } else {
+                    self.resolve_event_target(&key)
+                };
+                if let Some(scope_tag) = scope_tag {
                     if let Val::Container(_) = m.val {
                         let inner = TriggerCtx {
                             world: self.world,
                             cfg: self.cfg,
-                            tag: key_u,
+                            tag: scope_tag,
                             scripted: self.scripted,
                             state_scope: self.state_scope,
                             country_adjacency: self.country_adjacency,
@@ -1756,5 +1892,209 @@ impl TriggerCtx<'_> {
             result &= self.eval_one(doc, m, v)?;
         }
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Country, CountryState, State};
+
+    fn doc(src: &str) -> Doc {
+        let data = src.as_bytes().to_vec();
+        let parsed = cw_parser::text::parse(&data, 0).expect("test script parses");
+        Doc {
+            path: "<test>".into(),
+            data,
+            nodes: parsed.nodes,
+            strkeys: parsed.strkeys,
+            binkeys: Vec::new(),
+            fmt: cw_parser::Format::Text,
+            start: 0,
+            tokens: cw_tokens::Tokens::default(),
+        }
+    }
+
+    fn eval(
+        world: &World,
+        cfg: &ExecConfig,
+        tag: &str,
+        state_scope: Option<i64>,
+        src: &str,
+    ) -> Option<bool> {
+        let d = doc(src);
+        let m = d.members(0).next().expect("one member");
+        let ctx = TriggerCtx {
+            world,
+            cfg,
+            tag: tag.to_string(),
+            scripted: None,
+            state_scope,
+            country_adjacency: None,
+            idea_db: None,
+            from_tag: None,
+        };
+        let mut verdict = TriggerVerdict::default();
+        ctx.eval_one(&d, &m, &mut verdict)
+    }
+
+    fn state(tag: &str, claims: &[i64], major: bool, roster: &[&str]) -> CountryState {
+        CountryState {
+            tag: tag.to_string(),
+            major: Some(major),
+            roster: roster.iter().map(|s| s.to_string()).collect(),
+            state_claims: claims.iter().copied().collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn major_character_and_trait_triggers_use_start_state() {
+        let mut world = World::default();
+        let mut ger = state("GER", &[], true, &["GER_adolf_hitler"]);
+        ger.leader_traits.insert("GER_der_fuhrer".into());
+        world.countries.insert(
+            "GER".into(),
+            Country { tag: "GER".into(), state: Some(ger), ..Default::default() },
+        );
+        let cfg = ExecConfig::default();
+
+        assert_eq!(eval(&world, &cfg, "GER", None, "is_major = yes"), Some(true));
+        assert_eq!(eval(&world, &cfg, "GER", None, "major = no"), Some(false));
+        assert_eq!(
+            eval(&world, &cfg, "GER", None, "has_character = GER_adolf_hitler"),
+            Some(true)
+        );
+        assert_eq!(
+            eval(&world, &cfg, "GER", None, "has_character = GER_erwin_rommel"),
+            Some(false)
+        );
+        assert_eq!(
+            eval(&world, &cfg, "GER", None, "has_trait = GER_der_fuhrer"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn idea_trait_and_state_claim_triggers_resolve() {
+        let mut world = World::default();
+        let mut ger = state("GER", &[], false, &[]);
+        ger.ideas.push("GER_reichsbank".into());
+        world.countries.insert(
+            "GER".into(),
+            Country { tag: "GER".into(), state: Some(ger), ..Default::default() },
+        );
+        let mut fra = state("FRA", &[51], false, &[]);
+        fra.state_claims.insert(51);
+        world.countries.insert(
+            "FRA".into(),
+            Country { tag: "FRA".into(), state: Some(fra), ..Default::default() },
+        );
+        world.states.insert(51, State { id: 51, ..Default::default() });
+
+        let mut cfg = ExecConfig::default();
+        cfg.idea_trait_index
+            .insert("economic_advisor".into(), ["GER_reichsbank".to_string()].into());
+
+        assert_eq!(
+            eval(&world, &cfg, "GER", None, "has_idea_with_trait = economic_advisor"),
+            Some(true)
+        );
+        assert_eq!(
+            eval(&world, &cfg, "GER", None, "has_idea_with_trait = political_advisor"),
+            Some(false)
+        );
+        assert_eq!(eval(&world, &cfg, "GER", Some(51), "is_claimed_by = FRA"), Some(true));
+        assert_eq!(eval(&world, &cfg, "GER", Some(51), "is_claimed_by = ENG"), Some(false));
+        assert_eq!(eval(&world, &cfg, "GER", None, "is_claimed_by = FRA"), None);
+    }
+
+    #[test]
+    fn event_target_scope_links_resolve_saved_targets() {
+        let mut world = World::default();
+        let ger = CountryState {
+            tag: "GER".into(),
+            event_targets: [("china".to_string(), "CHI".to_string())].into(),
+            ..Default::default()
+        };
+        world.countries.insert(
+            "GER".into(),
+            Country { tag: "GER".into(), state: Some(ger), ..Default::default() },
+        );
+        let chi = CountryState {
+            tag: "CHI".into(),
+            politics: Some(crate::exec::PoliticsState {
+                ruling_party: "communism".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        world.countries.insert(
+            "CHI".into(),
+            Country { tag: "CHI".into(), state: Some(chi), ..Default::default() },
+        );
+        let cfg = ExecConfig::default();
+        assert_eq!(
+            eval(
+                &world,
+                &cfg,
+                "GER",
+                None,
+                "event_target:china = { has_government = communism }"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            eval(&world, &cfg, "GER", None, "event_target:china = { has_government = fascism }"),
+            Some(false)
+        );
+        assert_eq!(eval(&world, &cfg, "GER", None, "has_event_target = china"), Some(true));
+        assert_eq!(eval(&world, &cfg, "GER", None, "has_event_target = japan"), Some(false));
+
+        // the saving effect stores the current scope's tag
+        let d = doc("save_event_target_as = my_target");
+        let mut st = CountryState { tag: "GER".into(), ..Default::default() };
+        crate::exec::exec_effects(&mut st, &d, 0, &cfg);
+        assert_eq!(st.event_targets.get("my_target").map(String::as_str), Some("GER"));
+    }
+
+    #[test]
+    fn any_country_with_original_tag_scopes_to_the_tag() {
+        let mut world = World::default();
+        for (tag, party) in [("GER", "fascism"), ("FRA", "democratic")] {
+            let st = CountryState {
+                tag: tag.to_string(),
+                politics: Some(crate::exec::PoliticsState {
+                    ruling_party: party.to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            world.countries.insert(
+                tag.into(),
+                Country { tag: tag.into(), state: Some(st), ..Default::default() },
+            );
+        }
+        let cfg = ExecConfig::default();
+        assert_eq!(
+            eval(
+                &world,
+                &cfg,
+                "GER",
+                None,
+                "any_country_with_original_tag = { original_tag_to_check = FRA has_government = democratic }"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            eval(
+                &world,
+                &cfg,
+                "GER",
+                None,
+                "any_country_with_original_tag = { original_tag_to_check = FRA has_government = fascism }"
+            ),
+            Some(false)
+        );
     }
 }
