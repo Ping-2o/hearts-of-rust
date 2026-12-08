@@ -50,7 +50,7 @@ pub use stats::{
     calculate_active_unit_stats, default_armor_battalion, default_artillery_battalion,
     default_infantry_battalion, ActiveUnitStats, BattalionSpec, UnitStatModifiers,
 };
-pub use tactics::{TacticContext, TacticDb};
+pub use tactics::{Tactic, TacticCatalog, TacticContext, TacticDb, TacticWeightFactors};
 
 /// The engine's fixed-point scale: **100,000** (CFixedPoint, 5
 /// decimals — session-3/32 evidence; every combat value below is

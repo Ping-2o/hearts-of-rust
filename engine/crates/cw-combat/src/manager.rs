@@ -45,6 +45,44 @@ pub const CHANCE_TO_AVOID_HIT_AT_NO_DEF: f32 = 0.60;
 /// `NDefines::NMilitary::TACTIC_SWAP_FREQUENCEY = 12` (`00_defines.lua:899`).
 pub const TACTIC_SWAP_FREQUENCY: u32 = 12;
 
+/// `NDefines::NMilitary::RIVER_CROSSING_PENALTY = -0.3` (`00_defines.lua:937`).
+pub const RIVER_CROSSING_PENALTY: f32 = -0.30;
+
+/// `NDefines::NMilitary::RIVER_CROSSING_PENALTY_LARGE = -0.6` (`00_defines.lua:938`).
+pub const RIVER_CROSSING_PENALTY_LARGE: f32 = -0.60;
+
+/// `NDefines::NMilitary::BASE_FORT_PENALTY = -0.15` (`00_defines.lua:944`) per
+/// fort level (linear model; the full fort formula also folds in engineers
+/// and railway guns).
+pub const BASE_FORT_PENALTY: f32 = -0.15;
+
+/// `NDefines::NMilitary::DIG_IN_FACTOR = 0.02` (`00_defines.lua:945`) per
+/// dug-in level.
+pub const DIG_IN_FACTOR: f32 = 0.02;
+
+/// `NDefines::NMilitary::UNIT_DIGIN_CAP = 5` (`00_defines.lua:1003`).
+pub const UNIT_DIGIN_CAP: u32 = 5;
+
+/// The attacker-side environment penalty as a fraction (`≤ 0`): river plus
+/// fort. `large_river` selects `RIVER_CROSSING_PENALTY_LARGE`.
+pub fn attacker_environment_penalty(
+    river: Option<bool>,
+    fort_levels: u32,
+) -> f32 {
+    let river_p = match river {
+        Some(true) => RIVER_CROSSING_PENALTY_LARGE,
+        Some(false) => RIVER_CROSSING_PENALTY,
+        None => 0.0,
+    };
+    (river_p + BASE_FORT_PENALTY * fort_levels.min(10) as f32).max(-0.9)
+}
+
+/// The defender-side entrenchment bonus (`DIG_IN_FACTOR × levels`, capped at
+/// `UNIT_DIGIN_CAP`).
+pub fn entrenchment_bonus(levels: u32) -> f32 {
+    DIG_IN_FACTOR * levels.min(UNIT_DIGIN_CAP) as f32
+}
+
 /// One division participating in an active land battle.
 #[derive(Clone, Debug)]
 pub struct Combatant {
@@ -122,6 +160,12 @@ pub struct ActiveBattle {
     pub defender_tactic: u32,
     /// `0.0..=1.0` — `> 0.5` attacker winning, `< 0.5` defender winning.
     pub progress: f32,
+    /// River-crossing penalty applied to the attacker (`RIVER_CROSSING_PENALTY*`).
+    pub river_penalty: f32,
+    /// Fort penalty applied to the attacker (`BASE_FORT_PENALTY × levels`).
+    pub fort_penalty: f32,
+    /// Defender entrenchment bonus (`DIG_IN_FACTOR × levels`).
+    pub entrenchment_bonus: f32,
 }
 
 /// Summary of one combat hour for a single battle.
@@ -145,6 +189,10 @@ pub struct LandCombatManager {
     pub battles: Vec<ActiveBattle>,
     pub next_id: BattleId,
     pub rng_seed: u64,
+    /// Optional shipped tactic catalog (`common/combat_tactics.txt`). When
+    /// present its real weights/effects drive selection; otherwise the
+    /// built-in table is used.
+    pub tactics: Option<crate::tactics::TacticCatalog>,
 }
 
 impl Default for LandCombatManager {
@@ -166,21 +214,34 @@ pub fn terrain_attack_modifier(terrain: &str) -> f32 {
 }
 
 /// Built-in land tactic table fed into [`TacticContext::evaluate`].
+/// Mirrors the shipped `common/combat_tactics.txt` shape (attacker
+/// `tactic_basic_attack` / `tactic_assault`, defender
+/// `tactic_basic_defend` / `tactic_counterattack`): base weights are the
+/// `base = { factor = … }` values, `countered_by` the script links, and
+/// `attacker`/`defender` the damage bonuses.
 fn default_tactic_dbs() -> (TacticDb, TacticDb) {
-    // Attacker tactics: 0 = Attack (neutral), 1 = Shock (+5%), 2 = Breakthrough (+10%)
+    let mk = |id: i64, key: &str, is_attacker: bool, base: i64, countered_by: Option<i64>, attacker: i64, defender: i64| Tactic {
+        id,
+        key: key.to_string(),
+        is_attacker,
+        base_weight: base * SCALE,
+        countered_by,
+        phase: None,
+        attacker_bonus: attacker,
+        defender_bonus: defender,
+    };
+    // Attacker: 0 = basic attack, 1 = assault (countered by counterattack)
     let att = TacticDb {
         tactics: vec![
-            Tactic { id: 0, base_weight: 4 * SCALE, counters: None, multiplier: 0 },
-            Tactic { id: 1, base_weight: 2 * SCALE, counters: Some(4), multiplier: 5_000 },
-            Tactic { id: 2, base_weight: 2 * SCALE, counters: Some(3), multiplier: 10_000 },
+            mk(0, "tactic_basic_attack", true, 4, Some(4), 5_000, 0),
+            mk(1, "tactic_assault", true, 2, Some(4), 25_000, 0),
         ],
     };
-    // Defender tactics: 3 = Defend (neutral), 4 = Counter-Attack (+5%), 5 = Ambush (+10%)
+    // Defender: 3 = basic defend, 4 = counterattack (counters attack/assault)
     let def = TacticDb {
         tactics: vec![
-            Tactic { id: 3, base_weight: 4 * SCALE, counters: None, multiplier: 0 },
-            Tactic { id: 4, base_weight: 2 * SCALE, counters: Some(2), multiplier: 5_000 },
-            Tactic { id: 5, base_weight: 2 * SCALE, counters: Some(1), multiplier: 10_000 },
+            mk(3, "tactic_basic_defend", false, 4, None, 0, 5_000),
+            mk(4, "tactic_counterattack", false, 4, None, 0, 25_000),
         ],
     };
     (att, def)
@@ -255,9 +316,16 @@ fn roll_reinforcements(
 }
 
 fn select_tactic(db: &TacticDb, enemy_current: Option<i64>, rng: &mut CombatRng) -> u32 {
+    // The engine boosts the tactic that counters the enemy's current one by
+    // (1 + INITIATIVE_PICK_COUNTER_ADVANTAGE_FACTOR × advantage) (sub_10010d720
+    // arg6/arg7). One level of advantage is modeled here.
+    let counter_target = enemy_current.and_then(|cur| {
+        // find the tactic that `cur` is countered by, if present in this db
+        db.by_id(cur).and_then(|t| t.countered_by).filter(|id| db.by_id(*id).is_some())
+    });
     let ctx = TacticContext {
-        enemy_current,
-        counter_bonus: 50_000, // +50% counter weight bonus
+        counter_target,
+        counter_advantage: 1,
         ..Default::default()
     };
     let allowed = vec![true; db.tactics.len()];
@@ -276,20 +344,20 @@ fn select_tactic(db: &TacticDb, enemy_current: Option<i64>, rng: &mut CombatRng)
     db.tactics.last().map(|t| t.id as u32).unwrap_or(0)
 }
 
-fn tactic_bonus_fp(db: &TacticDb, chosen_id: u32, enemy_db: &TacticDb, enemy_id: u32) -> i64 {
-    let enemy_counters_us = enemy_db
-        .tactics
-        .iter()
-        .find(|t| t.id == enemy_id as i64)
-        .and_then(|t| t.counters)
-        == Some(chosen_id as i64);
-    if enemy_counters_us {
+fn tactic_bonus_fp(
+    db: &TacticDb,
+    chosen_id: u32,
+    as_attacker: bool,
+    enemy_db: &TacticDb,
+    enemy_id: u32,
+) -> i64 {
+    // If the enemy's tactic is the one that counters ours, our bonus is
+    // cancelled (the counter-tactic effect).
+    if enemy_db.is_countered_by(chosen_id as i64, enemy_id as i64) {
         return 0;
     }
-    db.tactics
-        .iter()
-        .find(|t| t.id == chosen_id as i64)
-        .map(|t| t.multiplier)
+    db.by_id(chosen_id as i64)
+        .map(|t| if as_attacker { t.attacker_bonus } else { t.defender_bonus })
         .unwrap_or(0)
 }
 
@@ -331,6 +399,7 @@ fn damage_pass_side(
     targets: &mut [Combatant],
     shooters_are_attackers: bool,
     terrain_att_mod: f32,
+    target_defense_mod: f32,
     tactic_mod_fp: i64,
     defs: &CombatDefines,
     rng: &mut CombatRng,
@@ -364,7 +433,7 @@ fn damage_pass_side(
             } else {
                 t.stats.breakthrough
             };
-            (base * t.strength_ratio()).max(0.0)
+            (base * (1.0 + target_defense_mod).max(0.0) * t.strength_ratio()).max(0.0)
         })
         .collect();
 
@@ -502,7 +571,15 @@ impl LandCombatManager {
             battles: Vec::new(),
             next_id: 1,
             rng_seed,
+            tactics: None,
         }
+    }
+
+    /// Load the shipped `common/combat_tactics.txt` so real tactic weights,
+    /// counter links and damage bonuses drive the hourly round.
+    pub fn load_tactics(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.tactics = Some(crate::tactics::TacticCatalog::load(path)?);
+        Ok(())
     }
 
     /// Start a new land battle in `province`, or join an already active battle
@@ -571,8 +648,35 @@ impl LandCombatManager {
             attacker_tactic: 0,
             defender_tactic: 3,
             progress,
+            river_penalty: 0.0,
+            fort_penalty: 0.0,
+            entrenchment_bonus: 0.0,
         });
         id
+    }
+
+    /// Set the province environment for an active battle: river crossing
+    /// (`Some(true)` = large river), fort levels and defender dug-in levels.
+    /// Penalties are the shipped defines (`RIVER_CROSSING_PENALTY*`,
+    /// `BASE_FORT_PENALTY`, `DIG_IN_FACTOR`).
+    pub fn set_battle_environment(
+        &mut self,
+        province: u32,
+        river: Option<bool>,
+        fort_levels: u32,
+        dig_in_levels: u32,
+    ) -> bool {
+        let Some(battle) = self.battles.iter_mut().find(|b| b.province == province) else {
+            return false;
+        };
+        battle.river_penalty = match river {
+            Some(true) => RIVER_CROSSING_PENALTY_LARGE,
+            Some(false) => RIVER_CROSSING_PENALTY,
+            None => 0.0,
+        };
+        battle.fort_penalty = BASE_FORT_PENALTY * fort_levels.min(10) as f32;
+        battle.entrenchment_bonus = entrenchment_bonus(dig_in_levels);
+        true
     }
 
     /// Advance every active land battle by one combat hour using the base
@@ -585,7 +689,10 @@ impl LandCombatManager {
     /// radio/initiative reinforcement bonus added to `REINFORCE_CHANCE`.
     pub fn tick_hour_with_reinforce_bonus(&mut self, radio_bonus: f32) -> Vec<BattleHourOutcome> {
         let defs = CombatDefines::default();
-        let (att_tactics, def_tactics) = default_tactic_dbs();
+        let (att_tactics, def_tactics) = match &self.tactics {
+            Some(cat) => (cat.db_for(true), cat.db_for(false)),
+            None => default_tactic_dbs(),
+        };
         let reinforce_chance = (REINFORCE_CHANCE + radio_bonus).clamp(0.0, 1.0);
         let seed = self.rng_seed;
 
@@ -604,16 +711,20 @@ impl LandCombatManager {
             }
 
             battle.combat_width = compute_combat_width(&battle.attackers);
-            let terrain_att_mod = terrain_attack_modifier(&battle.terrain);
+            let terrain_att_mod = terrain_attack_modifier(&battle.terrain)
+                + battle.river_penalty
+                + battle.fort_penalty;
             let att_tac_fp = tactic_bonus_fp(
                 &att_tactics,
                 battle.attacker_tactic,
+                true,
                 &def_tactics,
                 battle.defender_tactic,
             );
             let def_tac_fp = tactic_bonus_fp(
                 &def_tactics,
                 battle.defender_tactic,
+                false,
                 &att_tactics,
                 battle.attacker_tactic,
             );
@@ -627,6 +738,7 @@ impl LandCombatManager {
                 &mut battle.defenders,
                 true,
                 terrain_att_mod,
+                battle.entrenchment_bonus,
                 att_tac_fp,
                 &defs,
                 &mut rng,
@@ -635,6 +747,7 @@ impl LandCombatManager {
                 &def_snapshot,
                 &mut battle.attackers,
                 false,
+                0.0,
                 0.0,
                 def_tac_fp,
                 &defs,
@@ -966,6 +1079,36 @@ mod tests {
             }
         }
         assert_eq!(winner, Some(false), "3 defenders must repel 1 attacker");
+    }
+
+    #[test]
+    fn environment_penalties_follow_shipped_defines() {
+        // RIVER_CROSSING_PENALTY (-0.3), _LARGE (-0.6), BASE_FORT_PENALTY (-0.15)
+        assert!((attacker_environment_penalty(None, 0) - 0.0).abs() < 1e-6);
+        assert!((attacker_environment_penalty(Some(false), 0) + 0.30).abs() < 1e-6);
+        assert!((attacker_environment_penalty(Some(true), 0) + 0.60).abs() < 1e-6);
+        assert!((attacker_environment_penalty(None, 2) + 0.30).abs() < 1e-6);
+        // DIG_IN_FACTOR 0.02 × levels, capped at UNIT_DIGIN_CAP (5)
+        assert!((entrenchment_bonus(3) - 0.06).abs() < 1e-6);
+        assert!((entrenchment_bonus(9) - 0.10).abs() < 1e-6);
+    }
+
+    #[test]
+    fn set_battle_environment_applies_to_the_active_battle() {
+        let mut mgr = LandCombatManager::new(7);
+        let s = inf_stats();
+        mgr.start_or_join_battle(
+            50,
+            "plains",
+            Combatant::from_stats(1, "GER", "1. Inf", s.clone(), 10),
+            vec![Combatant::from_stats(100, "POL", "1. Dyw", s, 50)],
+        );
+        assert!(mgr.set_battle_environment(50, Some(true), 2, 4));
+        let b = &mgr.battles[0];
+        assert!((b.river_penalty + 0.60).abs() < 1e-6);
+        assert!((b.fort_penalty + 0.30).abs() < 1e-6);
+        assert!((b.entrenchment_bonus - 0.08).abs() < 1e-6);
+        assert!(!mgr.set_battle_environment(999, None, 0, 0));
     }
 }
 
