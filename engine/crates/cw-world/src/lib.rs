@@ -49,6 +49,9 @@ pub mod trade;
 pub mod occupation;
 pub mod peace;
 pub mod strategic_ai;
+pub mod designers;
+pub mod mio;
+pub mod special_projects;
 
 pub use commands::{PendingEvent, PendingEventOption, PlayerCommand, TickOutcome};
 pub use tick::{HistoryRunner, HistoryRunnerState};
