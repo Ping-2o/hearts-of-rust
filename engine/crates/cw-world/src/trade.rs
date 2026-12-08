@@ -282,11 +282,15 @@ impl TradeState {
         Ok(Self::new(load_state_resources(game_dir)?))
     }
 
-    /// Active export law ratio for `tag` (`common/ideas/_economic.txt`):
-    /// * `free_trade` = `0.80`
-    /// * `export_focus` = `0.50` (HOI4 default)
-    /// * `limited_exports` = `0.25`
-    /// * `closed_economy` = `0.00`
+    /// Active export law ratio for `tag` (`common/ideas/_economic.txt`,
+    /// `modifier = { min_export = ... }` of the trade-law ideas):
+    /// * `free_trade` = `0.80` (line 1233)
+    /// * `export_focus` = `0.50` (HOI4 default, line 1348)
+    /// * `limited_exports` = `0.25` (line 1479)
+    /// * `uncontrolled_exports` = `0.25` (line 1150)
+    /// * `autarkic_economy` / `autarkic_economy_improved` = `0.15` (lines 1598, 1641)
+    /// * `closed_economy` = `0.00` (line 1745)
+    /// * `special_economic_zones` = `0.90` (line 1833)
     pub fn export_law_ratio(world: &World, tag: &str) -> f32 {
         let Some(cs) = world.countries.get(tag).and_then(|c| c.state.as_ref()) else {
             return 0.50;
@@ -311,9 +315,11 @@ impl TradeState {
         resource: ResourceKind,
         factories: u32,
     ) {
-        if importer == exporter || factories == 0 {
+        if importer.eq_ignore_ascii_case(exporter) || factories == 0 {
             self.deals.retain(|d| {
-                !(d.importer == importer && d.exporter == exporter && d.resource == resource)
+                !(d.importer.eq_ignore_ascii_case(importer)
+                    && d.exporter.eq_ignore_ascii_case(exporter)
+                    && d.resource == resource)
             });
             return;
         }
@@ -322,7 +328,9 @@ impl TradeState {
         let convoy_cost = ((units as f32) * CONVOY_COST_PER_RESOURCE).ceil() as u32;
 
         if let Some(existing) = self.deals.iter_mut().find(|d| {
-            d.importer == importer && d.exporter == exporter && d.resource == resource
+            d.importer.eq_ignore_ascii_case(importer)
+                && d.exporter.eq_ignore_ascii_case(exporter)
+                && d.resource == resource
         }) {
             existing.units = units;
             existing.civ_cost = civ_cost;
@@ -350,7 +358,11 @@ impl TradeState {
         let cur = self
             .deals
             .iter()
-            .find(|d| d.importer == importer && d.exporter == exporter && d.resource == resource)
+            .find(|d| {
+                d.importer.eq_ignore_ascii_case(importer)
+                    && d.exporter.eq_ignore_ascii_case(exporter)
+                    && d.resource == resource
+            })
             .map(|d| d.civ_cost as i32)
             .unwrap_or(0);
         let next = (cur + delta_factories).clamp(0, MAX_CIV_FACTORIES_PER_TRADE as i32) as u32;
@@ -360,8 +372,9 @@ impl TradeState {
 
     /// Cancel all import deals of `resource` by `importer`.
     pub fn cancel_imports(&mut self, importer: &str, resource: ResourceKind) {
-        self.deals
-            .retain(|d| !(d.importer == importer && d.resource == resource));
+        self.deals.retain(|d| {
+            !(d.importer.eq_ignore_ascii_case(importer) && d.resource == resource)
+        });
     }
 
     /// Cancel every deal where `is_hostile(importer, exporter)` returns `true`.
@@ -426,8 +439,50 @@ impl TradeState {
         avail
     }
 
+    /// Can `importer` open an import deal for `resource` with `exporter`?
+    ///
+    /// HOI4 eligibility rules modelled here:
+    /// * a country cannot trade with itself;
+    /// * the exporter must have exportable market supply left
+    ///   (`produced * export law ratio - already sold`);
+    /// * countries at war cannot trade (the deal is cancelled on war
+    ///   declaration by `cancel_hostile_deals`).
+    pub fn can_trade(
+        &self,
+        world: &World,
+        importer: &str,
+        exporter: &str,
+        resource: ResourceKind,
+        state_controllers: &HashMap<u32, String>,
+    ) -> bool {
+        if importer.eq_ignore_ascii_case(exporter) {
+            return false;
+        }
+        let at_war = world
+            .countries
+            .get(importer)
+            .and_then(|c| c.state.as_ref())
+            .map(|s| {
+                s.wars_with
+                    .iter()
+                    .chain(s.defensive_wars.iter())
+                    .any(|t| t.eq_ignore_ascii_case(exporter))
+            })
+            .unwrap_or(false);
+        if at_war {
+            return false;
+        }
+        let avail = self.available_for_export(world, exporter, state_controllers);
+        avail[resource.index()] > 0.0
+    }
+
     /// Compute full resource balance and exact shortage penalty (`-5%` per missing unit,
     /// capped at `-95%`) for `tag`.
+    ///
+    /// Imported resources are capped by each exporter's market supply
+    /// (`produced * export law ratio`, in deal order) exactly like the
+    /// engine's trade-route delivery: a deal can never deliver more of a
+    /// resource than the exporter has available to sell.
     pub fn compute_balance(
         &self,
         world: &World,
@@ -445,9 +500,26 @@ impl TradeState {
         let mut imported = [0.0f32; 6];
         let mut civ_paid: u32 = 0;
         let mut civ_received: u32 = 0;
+        // Exporter market supply, consumed in deal order (delivery cap).
+        let mut exporter_avail: HashMap<String, [f32; 6]> = HashMap::new();
         for deal in &self.deals {
+            let avail = exporter_avail
+                .entry(deal.exporter.clone())
+                .or_insert_with(|| {
+                    let produced =
+                        self.country_produced(world, &deal.exporter, state_controllers);
+                    let ratio = Self::export_law_ratio(world, &deal.exporter);
+                    let mut a = [0.0f32; 6];
+                    for r in ResourceKind::ALL {
+                        a[r.index()] = produced[r.index()] * ratio;
+                    }
+                    a
+                });
+            let idx = deal.resource.index();
+            let delivered = (deal.units as f32).min(avail[idx]).max(0.0);
+            avail[idx] = (avail[idx] - delivered).max(0.0);
             if deal.importer == tag {
-                imported[deal.resource.index()] += deal.units as f32;
+                imported[idx] += delivered;
                 civ_paid = civ_paid.saturating_add(deal.civ_cost);
             }
             if deal.exporter == tag {
@@ -487,6 +559,8 @@ impl TradeState {
 }
 
 fn trade_law_ratio_for_idea(idea: &str) -> Option<f32> {
+    // Values are the `min_export` member of each trade law's `modifier`
+    // block in common/ideas/_economic.txt (line numbers in the doc above).
     if idea.eq_ignore_ascii_case("free_trade") {
         Some(0.80)
     } else if idea.eq_ignore_ascii_case("export_focus") {
@@ -496,8 +570,12 @@ fn trade_law_ratio_for_idea(idea: &str) -> Option<f32> {
     } else if idea.eq_ignore_ascii_case("closed_economy") {
         Some(0.0)
     } else if idea.eq_ignore_ascii_case("uncontrolled_exports") {
-        Some(0.90)
+        Some(0.25)
     } else if idea.eq_ignore_ascii_case("special_economic_zones") {
+        Some(0.90)
+    } else if idea.eq_ignore_ascii_case("autarkic_economy")
+        || idea.eq_ignore_ascii_case("autarkic_economy_improved")
+    {
         Some(0.15)
     } else {
         None
@@ -585,6 +663,17 @@ mod tests {
         // Unknown tag defaults to export_focus (0.50).
         assert!((TradeState::export_law_ratio(&world, "ENG") - 0.50).abs() < 1e-6);
 
+        // Full trade-law table as shipped in common/ideas/_economic.txt.
+        assert_eq!(trade_law_ratio_for_idea("free_trade"), Some(0.80));
+        assert_eq!(trade_law_ratio_for_idea("export_focus"), Some(0.50));
+        assert_eq!(trade_law_ratio_for_idea("limited_exports"), Some(0.25));
+        assert_eq!(trade_law_ratio_for_idea("uncontrolled_exports"), Some(0.25));
+        assert_eq!(trade_law_ratio_for_idea("autarkic_economy"), Some(0.15));
+        assert_eq!(trade_law_ratio_for_idea("autarkic_economy_improved"), Some(0.15));
+        assert_eq!(trade_law_ratio_for_idea("closed_economy"), Some(0.0));
+        assert_eq!(trade_law_ratio_for_idea("special_economic_zones"), Some(0.90));
+        assert_eq!(trade_law_ratio_for_idea("partial_economic_mobilisation"), None);
+
         // Switching law appends a newer idea; latest wins.
         world
             .countries
@@ -596,6 +685,49 @@ mod tests {
             .ideas
             .push("export_focus".into());
         assert!((TradeState::export_law_ratio(&world, "GER") - 0.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn trade_eligibility_and_delivery_cap() {
+        let (mut world, mut trade) = sample_world();
+        let controllers = HashMap::new();
+        // SWE has 80 steel * 0.80 = 64 exportable; GER cannot trade with itself.
+        assert!(trade.can_trade(&world, "GER", "SWE", ResourceKind::Steel, &controllers));
+        assert!(!trade.can_trade(&world, "GER", "GER", ResourceKind::Steel, &controllers));
+        // SWE has no tungsten beyond 20 * 0.8 = 16.
+        assert!(trade.can_trade(&world, "GER", "SWE", ResourceKind::Tungsten, &controllers));
+        // SOV is closed economy -> nothing available.
+        assert!(!trade.can_trade(&world, "GER", "SOV", ResourceKind::Steel, &controllers));
+
+        // At war -> no trade.
+        world
+            .countries
+            .get_mut("GER")
+            .unwrap()
+            .state
+            .as_mut()
+            .unwrap()
+            .wars_with
+            .insert("SWE".into());
+        assert!(!trade.can_trade(&world, "GER", "SWE", ResourceKind::Steel, &controllers));
+        world
+            .countries
+            .get_mut("GER")
+            .unwrap()
+            .state
+            .as_mut()
+            .unwrap()
+            .wars_with
+            .clear();
+
+        // Two importers each ask for 15 factories (120 units) of SWE tungsten,
+        // but SWE can only deliver 16 units total: the second deal gets 0.
+        trade.set_trade_deal("GER", "SWE", ResourceKind::Tungsten, 15);
+        trade.set_trade_deal("ITA", "SWE", ResourceKind::Tungsten, 15);
+        let ger = trade.compute_balance(&world, "GER", &controllers, [0.0; 6]);
+        assert!((ger.imported[ResourceKind::Tungsten.index()] - 16.0).abs() < 1e-4);
+        let ita = trade.compute_balance(&world, "ITA", &controllers, [0.0; 6]);
+        assert!((ita.imported[ResourceKind::Tungsten.index()] - 0.0).abs() < 1e-4);
     }
 
     #[test]
@@ -685,5 +817,43 @@ mod tests {
         // SOV: major oil & steel producer.
         assert!(sov[ResourceKind::Oil.index()] >= 100.0, "SOV oil={:?}", sov);
         assert!(sov[ResourceKind::Steel.index()] >= 250.0, "SOV steel={:?}", sov);
+    }
+
+    #[test]
+    fn real_hoi4_resource_definitions_match_constants() {
+        let Some(game_dir) = std::env::var_os("HOI4_DIR").map(PathBuf::from) else {
+            return;
+        };
+        if !game_dir.is_dir() {
+            return;
+        }
+        let path = game_dir.join("common/resources/00_resources.txt");
+        let Ok(doc) = crate::text_doc(&path) else {
+            return;
+        };
+        let mut cic = None;
+        let mut convoys = None;
+        for m in doc.members_ro(0) {
+            if m.key != Some("resources") || !doc.is_container(m.idx) {
+                continue;
+            }
+            for rm in doc.members_ro(m.idx) {
+                if rm.key != Some("steel") || !doc.is_container(rm.idx) {
+                    continue;
+                }
+                for f in doc.members_ro(rm.idx) {
+                    match f.key {
+                        Some("cic") => cic = doc.val_num(f.idx),
+                        Some("convoys") => convoys = doc.val_num(f.idx),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let cic = cic.expect("steel cic") as f32;
+        let convoys = convoys.expect("steel convoys") as f32;
+        // 00_resources.txt: cic = 0.125 -> 8 resource units per civilian factory.
+        assert_eq!((1.0 / cic).round() as u32, RESOURCES_PER_CIV_FACTORY);
+        assert!((convoys - CONVOY_COST_PER_RESOURCE).abs() < 1e-6);
     }
 }

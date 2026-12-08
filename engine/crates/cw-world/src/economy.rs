@@ -661,7 +661,6 @@ fn push_source(
     if scale == 0.0 || !scale.is_finite() {
         return;
     }
-    let mut leaf_cg_factor = 0.0f64;
     for (name, val) in pairs {
         let scaled = *val * scale;
         if scaled.abs() < 1e-9 || !scaled.is_finite() {
@@ -672,12 +671,11 @@ fn push_source(
             let canonical = db.registry.name_of(tid).unwrap_or(name.as_str());
             agg.breakdown.push((source.to_string(), canonical.to_string(), scaled as f32));
             if canonical == "consumer_goods_factor" {
-                leaf_cg_factor += scaled;
+                // sub_10138c800 multiplies the accumulator by (1 + leaf)
+                // once per leaf modifier entry (not once per source).
+                agg.cg_factor_mult *= (1.0 + scaled).max(0.0);
             }
         }
-    }
-    if leaf_cg_factor.abs() >= 1e-9 {
-        agg.cg_factor_mult *= (1.0 + leaf_cg_factor).max(0.0);
     }
 }
 

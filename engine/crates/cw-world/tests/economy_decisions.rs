@@ -21,6 +21,19 @@ fn game_dir() -> Option<PathBuf> {
         .filter(|p| p.is_dir())
 }
 
+/// Read one numeric define from the shipped `00_defines.lua`.
+fn shipped_define(dir: &std::path::Path, name: &str) -> Option<f64> {
+    let src = std::fs::read_to_string(dir.join("common/defines/00_defines.lua")).ok()?;
+    for line in src.lines() {
+        let code = line.split("--").next().unwrap_or("").trim();
+        let Some((k, v)) = code.split_once('=') else { continue };
+        if k.trim() == name {
+            return v.trim().trim_end_matches(',').trim().parse().ok();
+        }
+    }
+    None
+}
+
 fn synthetic_world() -> (World, EconomyDb) {
     let mut world = World::default();
     let mut st = CountryState {
@@ -337,6 +350,114 @@ fn synthetic_decisions_runtime_lifecycle() {
     assert!(take_decision_with_catalog(&mut world, &mut rt, "TST", "one_shot_dec", &catalog).is_err());
     let list3 = list_available_decisions_with_catalog(&world, &rt, "TST", &catalog);
     assert!(list3.iter().all(|d| d.id != "one_shot_dec"));
+}
+
+#[test]
+fn consumer_goods_factor_multiplies_per_leaf() {
+    // sub_10138c800: accumulator starts at 1.0 and is multiplied by
+    // (1 + value) for EVERY leaf consumer_goods_factor entry.
+    let (mut world, mut db) = synthetic_world();
+    for (id, v) in [("cg_a", -0.10), ("cg_b", -0.10)] {
+        db.ideas.insert(
+            id.into(),
+            IdeaModifiers {
+                id: id.into(),
+                slot: "political_advisor".into(),
+                modifiers: vec![("consumer_goods_factor".into(), v)],
+                ..Default::default()
+            },
+        );
+    }
+    world
+        .countries
+        .get_mut("TST")
+        .unwrap()
+        .state
+        .as_mut()
+        .unwrap()
+        .ideas
+        .extend(["cg_a".to_string(), "cg_b".to_string()]);
+
+    let econ = compute_country_economy_with_db(&world, "TST", &db);
+    // stability 0.75 -> 0.5 * (-0.20) = -0.10; two ideas -0.10 each
+    // => 0.9 * 0.9 * 0.9 = 0.729; expected value 0.25 => 0.18225
+    // (an additive sum would give 0.25 * 0.7 = 0.175, which is wrong).
+    let want = 0.25 * 0.9 * 0.9 * 0.9;
+    assert!((econ.consumer_goods_ratio as f64 - want).abs() < 1e-5, "{}", econ.consumer_goods_ratio);
+}
+
+#[test]
+fn real_hoi4_economy_defines_match_shipped_lua() {
+    let Some(dir) = game_dir() else {
+        eprintln!("skipping: set HOI4_DIR to run game-data tests");
+        return;
+    };
+    let db = EconomyDb::load(&dir).expect("economy db loads");
+    let d = &db.defines;
+    let get = |name: &str| shipped_define(&dir, name).unwrap_or_else(|| panic!("define {name}"));
+    assert_eq!(d.base_political_power_increase, get("BASE_POLITICAL_POWER_INCREASE"));
+    assert_eq!(d.political_power_lower_cap, get("POLITICAL_POWER_LOWER_CAP"));
+    assert_eq!(d.political_power_upper_cap, get("POLITICAL_POWER_UPPER_CAP"));
+    assert_eq!(d.default_stability, get("DEFAULT_STABILITY"));
+    assert_eq!(d.default_war_support, get("DEFAULT_WAR_SUPPORT"));
+    assert_eq!(d.non_core_manpower_factor, get("LOCAL_MANPOWER_ACCESSIBLE_NON_CORE_FACTOR"));
+    assert_eq!(d.max_non_core_manpower_factor, get("MAX_NON_CORE_MANPOWER_FACTOR"));
+    assert_eq!(
+        d.min_cg_percent,
+        get("MINIMUM_NUMBER_OF_FACTORIES_TAKEN_BY_CONSUMER_GOODS_PERCENT")
+    );
+    assert_eq!(
+        d.min_cg_value as f64,
+        get("MINIMUM_NUMBER_OF_FACTORIES_TAKEN_BY_CONSUMER_GOODS_VALUE")
+    );
+    assert_eq!(d.min_research_speed, get("MIN_RESEARCH_SPEED"));
+    assert_eq!(d.base_factory_max_efficiency, get("BASE_FACTORY_MAX_EFFICIENCY_FACTOR") / 100.0);
+    assert_eq!(d.base_factory_efficiency_gain, get("BASE_FACTORY_EFFICIENCY_GAIN") / 100.0);
+}
+
+#[test]
+fn real_1936_major_powers_economy_census() {
+    let Some(dir) = game_dir() else {
+        eprintln!("skipping: set HOI4_DIR to run game-data tests");
+        return;
+    };
+    let mut world = cw_world::World::load(&dir).expect("world loads");
+    world.execute_start_state(&ExecConfig::default()).expect("1936 start executes");
+
+    // (tag, pp, civ, mil, dock, cg_ratio, cg_civ, avail_civ, core, noncore,
+    //  conscription_rate, recruitable, available_mp, research, eff_cap,
+    //  eff_growth, factory_out, construction)
+    let expected: &[(&str, f64, u32, u32, u32, f64, u32, u32, i64, i64, f64, i64, i64, f64, f64, f64, f64, f64)] = &[
+        ("GER", 2.30, 35, 28, 10, 0.2475, 15, 20, 65_513_907, 0, 0.025, 1_637_847, 1_368_247, 1.01, 0.50, 0.01, 1.15, 1.05),
+        ("FRA", 1.20, 35, 8, 11, 0.35, 15, 20, 42_197_733, 66_734_656, 0.0165, 718_285, 139_285, 1.05, 0.50, 0.01, 0.90, 1.10),
+        ("SOV", 1.80, 46, 33, 6, 0.4235, 33, 13, 164_932_892, 0, 0.015, 2_473_993, 1_338_793, 1.05, 0.60, 0.007, 1.10, 1.10),
+        ("USA", 1.10, 129, 10, 22, 0.72, 100, 29, 122_774_976, 2_145_403, 0.005, 614_089, 268_989, 1.10, 0.50, 0.01, 1.25, 1.15),
+    ];
+    for &(tag, pp, civ, mil, dock, cg_ratio, cg_civ, avail_civ, core, noncore, rate,
+            recr, avail_mp, research, eff_cap, eff_growth, out, constr) in expected
+    {
+        let e = compute_country_economy(&world, tag);
+        assert!((e.pp_daily_net as f64 - pp).abs() < 1e-4, "{tag} pp {}", e.pp_daily_net);
+        assert_eq!(e.total_civ, civ, "{tag} civ");
+        assert_eq!(e.total_mil, mil, "{tag} mil");
+        assert_eq!(e.total_dock, dock, "{tag} dock");
+        assert!((e.consumer_goods_ratio as f64 - cg_ratio).abs() < 1e-5, "{tag} cg");
+        assert_eq!(e.consumer_goods_civ, cg_civ, "{tag} cg_civ");
+        assert_eq!(e.available_civ, avail_civ, "{tag} avail_civ");
+        assert_eq!(e.manpower_core, core, "{tag} core pop");
+        assert_eq!(e.manpower_noncore, noncore, "{tag} noncore pop");
+        assert!((e.conscription_rate as f64 - rate).abs() < 1e-6, "{tag} rate");
+        assert_eq!(e.recruitable_manpower, recr, "{tag} recruitable");
+        assert_eq!(e.available_manpower, avail_mp, "{tag} available manpower");
+        assert!((e.research_speed_mult as f64 - research).abs() < 1e-5, "{tag} research");
+        assert!((e.production_efficiency_cap as f64 - eff_cap).abs() < 1e-5, "{tag} eff cap");
+        assert!((e.production_efficiency_growth as f64 - eff_growth).abs() < 1e-6, "{tag} growth");
+        assert!((e.factory_output_mult as f64 - out).abs() < 1e-5, "{tag} factory out");
+        assert!((e.construction_speed_mult as f64 - constr).abs() < 1e-5, "{tag} construction");
+        // Basic invariants.
+        assert!(e.available_civ + e.consumer_goods_civ == e.total_civ);
+        assert!(e.available_manpower <= e.recruitable_manpower);
+    }
 }
 
 #[test]
