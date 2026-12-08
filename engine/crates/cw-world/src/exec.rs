@@ -173,6 +173,12 @@ pub struct CountryState {
     /// confirmed: saves carry variables as name-keyed F32 members
     /// inside the country block, e.g. USA `senators_total`).
     pub variables: std::collections::BTreeMap<String, f64>,
+    /// Named event targets (`save_event_target_as = NAME` /
+    /// `save_global_event_target_as`): lowercase name → country tag.
+    /// Scope links (`event_target:NAME = { … }`) resolve through this
+    /// map. Runtime-only (not part of the save writer's sandbox
+    /// subset).
+    pub event_targets: std::collections::BTreeMap<String, String>,
     /// `set_temp_variable`/`add_to_temp_variable` — event-local
     /// temporaries (engine prefix `temp_var:`).
     pub temp_variables: std::collections::BTreeMap<String, f64>,
@@ -1680,6 +1686,14 @@ fn exec_member(
                 st.country_flags.insert(s);
             }
         }
+        // Named event targets (the scope-link store). The target is the
+        // current scope's country; `event_target:NAME = {…}` resolves it.
+        "save_event_target_as" | "save_global_event_target_as" => {
+            if let Some(name) = as_text(&m.val) {
+                st.event_targets
+                    .insert(name.to_ascii_lowercase(), st.tag.clone());
+            }
+        }
         "give_guarantee" => {
             if let Some(tag) = as_text(&m.val) {
                 st.guarantees.insert(tag);
@@ -2803,6 +2817,10 @@ pub(crate) fn eval_one_ro(
             let want = m.text()?;
             Some(st.overlord.as_deref().map_or(false, |o| o.eq_ignore_ascii_case(&want)))
         }
+        "has_event_target" => {
+            let want = m.text()?;
+            Some(st.event_targets.contains_key(&want.to_ascii_lowercase()))
+        }
         "has_defensive_war" => {
             let yes = m.boolean().unwrap_or(true);
             Some(!st.defensive_wars.is_empty() == yes)
@@ -3430,6 +3448,32 @@ pub(crate) fn eval_one_ro(
             // is_in_faction_with/has_country_flag/original_tag/
             // has_tech/controls_state — the state-local family.
             if m.is_container() {
+                // EVENT-TARGET scope link (`event_target:NAME = {…}`):
+                // resolve through the saved-target store to a country.
+                let target_name = key
+                    .strip_prefix("event_target:")
+                    .or_else(|| key.strip_prefix("EVENT_TARGET:"))
+                    .unwrap_or(key)
+                    .to_ascii_lowercase();
+                if let Some(target) = st.event_targets.get(&target_name) {
+                    let target_u = target.to_ascii_uppercase();
+                    let mut result = true;
+                    if target_u == st.tag.to_ascii_uppercase() {
+                        for im in m.kids() {
+                            result &= eval_one_ro(st, doc, im, cfg)?;
+                        }
+                        return Some(result);
+                    }
+                    if let Some(peers) = &cfg.peers {
+                        if let Some(peer) = peers.get(&target_u) {
+                            for im in m.kids() {
+                                result &= eval_one_ro(peer, doc, im, cfg)?;
+                            }
+                            return Some(result);
+                        }
+                    }
+                    return None;
+                }
                 if let Some(peers) = &cfg.peers {
                     // tag keys arrive in ANY case (script convention is
                     // lowercase `sov = {…}`; the peers map is uppercase)
@@ -3624,7 +3668,6 @@ pub fn exec_effects_with_filter(
                     Some("else") if matches!(s.val, Val::Container(_)) => {
                         if !matched {
                             chosen = Some(s.idx);
-                            matched = true;
                         }
                         j += 1;
                         break;
@@ -3652,18 +3695,10 @@ pub fn exec_effects_with_filter(
     }
 }
 
-/// The `limit = {…}` member of a container (no limit = the root).
-fn limit_of(doc: &Doc, idx: u32) -> u32 {
-    for f in doc.members(idx) {
-        if f.key.as_deref().map_or(false, |k| k.eq_ignore_ascii_case("limit")) {
-            return f.idx;
-        }
-    }
-    idx
-}
-
 /// Execute ONE member of an effect block by arena index (the event
-/// option filter keeps control keys out of the executor).
+/// option filter keeps control keys out of the executor). Kept as a
+/// public entry point for out-of-crate callers.
+#[allow(dead_code)]
 pub fn exec_effects_member(st: &mut CountryState, doc: &Doc, idx: u32, cfg: &ExecConfig) {
     if let Some(m) = member_at(doc, idx) {
         exec_member(st, doc, &m, cfg);

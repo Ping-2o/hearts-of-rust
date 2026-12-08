@@ -29,6 +29,10 @@ pub const MAX_CIV_FACTORIES_PER_TRADE: u32 = 15;
 /// Production output penalty per missing unit of a required resource (`-5%`).
 pub const PRODUCTION_RESOURCE_LACK_PENALTY: f32 = -0.05;
 
+/// Per-infrastructure-level resource extraction bonus
+/// (`NCountry.INFRASTRUCTURE_RESOURCE_BONUS`, `00_defines.lua:761`).
+pub const INFRASTRUCTURE_RESOURCE_BONUS: f32 = 0.15;
+
 /// Maximum aggregate resource-shortage production penalty (`-95%`).
 pub const MAX_RESOURCE_DEFICIT_PENALTY: f32 = -0.95;
 
@@ -389,6 +393,72 @@ impl TradeState {
         before - self.deals.len()
     }
 
+    /// Whether `importer` may trade with `exporter` at all: a country
+    /// cannot trade with itself or with a country it is at war with
+    /// (`has_war_with`, mirrored across both sides).
+    pub fn can_trade_with(world: &World, importer: &str, exporter: &str) -> bool {
+        if importer.eq_ignore_ascii_case(exporter) {
+            return false;
+        }
+        let at_war = |a: &str, b: &str| -> bool {
+            world
+                .countries
+                .get(&a.to_ascii_uppercase())
+                .and_then(|c| c.state.as_ref())
+                .map_or(false, |s| s.wars_with.contains(&b.to_ascii_uppercase()))
+        };
+        !(at_war(importer, exporter) || at_war(exporter, importer))
+    }
+
+    /// Maximum civilian factories `exporter` can serve for `resource`:
+    /// remaining exportable units / [`RESOURCES_PER_CIV_FACTORY`],
+    /// capped at [`MAX_CIV_FACTORIES_PER_TRADE`].
+    pub fn max_import_factories(
+        &self,
+        world: &World,
+        exporter: &str,
+        resource: ResourceKind,
+        state_controllers: &HashMap<u32, String>,
+    ) -> u32 {
+        let avail = self.available_for_export(world, exporter, state_controllers)[resource.index()]
+            .max(0.0);
+        ((avail / RESOURCES_PER_CIV_FACTORY as f32).floor() as u32)
+            .min(MAX_CIV_FACTORIES_PER_TRADE)
+    }
+
+    /// Create/update a deal while enforcing the exporter's remaining
+    /// supply and the war/self eligibility rule. Returns the number of
+    /// factories actually contracted (`0` = deal removed / not allowed).
+    pub fn set_trade_deal_capped(
+        &mut self,
+        world: &World,
+        importer: &str,
+        exporter: &str,
+        resource: ResourceKind,
+        factories: u32,
+        state_controllers: &HashMap<u32, String>,
+    ) -> u32 {
+        if !Self::can_trade_with(world, importer, exporter) || factories == 0 {
+            self.set_trade_deal(importer, exporter, resource, 0);
+            return 0;
+        }
+        // updating an existing deal releases its current units first
+        let existing = self
+            .deals
+            .iter()
+            .find(|d| {
+                d.importer == importer && d.exporter == exporter && d.resource == resource
+            })
+            .map(|d| d.units)
+            .unwrap_or(0);
+        let avail = self.available_for_export(world, exporter, state_controllers)[resource.index()]
+            + existing as f32;
+        let by_supply = (avail.max(0.0) / RESOURCES_PER_CIV_FACTORY as f32).floor() as u32;
+        let civ = factories.min(MAX_CIV_FACTORIES_PER_TRADE).min(by_supply);
+        self.set_trade_deal(importer, exporter, resource, civ);
+        civ
+    }
+
     /// Total resources extracted across all states currently controlled by `tag`.
     pub fn country_produced(
         &self,
@@ -408,8 +478,17 @@ impl TradeState {
                         .and_then(|s| s.owner.as_deref())
                 });
             if controller == Some(tag) {
+                // infrastructure multiplies extraction
+                // (`NCountry.INFRASTRUCTURE_RESOURCE_BONUS`, 0.15/level).
+                let infra = world
+                    .states
+                    .get(&(sid as i64))
+                    .and_then(|s| s.buildings.get("infrastructure").copied())
+                    .unwrap_or(0)
+                    .max(0) as f32;
+                let mult = 1.0 + INFRASTRUCTURE_RESOURCE_BONUS * infra;
                 for r in ResourceKind::ALL {
-                    produced[r.index()] += sr.amounts[r.index()];
+                    produced[r.index()] += sr.amounts[r.index()] * mult;
                 }
             }
         }
@@ -779,6 +858,65 @@ mod tests {
             (a == "GER" && b == "SWE") || (a == "SWE" && b == "GER")
         });
         assert_eq!(cancelled, 2);
+        assert!(trade.deals.is_empty());
+    }
+
+    #[test]
+    fn infrastructure_bonus_export_cap_and_war_eligibility() {
+        let (mut world, mut trade) = sample_world();
+        let controllers = HashMap::new();
+
+        // SWE extracts 80 steel + 20 tungsten from state 666.
+        // INFRASTRUCTURE_RESOURCE_BONUS = 0.15/level: 2 levels → ×1.30.
+        world
+            .states
+            .get_mut(&666)
+            .unwrap()
+            .buildings
+            .insert("infrastructure".into(), 2);
+        let swe = trade.country_produced(&world, "SWE", &controllers);
+        assert!((swe[ResourceKind::Steel.index()] - 104.0).abs() < 1e-4, "80 × 1.30");
+
+        // free_trade exports 80% → 83.2 steel available → 10 civ factories.
+        assert_eq!(
+            trade.max_import_factories(&world, "SWE", ResourceKind::Steel, &controllers),
+            10
+        );
+        assert_eq!(
+            trade.set_trade_deal_capped(
+                &world,
+                "GER",
+                "SWE",
+                ResourceKind::Steel,
+                99,
+                &controllers
+            ),
+            10
+        );
+        assert_eq!(trade.deals[0].units, 80);
+
+        // War makes the partners ineligible; the deal is removed.
+        world
+            .countries
+            .get_mut("SWE")
+            .unwrap()
+            .state
+            .as_mut()
+            .unwrap()
+            .wars_with
+            .insert("GER".into());
+        assert!(!TradeState::can_trade_with(&world, "GER", "SWE"));
+        assert_eq!(
+            trade.set_trade_deal_capped(
+                &world,
+                "GER",
+                "SWE",
+                ResourceKind::Steel,
+                2,
+                &controllers
+            ),
+            0
+        );
         assert!(trade.deals.is_empty());
     }
 

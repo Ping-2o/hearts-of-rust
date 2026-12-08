@@ -28,6 +28,21 @@ pub const BASE_COMBAT_WIDTH: f32 = 80.0;
 /// Additional combat width per extra distinct attacking province (`from_province`).
 pub const ADDITIONAL_COMBAT_WIDTH: f32 = 40.0;
 
+/// Terrain combat width from shipped `common/terrain/00_terrain.txt`
+/// (`categories.<terrain>.combat_width`): plains/desert/urban 80,
+/// forest/jungle 60, hills 70, mountain/marsh 50. Unknown terrain
+/// falls back to [`BASE_COMBAT_WIDTH`].
+pub fn terrain_combat_width(terrain: &str) -> f32 {
+    match terrain.to_ascii_lowercase().as_str() {
+        "forest" | "jungle" => 60.0,
+        "hills" => 70.0,
+        "mountain" | "mountains" | "marsh" => 50.0,
+        "urban" => 80.0,
+        "plains" | "desert" => BASE_COMBAT_WIDTH,
+        _ => BASE_COMBAT_WIDTH,
+    }
+}
+
 /// `NDefines::NMilitary::REINFORCE_CHANCE = 0.02` (`00_defines.lua:987`,
 /// `data_10342ced8`): base hourly probability a reserve division enters
 /// available frontline width.
@@ -255,10 +270,10 @@ fn to_fp(v: f32) -> i64 {
     (v.min(1.0e9) * SCALE as f32).round() as i64
 }
 
-fn compute_combat_width(attackers: &[Combatant]) -> f32 {
+fn compute_combat_width(attackers: &[Combatant], terrain: &str) -> f32 {
     let dirs: BTreeSet<u32> = attackers.iter().map(|c| c.from_province).collect();
     let extra = dirs.len().saturating_sub(1) as f32;
-    BASE_COMBAT_WIDTH + ADDITIONAL_COMBAT_WIDTH * extra
+    terrain_combat_width(terrain) + ADDITIONAL_COMBAT_WIDTH * extra
 }
 
 fn used_frontline_width(side: &[Combatant]) -> f32 {
@@ -400,6 +415,8 @@ fn damage_pass_side(
     shooters_are_attackers: bool,
     terrain_att_mod: f32,
     target_defense_mod: f32,
+    attack_air_mod: f32,
+    target_defense_air_mod: f32,
     tactic_mod_fp: i64,
     defs: &CombatDefines,
     rng: &mut CombatRng,
@@ -433,7 +450,9 @@ fn damage_pass_side(
             } else {
                 t.stats.breakthrough
             };
-            (base * (1.0 + target_defense_mod).max(0.0) * t.strength_ratio()).max(0.0)
+            let def_mod = (1.0 + target_defense_mod).max(0.0);
+            let air_mod = (1.0 + target_defense_air_mod).max(0.05);
+            (base * def_mod * air_mod * t.strength_ratio()).max(0.0)
         })
         .collect();
 
@@ -442,7 +461,7 @@ fn damage_pass_side(
         (1.0 + terrain_att_mod).max(0.05)
     } else {
         1.0
-    };
+    } * (1.0 + attack_air_mod).max(0.05);
     let hit_defended = 1.0 - BASE_CHANCE_TO_AVOID_HIT;
     let hit_undefended = 1.0 - CHANCE_TO_AVOID_HIT_AT_NO_DEF;
 
@@ -605,7 +624,7 @@ impl LandCombatManager {
                     battle.defenders.push(d);
                 }
             }
-            battle.combat_width = compute_combat_width(&battle.attackers);
+            battle.combat_width = compute_combat_width(&battle.attackers, &battle.terrain);
             fill_frontline_initial(&mut battle.attackers, battle.combat_width);
             fill_frontline_initial(&mut battle.defenders, battle.combat_width);
             battle.progress = compute_progress(&battle.attackers, &battle.defenders);
@@ -630,7 +649,7 @@ impl LandCombatManager {
             })
             .collect();
 
-        let combat_width = compute_combat_width(&attackers);
+        let combat_width = compute_combat_width(&attackers, terrain);
         fill_frontline_initial(&mut attackers, combat_width);
         fill_frontline_initial(&mut defs, combat_width);
         let progress = compute_progress(&attackers, &defs);
@@ -688,6 +707,25 @@ impl LandCombatManager {
     /// Advance every active land battle by one combat hour with an additional
     /// radio/initiative reinforcement bonus added to `REINFORCE_CHANCE`.
     pub fn tick_hour_with_reinforce_bonus(&mut self, radio_bonus: f32) -> Vec<BattleHourOutcome> {
+        self.tick_hour_with_air(radio_bonus, 0.0, 0.0)
+    }
+
+    /// Advance every active land battle by one combat hour with air support.
+    ///
+    /// * `radio_bonus` — added to `REINFORCE_CHANCE`.
+    /// * `attacker_cas_bonus` — close-air-support attack bonus for the
+    ///   attacker (≥ 0, e.g. `NMilitary::AIR_SUPPORT_BASE` scaled by the
+    ///   CAS mission strength computed in `cw-world::air`).
+    /// * `attacker_air_superiority` — attacker air superiority in
+    ///   `-1.0..=1.0` (positive = attacker holds the air). The side facing
+    ///   enemy superiority has its defense reduced by
+    ///   `ENEMY_AIR_SUPERIORITY_IMPACT` (`-0.35`) scaled by that margin.
+    pub fn tick_hour_with_air(
+        &mut self,
+        radio_bonus: f32,
+        attacker_cas_bonus: f32,
+        attacker_air_superiority: f32,
+    ) -> Vec<BattleHourOutcome> {
         let defs = CombatDefines::default();
         let (att_tactics, def_tactics) = match &self.tactics {
             Some(cat) => (cat.db_for(true), cat.db_for(false)),
@@ -695,6 +733,11 @@ impl LandCombatManager {
         };
         let reinforce_chance = (REINFORCE_CHANCE + radio_bonus).clamp(0.0, 1.0);
         let seed = self.rng_seed;
+        let superiority = attacker_air_superiority.clamp(-1.0, 1.0);
+        let impact = defs.enemy_air_superiority_impact as f32 / SCALE as f32;
+        let defender_air_penalty = if superiority > 0.0 { impact * superiority } else { 0.0 };
+        let attacker_air_penalty = if superiority < 0.0 { impact * -superiority } else { 0.0 };
+        let attacker_cas_bonus = attacker_cas_bonus.max(0.0);
 
         let mut outcomes = Vec::with_capacity(self.battles.len());
         let mut finished_ids = BTreeSet::new();
@@ -710,7 +753,7 @@ impl LandCombatManager {
                 battle.defender_tactic = select_tactic(&def_tactics, prev_att, &mut rng);
             }
 
-            battle.combat_width = compute_combat_width(&battle.attackers);
+            battle.combat_width = compute_combat_width(&battle.attackers, &battle.terrain);
             let terrain_att_mod = terrain_attack_modifier(&battle.terrain)
                 + battle.river_penalty
                 + battle.fort_penalty;
@@ -739,6 +782,8 @@ impl LandCombatManager {
                 true,
                 terrain_att_mod,
                 battle.entrenchment_bonus,
+                attacker_cas_bonus,
+                defender_air_penalty,
                 att_tac_fp,
                 &defs,
                 &mut rng,
@@ -749,6 +794,8 @@ impl LandCombatManager {
                 false,
                 0.0,
                 0.0,
+                0.0,
+                attacker_air_penalty,
                 def_tac_fp,
                 &defs,
                 &mut rng,
@@ -778,35 +825,40 @@ impl LandCombatManager {
                 &mut outcome.overrun_divs,
             );
 
-            battle.combat_width = compute_combat_width(&battle.attackers);
+            battle.combat_width = compute_combat_width(&battle.attackers, &battle.terrain);
 
-            let att_front = frontline_count(&battle.attackers);
-            let def_front = frontline_count(&battle.defenders);
+            // Reinforce BEFORE deciding the battle is over: a side whose
+            // frontline has just retreated but which still holds reserve
+            // divisions is not defeated (the engine feeds reserves into the
+            // vacated width; only an empty side ends the battle).
+            roll_reinforcements(
+                &mut battle.attackers,
+                battle.combat_width,
+                reinforce_chance,
+                &mut rng,
+            );
+            roll_reinforcements(
+                &mut battle.defenders,
+                battle.combat_width,
+                reinforce_chance,
+                &mut rng,
+            );
 
-            if def_front == 0 && att_front > 0 {
+            let att_alive = !battle.attackers.is_empty();
+            let def_alive = !battle.defenders.is_empty();
+
+            if def_alive && att_alive {
+                battle.progress = compute_progress(&battle.attackers, &battle.defenders);
+            } else if !def_alive && att_alive {
                 outcome.finished = true;
                 outcome.attacker_won = Some(true);
                 battle.progress = 1.0;
                 finished_ids.insert(battle.id);
-            } else if att_front == 0 {
+            } else {
                 outcome.finished = true;
                 outcome.attacker_won = Some(false);
                 battle.progress = 0.0;
                 finished_ids.insert(battle.id);
-            } else {
-                roll_reinforcements(
-                    &mut battle.attackers,
-                    battle.combat_width,
-                    reinforce_chance,
-                    &mut rng,
-                );
-                roll_reinforcements(
-                    &mut battle.defenders,
-                    battle.combat_width,
-                    reinforce_chance,
-                    &mut rng,
-                );
-                battle.progress = compute_progress(&battle.attackers, &battle.defenders);
             }
 
             outcomes.push(outcome);
@@ -1109,6 +1161,120 @@ mod tests {
         assert!((b.fort_penalty + 0.30).abs() < 1e-6);
         assert!((b.entrenchment_bonus - 0.08).abs() < 1e-6);
         assert!(!mgr.set_battle_environment(999, None, 0, 0));
+    }
+
+    #[test]
+    fn terrain_combat_width_matches_shipped_terrain_data() {
+        // common/terrain/00_terrain.txt categories.*.combat_width
+        assert_eq!(terrain_combat_width("plains"), 80.0);
+        assert_eq!(terrain_combat_width("urban"), 80.0);
+        assert_eq!(terrain_combat_width("forest"), 60.0);
+        assert_eq!(terrain_combat_width("jungle"), 60.0);
+        assert_eq!(terrain_combat_width("hills"), 70.0);
+        assert_eq!(terrain_combat_width("mountain"), 50.0);
+        assert_eq!(terrain_combat_width("marsh"), 50.0);
+        assert_eq!(terrain_combat_width("unknown"), BASE_COMBAT_WIDTH);
+
+        let mut mgr = LandCombatManager::new(11);
+        let s = inf_stats();
+        mgr.start_or_join_battle(
+            10,
+            "forest",
+            Combatant::from_stats(1, "GER", "A", s.clone(), 1),
+            vec![Combatant::from_stats(2, "POL", "D", s, 2)],
+        );
+        assert!((mgr.battles[0].combat_width - 60.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reserve_defender_keeps_battle_alive_after_frontline_retreats() {
+        let mut mgr = LandCombatManager::new(0x5EED_0001);
+        let mut weak = inf_stats();
+        weak.max_org = 10.0;
+        let mut strong = inf_stats();
+        strong.max_org = 200.0;
+        let mut front = Combatant::from_stats(200, "FRA", "Front", weak, 99);
+        front.org = 0.01;
+        let mut reserve = Combatant::from_stats(201, "FRA", "Reserve", strong, 99);
+        reserve.org = 200.0;
+        let defs = vec![front, reserve];
+        let mut att = Combatant::from_stats(1, "GER", "Att", inf_stats(), 10);
+        att.org = 200.0;
+        att.max_org = 200.0;
+        mgr.start_or_join_battle(99, "plains", att, defs);
+
+        let mut retreated = false;
+        let mut reserve_reached_front = false;
+        for _ in 0..800 {
+            if mgr.battles.is_empty() {
+                break;
+            }
+            let outs = mgr.tick_hour();
+            let o = &outs[0];
+            if o.retreated_divs.contains(&200) {
+                retreated = true;
+                assert!(
+                    !o.finished,
+                    "a reserve defender must keep the battle alive after a frontline retreat"
+                );
+            }
+            if let Some(b) = mgr.battles.first() {
+                if b.defenders.iter().any(|c| c.div_id == 201 && c.in_frontline) {
+                    reserve_reached_front = true;
+                    break;
+                }
+            }
+        }
+        assert!(retreated, "weak frontline defender must retreat");
+        assert!(reserve_reached_front, "reserve defender must reinforce the vacated slot");
+    }
+
+    #[test]
+    fn air_superiority_and_cas_shift_land_combat_damage() {
+        let mk = || {
+            let mut mgr = LandCombatManager::new(0xA1B2_C3D4);
+            let s = inf_stats();
+            mgr.start_or_join_battle(
+                10,
+                "plains",
+                Combatant::from_stats(1, "GER", "A", s.clone(), 1),
+                vec![Combatant::from_stats(2, "POL", "D", s, 2)],
+            );
+            mgr
+        };
+
+        let mut favourable = mk();
+        let out_fav = favourable.tick_hour_with_air(0.0, 0.0, 1.0);
+        let mut unfavourable = mk();
+        let out_unfav = unfavourable.tick_hour_with_air(0.0, 0.0, -1.0);
+        let mut no_air = mk();
+        let out_none = no_air.tick_hour_with_air(0.0, 0.0, 0.0);
+
+        // With attacker air superiority the defender's defense is reduced,
+        // so the attacker inflicts more casualties; with enemy superiority the
+        // attacker's own defense is reduced and it suffers more.
+        assert!(
+            out_fav[0].manpower_lost_def >= out_none[0].manpower_lost_def,
+            "friendly air superiority must not reduce attacker damage"
+        );
+        assert!(
+            out_unfav[0].manpower_lost_att >= out_none[0].manpower_lost_att,
+            "enemy air superiority must not reduce damage against the attacker"
+        );
+        assert!(
+            out_unfav[0].manpower_lost_att > out_fav[0].manpower_lost_att,
+            "attacker casualties must be higher under enemy air superiority"
+        );
+
+        // CAS attack bonus increases the damage the attacker lands.
+        let mut cas = mk();
+        let out_cas = cas.tick_hour_with_air(0.0, 0.25, 0.0);
+        assert!(
+            out_cas[0].manpower_lost_def > out_none[0].manpower_lost_def,
+            "CAS bonus must increase defender casualties: {} vs {}",
+            out_cas[0].manpower_lost_def,
+            out_none[0].manpower_lost_def
+        );
     }
 }
 
