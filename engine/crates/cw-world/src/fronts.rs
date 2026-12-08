@@ -61,14 +61,14 @@ pub const LEADER_SUPPLY_REDUCTION_PER_SKILL: f32 = 0.025;
 
 /// Distinct HOI4-inspired army emblem colors cycled deterministically on creation.
 const ARMY_PALETTE: [[u8; 3]; 8] = [
-    [66, 133, 244],  // Steel Blue
-    [219, 68, 55],   // Crimson
-    [15, 157, 88],   // Field Green
-    [244, 180, 0],   // Ochre Gold
-    [171, 71, 188],  // Royal Purple
-    [0, 172, 193],   // Teal
-    [255, 112, 67],  // Amber Orange
-    [121, 85, 72],   // Khaki Brown
+    [66, 133, 244], // Steel Blue
+    [219, 68, 55],  // Crimson
+    [15, 157, 88],  // Field Green
+    [244, 180, 0],  // Ochre Gold
+    [171, 71, 188], // Royal Purple
+    [0, 172, 193],  // Teal
+    [255, 112, 67], // Amber Orange
+    [121, 85, 72],  // Khaki Brown
 ];
 
 /// Battleplan execution aggressiveness posture.
@@ -120,6 +120,73 @@ impl BattleplanMode {
         }
     }
 }
+
+/// Battleplan order tool drawn on a frontline (`battleplantools_window` buttons).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OrderTool {
+    /// Standard offensive line across the whole front (`btn_order_draw_offence`).
+    #[default]
+    OffensiveLine,
+    /// Concentrated spearhead toward the strongest/nearest objective (`btn_order_draw_blitz`).
+    Spearhead,
+    /// Fallback line behind the front (`btn_order_draw_fallback`).
+    FallbackLine,
+    /// Garrison / area-defense coverage of owned tiles (`btn_area_defense`).
+    GarrisonArea,
+}
+
+impl OrderTool {
+    /// All tools in toolbar order.
+    pub fn all() -> [OrderTool; 4] {
+        [
+            OrderTool::OffensiveLine,
+            OrderTool::Spearhead,
+            OrderTool::FallbackLine,
+            OrderTool::GarrisonArea,
+        ]
+    }
+
+    /// Short human-readable label.
+    pub fn label(self) -> &'static str {
+        match self {
+            OrderTool::OffensiveLine => "Offensive Line",
+            OrderTool::Spearhead => "Spearhead",
+            OrderTool::FallbackLine => "Fallback Line",
+            OrderTool::GarrisonArea => "Garrison Area",
+        }
+    }
+
+    /// Stable lowercase key used in `.gui` click IDs.
+    pub fn key(self) -> &'static str {
+        match self {
+            OrderTool::OffensiveLine => "offence",
+            OrderTool::Spearhead => "blitz",
+            OrderTool::FallbackLine => "fallback",
+            OrderTool::GarrisonArea => "garrison",
+        }
+    }
+
+    /// Parse the lowercase key emitted by [`OrderTool::key`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "offence" | "offense" => Some(OrderTool::OffensiveLine),
+            "blitz" | "spearhead" => Some(OrderTool::Spearhead),
+            "fallback" => Some(OrderTool::FallbackLine),
+            "garrison" | "area_defense" => Some(OrderTool::GarrisonArea),
+            _ => None,
+        }
+    }
+
+    /// Cycle to the next tool in toolbar order.
+    pub fn next(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|t| *t == self).unwrap_or(0);
+        all[(idx + 1) % all.len()]
+    }
+}
+
+/// Standard cap for special-forces battalions (`special_forces_cap` header field).
+pub const SPECIAL_FORCES_BATTALION_CAP: u32 = 24;
 
 /// Military leader stats extracted from `world.characters` (`corps_commander` / `field_marshal`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -175,6 +242,8 @@ pub struct Frontline {
     pub offensive_targets: Vec<u32>,
     pub executing: bool,
     pub mode: BattleplanMode,
+    /// Currently selected battleplan order tool.
+    pub order_tool: OrderTool,
 }
 
 /// One field army (up to [`CORPS_COMMANDER_DIVISIONS_CAP`] divisions) with optional general and frontline.
@@ -188,6 +257,8 @@ pub struct Army {
     pub divisions: Vec<u32>,
     pub frontline: Option<Frontline>,
     pub division_planning: HashMap<u32, f32>,
+    /// Reinforcement priority (`0` low, `1` medium, `2` high).
+    pub reinforce_priority: u8,
 }
 
 /// Manages all countries' armies, generals, frontlines, planning bonuses, and battleplan execution.
@@ -222,7 +293,10 @@ impl FrontManager {
 
         let mut divs_by_owner: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         for div in &units.divisions {
-            divs_by_owner.entry(div.owner.clone()).or_default().push(div.id);
+            divs_by_owner
+                .entry(div.owner.clone())
+                .or_default()
+                .push(div.id);
         }
 
         for (tag, mut div_ids) in divs_by_owner {
@@ -270,6 +344,7 @@ impl FrontManager {
             divisions: unique_divs,
             frontline: None,
             division_planning: HashMap::new(),
+            reinforce_priority: 1,
         });
         id
     }
@@ -331,6 +406,7 @@ impl FrontManager {
             offensive_targets: Vec::new(),
             executing: false,
             mode: BattleplanMode::Balanced,
+            order_tool: OrderTool::OffensiveLine,
         });
         Ok(count)
     }
@@ -364,6 +440,245 @@ impl FrontManager {
                 front.mode = mode;
             }
         }
+    }
+
+    /// Select a battleplan order tool and derive its offensive targets through
+    /// [`FrontManager::set_offensive_line`].
+    ///
+    /// * `OffensiveLine` targets every enemy border province (full push).
+    /// * `Spearhead` targets the enemy border province nearest to any existing
+    ///   objective (or the first enemy border province).
+    /// * `FallbackLine` clears offensive targets and halts execution.
+    /// * `GarrisonArea` targets the army's own frontline provinces (hold in place).
+    ///
+    /// Returns the number of target provinces applied (`0` if the army has no frontline).
+    pub fn set_order_tool(&mut self, army_id: ArmyId, tool: OrderTool) -> usize {
+        let Some(army) = self.armies.iter_mut().find(|a| a.id == army_id) else {
+            return 0;
+        };
+        let Some(front) = &mut army.frontline else {
+            return 0;
+        };
+        front.order_tool = tool;
+        let targets: Vec<u32> = match tool {
+            OrderTool::OffensiveLine => front.enemy_border_provinces.clone(),
+            OrderTool::Spearhead => {
+                let anchor: HashSet<u32> = front.offensive_targets.iter().copied().collect();
+                let mut best: Option<(u32, u32)> = None;
+                for &ep in &front.enemy_border_provinces {
+                    let score = if anchor.is_empty() {
+                        ep
+                    } else {
+                        anchor
+                            .iter()
+                            .map(|&a| a.abs_diff(ep))
+                            .min()
+                            .unwrap_or(u32::MAX)
+                    };
+                    if best.is_none_or(|(s, _)| score < s) {
+                        best = Some((score, ep));
+                    }
+                }
+                best.map(|(_, ep)| vec![ep]).unwrap_or_default()
+            }
+            OrderTool::FallbackLine => {
+                front.executing = false;
+                Vec::new()
+            }
+            OrderTool::GarrisonArea => front.friendly_provinces.clone(),
+        };
+        let n = targets.len();
+        self.set_offensive_line(army_id, targets);
+        n
+    }
+
+    /// Set reinforcement priority (`0` low, `1` medium, `2` high) for `army_id`.
+    pub fn set_reinforce_priority(&mut self, army_id: ArmyId, priority: u8) -> bool {
+        if let Some(army) = self.armies.iter_mut().find(|a| a.id == army_id) {
+            army.reinforce_priority = priority.min(2);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Mark `div_id` as first in line for reinforcements inside `army_id`.
+    pub fn prioritize_division(&mut self, army_id: ArmyId, div_id: u32) -> bool {
+        let Some(army) = self.armies.iter_mut().find(|a| a.id == army_id) else {
+            return false;
+        };
+        let Some(pos) = army.divisions.iter().position(|&d| d == div_id) else {
+            return false;
+        };
+        let id = army.divisions.remove(pos);
+        army.divisions.insert(0, id);
+        true
+    }
+
+    /// Rename `army_id`, trimming whitespace and ignoring empty names.
+    pub fn rename_army(&mut self, army_id: ArmyId, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(army) = self.armies.iter_mut().find(|a| a.id == army_id) {
+            army.name = trimmed.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Move `div_id` from army `from` to army `to` (no-op if already in `to`).
+    pub fn transfer_division(&mut self, div_id: u32, from: ArmyId, to: ArmyId) -> bool {
+        if from == to {
+            return false;
+        }
+        let to_exists = self.armies.iter().any(|a| a.id == to);
+        let Some(src) = self.armies.iter_mut().find(|a| a.id == from) else {
+            return false;
+        };
+        if !to_exists {
+            return false;
+        }
+        let Some(pos) = src.divisions.iter().position(|&d| d == div_id) else {
+            return false;
+        };
+        src.divisions.remove(pos);
+        let plan = src.division_planning.remove(&div_id).unwrap_or(0.0);
+        if let Some(dst) = self.armies.iter_mut().find(|a| a.id == to) {
+            if !dst.divisions.contains(&div_id) {
+                dst.divisions.push(div_id);
+                dst.division_planning.insert(div_id, plan);
+            }
+        }
+        true
+    }
+
+    /// Remove `div_id` from `army_id` (does not delete the division from the world).
+    pub fn remove_division(&mut self, army_id: ArmyId, div_id: u32) -> bool {
+        if let Some(army) = self.armies.iter_mut().find(|a| a.id == army_id) {
+            let before = army.divisions.len();
+            army.divisions.retain(|&d| d != div_id);
+            army.division_planning.remove(&div_id);
+            army.divisions.len() != before
+        } else {
+            false
+        }
+    }
+
+    /// Split `army_id`, moving all divisions after the first `keep` into a new
+    /// army of the same owner (named `<name> (B)`), which is returned.
+    pub fn split_army(&mut self, army_id: ArmyId, keep: usize) -> Option<ArmyId> {
+        let (owner, name, tail) = {
+            let army = self.armies.iter_mut().find(|a| a.id == army_id)?;
+            if army.divisions.len() <= keep.max(1) {
+                return None;
+            }
+            let keep_n = keep.max(1).min(army.divisions.len() - 1);
+            let tail: Vec<u32> = army.divisions.split_off(keep_n);
+            for d in &tail {
+                army.division_planning.remove(d);
+            }
+            (army.owner.clone(), format!("{} (B)", army.name), tail)
+        };
+        Some(self.create_army(&owner, name, tail))
+    }
+
+    /// Merge army `from` into army `into`, deleting `from`.
+    pub fn merge_armies(&mut self, from: ArmyId, into: ArmyId) -> bool {
+        if from == into {
+            return false;
+        }
+        let Some(src_idx) = self.armies.iter().position(|a| a.id == from) else {
+            return false;
+        };
+        if !self.armies.iter().any(|a| a.id == into) {
+            return false;
+        }
+        let src = self.armies.remove(src_idx);
+        if let Some(dst) = self.armies.iter_mut().find(|a| a.id == into) {
+            for d in src.divisions {
+                if !dst.divisions.contains(&d) {
+                    dst.divisions.push(d);
+                }
+                if let Some(p) = src.division_planning.get(&d) {
+                    dst.division_planning.insert(d, *p);
+                }
+            }
+        }
+        true
+    }
+
+    /// Disband army `army_id` entirely (divisions stay in the world, unassigned).
+    pub fn disband_army(&mut self, army_id: ArmyId) -> bool {
+        let before = self.armies.len();
+        self.armies.retain(|a| a.id != army_id);
+        self.armies.len() != before
+    }
+
+    /// All land commanders for `tag` from `world.characters`, ranked by skill.
+    pub fn generals_for_country(world: &World, tag: &str) -> Vec<GeneralStats> {
+        extract_country_generals(world, tag)
+    }
+
+    /// Assign the general identified by `character_id` (if available for `owner`).
+    pub fn assign_general_by_id(
+        &mut self,
+        world: &World,
+        army_id: ArmyId,
+        character_id: &str,
+    ) -> bool {
+        let Some(owner) = self
+            .armies
+            .iter()
+            .find(|a| a.id == army_id)
+            .map(|a| a.owner.clone())
+        else {
+            return false;
+        };
+        let Some(general) = extract_country_generals(world, &owner)
+            .into_iter()
+            .find(|g| g.character_id == character_id)
+        else {
+            return false;
+        };
+        self.assign_general(army_id, general);
+        true
+    }
+
+    /// Assign the next unassigned general for the army's owner (cycles through
+    /// `world.characters`), returning the assigned character id.
+    pub fn assign_next_general(&mut self, world: &World, army_id: ArmyId) -> Option<String> {
+        let owner = self.armies.iter().find(|a| a.id == army_id)?.owner.clone();
+        let candidates = extract_country_generals(world, &owner);
+        if candidates.is_empty() {
+            return None;
+        }
+        let current = self
+            .armies
+            .iter()
+            .find(|a| a.id == army_id)
+            .and_then(|a| a.general.as_ref())
+            .map(|g| g.character_id.clone());
+        let used: HashSet<String> = self
+            .armies
+            .iter()
+            .filter(|a| a.id != army_id)
+            .filter_map(|a| a.general.as_ref().map(|g| g.character_id.clone()))
+            .collect();
+        let cur_idx = current
+            .as_ref()
+            .and_then(|c| candidates.iter().position(|g| &g.character_id == c))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let chosen = (0..candidates.len())
+            .map(|off| &candidates[(cur_idx + off) % candidates.len()])
+            .find(|g| !used.contains(&g.character_id))
+            .unwrap_or(&candidates[cur_idx % candidates.len()]);
+        let id = chosen.character_id.clone();
+        self.assign_general(army_id, chosen.clone());
+        Some(id)
     }
 
     /// Raw planning bonus stored for `div_id`, clamped to `0.0..=MAX_PLANNING`.
@@ -471,9 +786,9 @@ impl FrontManager {
                 );
                 front.friendly_provinces = friendly;
                 front.enemy_border_provinces = enemy;
-                front
-                    .offensive_targets
-                    .retain(|p| controllers.get(p).map(String::as_str) != Some(army.owner.as_str()));
+                front.offensive_targets.retain(|p| {
+                    controllers.get(p).map(String::as_str) != Some(army.owner.as_str())
+                });
             }
 
             // 2. Daily planning buildup / decay for every division in the army.
@@ -693,16 +1008,21 @@ fn extract_contiguous_border(
                 let prev_near = if prev_hits == 0 && !prev_front.is_empty() {
                     c.iter()
                         .filter(|&&p| {
-                            adj.neighbors_of(p)
-                                .iter()
-                                .any(|&(nb, kind)| is_passable_land(adj, nb, kind) && prev_front.contains(&nb))
+                            adj.neighbors_of(p).iter().any(|&(nb, kind)| {
+                                is_passable_land(adj, nb, kind) && prev_front.contains(&nb)
+                            })
                         })
                         .count()
                 } else {
                     0
                 };
                 let min_id = c.first().copied().unwrap_or(u32::MAX);
-                (army_hits, prev_hits + prev_near, c.len(), std::cmp::Reverse(min_id))
+                (
+                    army_hits,
+                    prev_hits + prev_near,
+                    c.len(),
+                    std::cmp::Reverse(min_id),
+                )
             };
             score(a).cmp(&score(b))
         })
@@ -1215,7 +1535,11 @@ mod tests {
 
         let fm = FrontManager::auto_organize_from_units(&world, &units);
         let ger_armies = fm.armies_of("GER");
-        assert_eq!(ger_armies.len(), 3, "50 divisions should split into 24 + 24 + 2");
+        assert_eq!(
+            ger_armies.len(),
+            3,
+            "50 divisions should split into 24 + 24 + 2"
+        );
         assert_eq!(ger_armies[0].divisions.len(), CORPS_COMMANDER_DIVISIONS_CAP);
         assert_eq!(ger_armies[1].divisions.len(), CORPS_COMMANDER_DIVISIONS_CAP);
         assert_eq!(ger_armies[2].divisions.len(), 2);
@@ -1225,7 +1549,10 @@ mod tests {
         let g2 = ger_armies[2].general.as_ref().expect("3rd army general");
         assert_eq!(g0.character_id, "GER_erwin_rommel");
         assert_eq!(g0.portrait, "GFX_portrait_GER_erwin_rommel");
-        assert_eq!((g0.attack, g0.defense, g0.planning, g0.logistics), (5, 4, 4, 3));
+        assert_eq!(
+            (g0.attack, g0.defense, g0.planning, g0.logistics),
+            (5, 4, 4, 3)
+        );
         assert_eq!(g1.character_id, "GER_heinz_guderian");
         assert_eq!(g2.character_id, "GER_gunther_von_kluge");
     }
@@ -1272,7 +1599,8 @@ mod tests {
 
         let mut fm = FrontManager::new();
         let army_id = fm.create_army("GER", "1st Army".into(), vec![1]);
-        fm.create_frontline(army_id, "POL", &adj, &controllers).unwrap();
+        fm.create_frontline(army_id, "POL", &adj, &controllers)
+            .unwrap();
 
         // Day 1: +0.02 planning.
         fm.step_frontlines_day(&adj, &controllers, &units, |_, _| false);
@@ -1326,17 +1654,24 @@ mod tests {
 
         let mut fm = FrontManager::new();
         let army_id = fm.create_army("GER", "1st Army".into(), vec![1, 2, 3]);
-        fm.create_frontline(army_id, "POL", &adj, &controllers).unwrap();
+        fm.create_frontline(army_id, "POL", &adj, &controllers)
+            .unwrap();
 
         let orders = fm.step_frontlines_day(&adj, &controllers, &units, |_, _| false);
         // Div 3 (off-front in rear tile 4) must be ordered to an empty front tile (2 or 3).
         let div3_order = orders.iter().find(|&&(d, _)| d == 3).copied();
-        assert!(div3_order.is_some(), "off-front division 3 should rebalance to frontline");
+        assert!(
+            div3_order.is_some(),
+            "off-front division 3 should rebalance to frontline"
+        );
         assert!(matches!(div3_order.unwrap().1, 2 | 3));
 
         // One of the two stacked divisions on tile 1 must rebalance to the remaining empty front tile.
         let surplus_order = orders.iter().find(|&&(d, _)| d == 1 || d == 2).copied();
-        assert!(surplus_order.is_some(), "surplus stacked division should cover empty front tile");
+        assert!(
+            surplus_order.is_some(),
+            "surplus stacked division should cover empty front tile"
+        );
         assert_ne!(surplus_order.unwrap().1, div3_order.unwrap().1);
         assert!(matches!(surplus_order.unwrap().1, 2 | 3));
     }
@@ -1356,16 +1691,23 @@ mod tests {
 
         let mut fm = FrontManager::new();
         let army_id = fm.create_army("GER", "1st Army".into(), vec![1, 2, 3]);
-        fm.create_frontline(army_id, "POL", &adj, &controllers).unwrap();
+        fm.create_frontline(army_id, "POL", &adj, &controllers)
+            .unwrap();
 
         // Not executing -> zero attack orders even at war.
         let orders_hold = fm.step_frontlines_day(&adj, &controllers, &units, |_, _| true);
-        assert!(orders_hold.is_empty(), "non-executing battleplan must not attack");
+        assert!(
+            orders_hold.is_empty(),
+            "non-executing battleplan must not attack"
+        );
 
         // Executing but NOT at war -> zero attack orders.
         fm.toggle_execute(army_id, true);
         let orders_peace = fm.step_frontlines_day(&adj, &controllers, &units, |_, _| false);
-        assert!(orders_peace.is_empty(), "executing battleplan must not attack at peace");
+        assert!(
+            orders_peace.is_empty(),
+            "executing battleplan must not attack at peace"
+        );
 
         // Reset planning to 0 so ratio is strictly 1.0.
         fm.armies[0].division_planning.clear();
@@ -1373,18 +1715,29 @@ mod tests {
         // Cautious (needs >= 1.5x): 1.02x after 1 day planning -> holds.
         fm.set_mode(army_id, BattleplanMode::Cautious);
         let orders_cautious = fm.step_frontlines_day(&adj, &controllers, &units, |_, _| true);
-        assert!(orders_cautious.is_empty(), "Cautious should hold at ~1.02x ratio");
+        assert!(
+            orders_cautious.is_empty(),
+            "Cautious should hold at ~1.02x ratio"
+        );
 
         // Balanced (needs >= 1.15x): ~1.04x -> still holds.
         fm.set_mode(army_id, BattleplanMode::Balanced);
         let orders_balanced_low = fm.step_frontlines_day(&adj, &controllers, &units, |_, _| true);
-        assert!(orders_balanced_low.is_empty(), "Balanced should hold at ~1.04x ratio");
+        assert!(
+            orders_balanced_low.is_empty(),
+            "Balanced should hold at ~1.04x ratio"
+        );
 
         // Aggressive (needs >= 0.85x): ~1.06x -> attacks!
         fm.set_mode(army_id, BattleplanMode::Aggressive);
         let orders_aggr = fm.step_frontlines_day(&adj, &controllers, &units, |_, _| true);
-        assert!(!orders_aggr.is_empty(), "Aggressive should attack at ~1.06x ratio");
-        assert!(orders_aggr.iter().all(|&(_, tgt)| [11, 12, 13].contains(&tgt)));
+        assert!(
+            !orders_aggr.is_empty(),
+            "Aggressive should attack at ~1.06x ratio"
+        );
+        assert!(orders_aggr
+            .iter()
+            .all(|&(_, tgt)| [11, 12, 13].contains(&tgt)));
 
         // Balanced with 25% planning (~1.25x >= 1.15x) -> attacks!
         fm.set_mode(army_id, BattleplanMode::Balanced);
@@ -1392,7 +1745,10 @@ mod tests {
             fm.armies[0].division_planning.insert(d, 0.25);
         }
         let orders_balanced_ok = fm.step_frontlines_day(&adj, &controllers, &units, |_, _| true);
-        assert!(!orders_balanced_ok.is_empty(), "Balanced should attack at 1.27x ratio");
+        assert!(
+            !orders_balanced_ok.is_empty(),
+            "Balanced should attack at 1.27x ratio"
+        );
 
         // Cautious with 2 divisions on tile 1 attacking 1 enemy on tile 11 (~2.0x >= 1.5x)
         // vs low-org (0.50 < 0.60) holds, high-org (0.80 >= 0.60) attacks!
@@ -1416,6 +1772,103 @@ mod tests {
     }
 
     #[test]
+    fn army_management_split_merge_transfer_disband_rename() {
+        let mut fm = FrontManager::new();
+        let a = fm.create_army("GER", "1st Army".into(), vec![1, 2, 3, 4]);
+        let b = fm.create_army("GER", "2nd Army".into(), vec![5, 6]);
+
+        // Transfer 3 from A to B.
+        assert!(fm.transfer_division(3, a, b));
+        assert_eq!(fm.army_by_id(a).unwrap().divisions, vec![1, 2, 4]);
+        assert_eq!(fm.army_by_id(b).unwrap().divisions, vec![5, 6, 3]);
+        assert!(!fm.transfer_division(3, a, b), "division no longer in A");
+
+        // Split A after 1 division -> new army with [2, 4].
+        let c = fm.split_army(a, 1).expect("split");
+        assert_eq!(fm.army_by_id(a).unwrap().divisions, vec![1]);
+        assert_eq!(fm.army_by_id(c).unwrap().divisions, vec![2, 4]);
+        assert!(fm.army_by_id(c).unwrap().name.ends_with("(B)"));
+
+        // Merge C into B, then C disappears.
+        assert!(fm.merge_armies(c, b));
+        assert!(fm.army_by_id(c).is_none());
+        assert_eq!(fm.army_by_id(b).unwrap().divisions, vec![5, 6, 3, 2, 4]);
+
+        // Rename + priority + disband.
+        assert!(fm.rename_army(b, "  Panzerarmee  "));
+        assert_eq!(fm.army_by_id(b).unwrap().name, "Panzerarmee");
+        assert!(!fm.rename_army(b, "   "));
+        assert!(fm.set_reinforce_priority(b, 9));
+        assert_eq!(fm.army_by_id(b).unwrap().reinforce_priority, 2);
+        assert!(fm.prioritize_division(b, 4));
+        assert_eq!(fm.army_by_id(b).unwrap().divisions[0], 4);
+        assert!(fm.disband_army(b));
+        assert!(fm.army_by_id(b).is_none());
+    }
+
+    #[test]
+    fn order_tools_drive_offensive_line_targets() {
+        let (adj, controllers) = sample_border_map();
+        let mut fm = FrontManager::new();
+        let army_id = fm.create_army("GER", "1st Army".into(), vec![1, 2, 3]);
+        fm.create_frontline(army_id, "POL", &adj, &controllers)
+            .unwrap();
+
+        let n = fm.set_order_tool(army_id, OrderTool::OffensiveLine);
+        let front = fm.army_by_id(army_id).unwrap().frontline.as_ref().unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(front.offensive_targets, vec![11, 12, 13]);
+        assert_eq!(front.order_tool, OrderTool::OffensiveLine);
+
+        fm.set_order_tool(army_id, OrderTool::Spearhead);
+        let front = fm.army_by_id(army_id).unwrap().frontline.as_ref().unwrap();
+        assert_eq!(front.offensive_targets.len(), 1);
+        assert_eq!(front.order_tool, OrderTool::Spearhead);
+
+        fm.set_order_tool(army_id, OrderTool::GarrisonArea);
+        let front = fm.army_by_id(army_id).unwrap().frontline.as_ref().unwrap();
+        assert_eq!(front.offensive_targets, vec![1, 2, 3]);
+        assert_eq!(front.order_tool, OrderTool::GarrisonArea);
+
+        fm.toggle_execute(army_id, true);
+        fm.set_order_tool(army_id, OrderTool::FallbackLine);
+        let front = fm.army_by_id(army_id).unwrap().frontline.as_ref().unwrap();
+        assert!(front.offensive_targets.is_empty());
+        assert!(!front.executing, "fallback line halts execution");
+        assert_eq!(OrderTool::from_key("blitz"), Some(OrderTool::Spearhead));
+        assert_eq!(OrderTool::OffensiveLine.next(), OrderTool::Spearhead);
+    }
+
+    #[test]
+    fn assign_general_by_id_and_next_cycles_available_commanders() {
+        let mut world = World::default();
+        for (id, atk) in [("GER_a", 5i64), ("GER_b", 3), ("GER_c", 2)] {
+            let ch = make_general_char(id, "GER", "corps_commander", atk, atk, atk, atk, "");
+            world.characters.insert(ch.id.clone(), ch);
+        }
+        let mut fm = FrontManager::new();
+        let a = fm.create_army("GER", "1st Army".into(), vec![1]);
+        let b = fm.create_army("GER", "2nd Army".into(), vec![2]);
+
+        assert_eq!(FrontManager::generals_for_country(&world, "GER").len(), 3);
+        assert!(fm.assign_general_by_id(&world, a, "GER_b"));
+        assert_eq!(
+            fm.army_by_id(a)
+                .unwrap()
+                .general
+                .as_ref()
+                .unwrap()
+                .character_id,
+            "GER_b"
+        );
+        assert!(!fm.assign_general_by_id(&world, a, "POL_nobody"));
+
+        // B gets the highest-ranked general still unassigned (GER_a).
+        let next = fm.assign_next_general(&world, b).expect("general");
+        assert_eq!(next, "GER_a");
+    }
+
+    #[test]
     fn real_hoi4_1936_auto_organize_generals_and_armies() {
         let Ok(game_dir) = std::env::var("HOI4_DIR") else {
             return;
@@ -1433,7 +1886,8 @@ mod tests {
         assert!(
             ger_armies
                 .iter()
-                .all(|a| !a.divisions.is_empty() && a.divisions.len() <= CORPS_COMMANDER_DIVISIONS_CAP),
+                .all(|a| !a.divisions.is_empty()
+                    && a.divisions.len() <= CORPS_COMMANDER_DIVISIONS_CAP),
             "every army must obey the 24-division cap"
         );
         let first_gen = ger_armies[0]
