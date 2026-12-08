@@ -265,7 +265,9 @@ fn main() {
         map_battles_cache: Vec::new(),
         map_units_dirty: true,
         right_click_start: None,
+        menu_prev_paused: None,
         hovered: None,
+        tooltip_hover: None,
         pressed: None,
     };
     event_loop.run_app(&mut app).expect("run_app");
@@ -327,8 +329,16 @@ struct App {
     map_divs_cache: Vec<map_units::MapDivisionDisplay>,
     map_battles_cache: Vec<map_units::MapBattleDisplay>,
     map_units_dirty: bool,
-    right_click_start: Option<(f64, f64)>,
+    /// Right-button press anchor `(x, y, yaw0, pitch0)`; rotation only begins
+    /// once the pointer moves past the click threshold, so a right-click that
+    /// issues an order never rotates the camera.
+    right_click_start: Option<(f64, f64, f32, f32)>,
+    /// Clock pause state before the in-game menu was opened, restored on close.
+    menu_prev_paused: Option<bool>,
     hovered: Option<(u8, usize)>,
+    /// Identity `(slot, widget name)` of the widget the current tooltip was
+    /// built for; the tooltip is rebuilt only when this changes.
+    tooltip_hover: Option<(u8, String)>,
     pressed: Option<(u8, usize)>,
 }
 
@@ -460,8 +470,9 @@ impl App {
         let (_, _, vw, vh) = self.viewport();
 
         // 1. Check per-widget `GuiBindings.tooltips` on the topmost visible screen.
+        // Slot 7 (map units) sits at the bottom of the draw order, so it is checked last.
         let mut dynamic_content: Option<ui_widgets::TooltipContent> = None;
-        for slot in [8u8, 5, 4, 6, 3, 2, 1, 0] {
+        for slot in [8u8, 5, 4, 6, 3, 2, 1, 0, 7] {
             if let Some(screen) = self.screen_ref(slot) {
                 if let Some((title, body)) = screen.hovered_tooltip(cursor.0, cursor.1) {
                     dynamic_content = Some(ui_widgets::TooltipContent::new(
@@ -516,9 +527,104 @@ impl App {
         if self.hovered.map(|(s, _)| s) == Some(slot) {
             self.hovered = None;
         }
+        if self.tooltip_hover.as_ref().map(|(s, _)| *s) == Some(slot) {
+            self.tooltip_hover = None;
+        }
         if self.pressed.map(|(s, _)| s) == Some(slot) {
             self.pressed = None;
         }
+    }
+
+    /// Pause the simulation for the in-game menu, remembering the prior state.
+    fn pause_for_menu(&mut self) {
+        if self.menu_prev_paused.is_none() {
+            self.menu_prev_paused = Some(self.clock.is_paused());
+            self.clock.set_paused(true);
+        }
+    }
+
+    /// Restore the pause state saved when the in-game menu was opened.
+    fn resume_after_menu(&mut self) {
+        if let Some(prev) = self.menu_prev_paused.take() {
+            self.clock.set_paused(prev);
+        }
+    }
+
+    fn open_ingame_menu(&mut self) {
+        if let Some((s, m)) = self.build_slot("ingamemenu") {
+            self.clear_slot_focus(3);
+            self.pause_for_menu();
+            self.modal = Some(("ingamemenu".to_string(), s, m));
+        }
+    }
+
+    /// Escape priority: save menu → lobby → event modal → peace modal →
+    /// in-game menu / other modal → active panel → unit selection → open menu.
+    fn handle_escape(&mut self) -> bool {
+        if self.save_menu.is_some() {
+            self.clear_slot_focus(4);
+            self.save_menu = None;
+            self.save_screen = None;
+            true
+        } else if self.lobby.active {
+            self.clear_slot_focus(6);
+            self.lobby.active = false;
+            self.lobby_screen = None;
+            self.map_units_dirty = true;
+            true
+        } else if self.event_modal.is_some() {
+            // A pending event demands a choice: consume Esc instead of
+            // opening the in-game menu behind it.
+            true
+        } else if self.peace_modal.is_some() {
+            // Peace conference modal: same, do not stack the menu on top.
+            true
+        } else if self.modal.is_some() {
+            let was_menu = self
+                .modal
+                .as_ref()
+                .map(|(n, _, _)| n == "ingamemenu")
+                .unwrap_or(false);
+            self.clear_slot_focus(3);
+            self.modal = None;
+            if was_menu {
+                self.resume_after_menu();
+            }
+            true
+        } else if self.active_panel.is_some() {
+            self.clear_slot_focus(2);
+            self.active_panel = None;
+            true
+        } else if !self.unit_sel.selected_ids.is_empty() {
+            self.unit_sel.selected_ids.clear();
+            self.map_units_dirty = true;
+            true
+        } else {
+            self.open_ingame_menu();
+            true
+        }
+    }
+
+    /// Keyboard pan (`Camera::pan`) with a terrain-aware clamp.
+    fn pan_camera(&mut self, dx: f32, dz: f32) -> bool {
+        self.cam.pan(dx, dz, 0.05);
+        let gh = self
+            .terr
+            .height_at(self.cam.pos[0] as u32, self.cam.pos[2] as u32);
+        self.cam.clamp_to_map(gh);
+        self.map_units_dirty = true;
+        true
+    }
+
+    /// Keyboard zoom (`Camera::key_zoom`) with a terrain-aware clamp.
+    fn key_zoom_camera(&mut self, dir: f32) -> bool {
+        self.cam.key_zoom(dir);
+        let gh = self
+            .terr
+            .height_at(self.cam.pos[0] as u32, self.cam.pos[2] as u32);
+        self.cam.clamp_to_map(gh);
+        self.map_units_dirty = true;
+        true
     }
 
     fn rebuild_topbar(&mut self) {
@@ -544,6 +650,7 @@ impl App {
         self.hovered = None;
         self.pressed = None;
         self.tooltip = None;
+        self.tooltip_hover = None;
         self.map_units_dirty = true;
         self.topbar = self.build_slot("topbar");
         self.mapmodes = self.build_slot("MapmodesInterface_Ingame");
@@ -563,9 +670,9 @@ impl App {
         if self.lobby.active {
             self.rebuild_lobby_screen();
         }
-        if !self.view.pending_events().is_empty() {
-            self.rebuild_event_modal();
-        }
+        // Always rebuild: when there are no pending events this clears a
+        // stale popup (e.g. after a resize).
+        self.rebuild_event_modal();
         self.rebuild_peace_modal();
         self.models_3d_dirty = true;
     }
@@ -691,8 +798,17 @@ impl App {
                 if let Some(idx) = screen.button_at(x, y) {
                     return Some((slot, idx));
                 }
-                if screen.widget_at(x, y).is_some() {
-                    return None;
+                // Only opaque windows/containers and interactive widgets block
+                // clicks from reaching a button on a lower layer. Text, icons
+                // and progress bars must not swallow a click.
+                if let Some(w) = screen.widget_at(x, y) {
+                    let blocks = w.is_button
+                        || w.click_id.is_some()
+                        || w.kind.eq_ignore_ascii_case("windowType")
+                        || w.kind.eq_ignore_ascii_case("containerWindowType");
+                    if blocks {
+                        return None;
+                    }
                 }
             }
         }
@@ -701,6 +817,25 @@ impl App {
                 if let Some(idx) = screen.button_at(x, y) {
                     return Some((7, idx));
                 }
+            }
+        }
+        None
+    }
+
+    fn any_widget_at(&self, x: f32, y: f32) -> bool {
+        (0..=8u8).any(|slot| {
+            self.screen_ref(slot)
+                .and_then(|s| s.widget_at(x, y))
+                .is_some()
+        })
+    }
+
+    /// `(slot, widget name)` of the topmost widget under the cursor in draw
+    /// order — the identity used to decide whether the tooltip must rebuild.
+    fn top_widget_name(&self, x: f32, y: f32) -> Option<(u8, String)> {
+        for slot in [8u8, 5, 4, 6, 3, 2, 1, 0, 7] {
+            if let Some(w) = self.screen_ref(slot).and_then(|s| s.widget_at(x, y)) {
+                return Some((slot, w.name.clone()));
             }
         }
         None
@@ -726,8 +861,14 @@ impl App {
             }
             changed = true;
         }
-        if self.update_tooltip() {
-            changed = true;
+        // Rebuild the tooltip only when the hovered widget actually
+        // changes, never on every mouse-move within the same widget.
+        let new_tooltip_hover = self.top_widget_name(self.cursor.0 as f32, self.cursor.1 as f32);
+        if new_tooltip_hover != self.tooltip_hover {
+            self.tooltip_hover = new_tooltip_hover;
+            if self.update_tooltip() {
+                changed = true;
+            }
         }
         changed
     }
@@ -833,11 +974,24 @@ impl App {
                     self.unit_sel.selected_ids.clear();
                     self.selected_battle = None;
                     if let Some((d, h)) = m1_ui::parse_bookmark_date(&date) {
+                        // Make sure a persistent runner exists, then move BOTH
+                        // the view clock and the runner clock to the bookmark
+                        // date: otherwise the next tick_hour overwrites the
+                        // view date with the runner's old one.
+                        let has_runner = self.view.runner_mut().is_some();
+                        if !has_runner {
+                            self.view.tick_days(0); // ensure_runner, no time advances
+                        }
                         self.view.date = d;
                         self.view.hour = h;
                         self.hour_offset = h as i64;
+                        if let Some(r) = self.view.runner_mut() {
+                            r.date = d;
+                            r.hour = h;
+                        }
                     }
                     self.clock.set_paused(true);
+                    self.clock.reset_accumulator();
                     self.lobby_screen = None;
                     self.rebuild_all_screens();
                 }
@@ -951,6 +1105,11 @@ impl App {
                 true
             }
             UiAction::ToggleModal(name) => {
+                let was_menu = self
+                    .modal
+                    .as_ref()
+                    .map(|(n, _, _)| n == "ingamemenu")
+                    .unwrap_or(false);
                 let same = self
                     .modal
                     .as_ref()
@@ -959,13 +1118,29 @@ impl App {
                 self.clear_slot_focus(3);
                 if same {
                     self.modal = None;
-                } else if let Some((s, m)) = self.build_slot(name) {
-                    self.modal = Some((name.to_string(), s, m));
+                    if was_menu {
+                        self.resume_after_menu();
+                    }
+                } else {
+                    if was_menu {
+                        // Replacing the menu with another modal: stay paused,
+                        // but forget the state we would have restored.
+                        self.menu_prev_paused = None;
+                    }
+                    if let Some((s, m)) = self.build_slot(name) {
+                        if name == "ingamemenu" {
+                            self.pause_for_menu();
+                        }
+                        self.modal = Some((name.to_string(), s, m));
+                    }
                 }
                 true
             }
             UiAction::OpenSaveMenu => {
                 self.clear_slot_focus(3);
+                // The menu is replaced by the save screen: stay paused but drop
+                // the pause state we would otherwise restore on close.
+                self.menu_prev_paused = None;
                 self.modal = None;
                 self.save_menu = Some(save_ui::SaveMenuState::open(
                     save_ui::SaveMenuMode::Save,
@@ -976,6 +1151,7 @@ impl App {
             }
             UiAction::OpenLoadMenu => {
                 self.clear_slot_focus(3);
+                self.menu_prev_paused = None;
                 self.modal = None;
                 self.save_menu = Some(save_ui::SaveMenuState::open(
                     save_ui::SaveMenuMode::Load,
@@ -1060,8 +1236,16 @@ impl App {
                     self.map_units_dirty = true;
                     true
                 } else if self.modal.is_some() {
+                    let was_menu = self
+                        .modal
+                        .as_ref()
+                        .map(|(n, _, _)| n == "ingamemenu")
+                        .unwrap_or(false);
                     self.clear_slot_focus(3);
                     self.modal = None;
+                    if was_menu {
+                        self.resume_after_menu();
+                    }
                     true
                 } else if self.active_panel.is_some() {
                     self.clear_slot_focus(2);
@@ -1135,13 +1319,6 @@ impl App {
                         }
                     }
                 }
-            }
-        }
-        if self.modifiers.shift_key() {
-            if let Some(owner) = self.view.selected_owner().map(str::to_string) {
-                self.view.set_player_tag(owner);
-                self.rebuild_topbar();
-                self.rebuild_active_panel();
             }
         }
         if self.selected_pid != 0 && self.view.state_info_for_province(self.selected_pid).is_some()
@@ -1249,6 +1426,12 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
                 let mut moved_cam = false;
+                // Box-select marquee: track the current corner, never pan.
+                if self.unit_sel.box_drag_start.is_some() {
+                    self.unit_sel.box_drag_cur = Some((position.x as f32, position.y as f32));
+                    self.map_units_dirty = true;
+                    moved_cam = true;
+                }
                 if let Some((lx, ly)) = self.focus_drag {
                     let (dx, dy) = ((position.x - lx) as f32, (position.y - ly) as f32);
                     self.focus_panel.pan_by(dx, dy);
@@ -1272,10 +1455,23 @@ impl ApplicationHandler for App {
                     self.drag = Some((sx, sy, position.x, position.y));
                     moved_cam = true;
                 }
+                // A right-button press only becomes a rotation after the
+                // pointer has moved past the click threshold; below it the
+                // release is a move order instead.
+                if let Some((sx, sy, yaw0, pitch0)) = self.right_click_start {
+                    if self.rotate.is_none()
+                        && (position.x - sx).hypot(position.y - sy) >= 5.0
+                        && !self.hit_any_ui(sx as f32, sy as f32)
+                    {
+                        self.rotate = Some((sx, sy, yaw0, pitch0));
+                    }
+                }
                 if let Some((lx, ly, yaw0, pitch0)) = self.rotate {
                     self.cam.yaw = yaw0 + ((position.x - lx) as f32) * 0.005;
                     self.cam.pitch =
                         (pitch0 + ((position.y - ly) as f32) * 0.004).clamp(0.12, 1.5);
+                    // Manual rotation wins over the height→pitch glide.
+                    self.cam_gliding = false;
                     moved_cam = true;
                 }
                 if moved_cam {
@@ -1307,7 +1503,19 @@ impl ApplicationHandler for App {
                     {
                         self.focus_drag = Some((self.cursor.0, self.cursor.1));
                     } else if !self.hit_any_ui(x, y) {
-                        self.drag = Some((self.cursor.0, self.cursor.1, self.cursor.0, self.cursor.1));
+                        if self.modifiers.shift_key() || self.lobby.active {
+                            // Shift+drag (and lobby browsing) keeps the old
+                            // camera pan; a plain left-drag box-selects.
+                            self.drag =
+                                Some((self.cursor.0, self.cursor.1, self.cursor.0, self.cursor.1));
+                        } else {
+                            self.unit_sel.box_drag_start = Some((x, y));
+                            self.unit_sel.box_drag_cur = Some((x, y));
+                            self.map_units_dirty = true;
+                            if let Some(w) = self.window {
+                                w.request_redraw();
+                            }
+                        }
                     }
                 }
                 (MouseButton::Left, ElementState::Released) => {
@@ -1327,6 +1535,46 @@ impl ApplicationHandler for App {
                             }
                         }
                         redraw = true;
+                    } else if let (Some(p0), Some(p1)) = (
+                        self.unit_sel.box_drag_start.take(),
+                        self.unit_sel.box_drag_cur.take(),
+                    ) {
+                        let moved = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+                        if moved < 5.0 {
+                            // Empty-map click: drop any unit selection, then
+                            // fall through to the usual province pick.
+                            if !self.unit_sel.selected_ids.is_empty() {
+                                self.unit_sel.selected_ids.clear();
+                                self.map_units_dirty = true;
+                                redraw = true;
+                            }
+                            redraw |= self.pick_province(self.cursor.0, self.cursor.1);
+                        } else if !self.lobby.active {
+                            let (_, _, vw, vh) = self.viewport();
+                            let vp_cm =
+                                self.cam.view_proj((vw / vh.max(1.0)).max(0.01)).col_major();
+                            let picked = map_units::select_units_in_box(
+                                &self.map_divs_cache,
+                                vp_cm,
+                                vw,
+                                vh,
+                                p0,
+                                p1,
+                            );
+                            if self.modifiers.shift_key() {
+                                for id in picked {
+                                    if !self.unit_sel.selected_ids.contains(&id) {
+                                        self.unit_sel.selected_ids.push(id);
+                                    }
+                                }
+                            } else {
+                                self.unit_sel.selected_ids = picked;
+                            }
+                            self.map_units_dirty = true;
+                            redraw = true;
+                        } else {
+                            redraw = true;
+                        }
                     } else if let Some((sx, sy, _, _)) = self.drag.take() {
                         if (self.cursor.0 - sx).hypot(self.cursor.1 - sy) < 5.0 {
                             redraw = self.pick_province(self.cursor.0, self.cursor.1);
@@ -1339,24 +1587,36 @@ impl ApplicationHandler for App {
                     }
                 }
                 (MouseButton::Right, ElementState::Pressed) => {
-                    self.right_click_start = Some(self.cursor);
-                    self.rotate = Some((
-                        self.cursor.0,
-                        self.cursor.1,
-                        self.cam.yaw,
-                        self.cam.pitch,
-                    ));
+                    // Cancelling an in-flight marquee takes priority.
+                    let had_box = self.unit_sel.box_drag_start.take().is_some()
+                        | self.unit_sel.box_drag_cur.take().is_some();
+                    if had_box {
+                        self.map_units_dirty = true;
+                        if let Some(w) = self.window {
+                            w.request_redraw();
+                        }
+                    } else if !self.any_widget_at(self.cursor.0 as f32, self.cursor.1 as f32) {
+                        // Record the anchor only; rotation starts after the
+                        // pointer passes the click threshold (see CursorMoved).
+                        self.right_click_start =
+                            Some((self.cursor.0, self.cursor.1, self.cam.yaw, self.cam.pitch));
+                    }
                 }
                 (MouseButton::Right, ElementState::Released) => {
                     self.rotate = None;
-                    if let Some((sx, sy)) = self.right_click_start.take() {
+                    if let Some((sx, sy, _, _)) = self.right_click_start.take() {
                         let moved = (self.cursor.0 - sx).hypot(self.cursor.1 - sy);
                         if moved < 5.0
-                            && !self.hit_any_ui(self.cursor.0 as f32, self.cursor.1 as f32)
-                            && self.order_selected_units_to(self.cursor.0, self.cursor.1)
+                            && !self.any_widget_at(self.cursor.0 as f32, self.cursor.1 as f32)
                         {
-                            if let Some(w) = self.window {
-                                w.request_redraw();
+                            if self.unit_sel.selected_ids.is_empty() {
+                                eprintln!("move order: no units selected");
+                            } else if self.order_selected_units_to(self.cursor.0, self.cursor.1) {
+                                if let Some(w) = self.window {
+                                    w.request_redraw();
+                                }
+                            } else {
+                                eprintln!("move order: no valid destination");
                             }
                         }
                     }
@@ -1405,7 +1665,9 @@ impl ApplicationHandler for App {
                         handled_by_panel = true;
                     }
                 }
-                if !handled_by_panel {
+                if !handled_by_panel
+                    && !self.any_widget_at(self.cursor.0 as f32, self.cursor.1 as f32)
+                {
                     let (_, _, sw, sh) = self.viewport();
                     let sw = sw.max(1.0);
                     let sh = sh.max(1.0);
@@ -1432,39 +1694,30 @@ impl ApplicationHandler for App {
                 };
                 let shift = self.modifiers.shift_key();
                 let ctrl = self.modifiers.control_key();
+                let camera_key = matches!(
+                    code,
+                    KeyCode::ArrowUp
+                        | KeyCode::ArrowDown
+                        | KeyCode::ArrowLeft
+                        | KeyCode::ArrowRight
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                );
+                // Key auto-repeat must never re-toggle state (pause, panels);
+                // it is only meaningful for continuous camera movement.
+                if event.repeat && !(camera_key && !shift) {
+                    return;
+                }
                 let changed = if code == KeyCode::Escape {
-                    if self.save_menu.is_some() {
-                        self.clear_slot_focus(4);
-                        self.save_menu = None;
-                        self.save_screen = None;
-                        true
-                    } else if self.lobby.active {
-                        self.clear_slot_focus(6);
-                        self.lobby.active = false;
-                        self.lobby_screen = None;
-                        self.map_units_dirty = true;
-                        true
-                    } else if self.modal.is_some() {
-                        self.clear_slot_focus(3);
-                        self.modal = None;
-                        true
-                    } else if self.active_panel.is_some() {
-                        self.clear_slot_focus(2);
-                        self.active_panel = None;
-                        true
-                    } else if !self.unit_sel.selected_ids.is_empty() {
-                        self.unit_sel.selected_ids.clear();
-                        self.map_units_dirty = true;
-                        true
-                    } else {
-                        self.open_window("ingamemenu");
-                        true
-                    }
+                    self.handle_escape()
                 } else if let Some(action) = ui_state::route_key_shortcut(code, shift, ctrl) {
                     self.handle_action(action, event_loop)
                 } else {
+                    // WASD stay reserved for panel hotkeys
+                    // (ui_state::route_key_shortcut); the camera is driven by
+                    // the arrow keys, screen-edge scrolling, and the wheel.
                     match code {
-                        KeyCode::ArrowRight => {
+                        KeyCode::ArrowRight if shift => {
                             self.view.tick_days(1);
                             self.sync_war_map_lut();
                             self.map_units_dirty = true;
@@ -1482,7 +1735,7 @@ impl ApplicationHandler for App {
                             }
                             true
                         }
-                        KeyCode::ArrowLeft => {
+                        KeyCode::ArrowLeft if shift => {
                             self.view.tick_days(-1);
                             self.map_units_dirty = true;
                             self.models_3d_dirty = true;
@@ -1490,6 +1743,12 @@ impl ApplicationHandler for App {
                             self.rebuild_active_panel();
                             true
                         }
+                        KeyCode::ArrowRight => self.pan_camera(1.0, 0.0),
+                        KeyCode::ArrowLeft => self.pan_camera(-1.0, 0.0),
+                        KeyCode::ArrowUp => self.pan_camera(0.0, 1.0),
+                        KeyCode::ArrowDown => self.pan_camera(0.0, -1.0),
+                        KeyCode::PageUp => self.key_zoom_camera(-1.0),
+                        KeyCode::PageDown => self.key_zoom_camera(1.0),
                         KeyCode::Period => {
                             self.view.tick_days(7);
                             self.sync_war_map_lut();
@@ -1557,6 +1816,23 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+                // Losing focus or leaving the window must not leave a drag or a
+                // pressed button latched forever.
+                self.drag = None;
+                self.rotate = None;
+                self.right_click_start = None;
+                self.focus_drag = None;
+                self.unit_sel.box_drag_start = None;
+                self.unit_sel.box_drag_cur = None;
+                if let Some((slot, idx)) = self.pressed.take() {
+                    self.set_widget_state(Some((slot, idx)), 0);
+                }
+                self.map_units_dirty = true;
+                if let Some(w) = self.window {
+                    w.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested => {
                 if self.window.is_none() {
                     return;
@@ -1585,6 +1861,44 @@ impl ApplicationHandler for App {
         let mut need_redraw = false;
         if self.cam_gliding {
             self.cam_gliding = self.cam.step(dt_secs);
+            self.map_units_dirty = true;
+            need_redraw = true;
+        }
+
+        // Screen-edge scrolling (`CEU3Camera::HandleInput` 6 px margin):
+        // only while the cursor sits at a viewport edge and no modal, menu
+        // or panel owns it. Keeps waking at frame rate so the map glides
+        // continuously while the pointer rests at the edge.
+        let (_, _, vw, vh) = self.viewport();
+        let (cx, cy) = (self.cursor.0 as f32, self.cursor.1 as f32);
+        let edge_blocked = self.modal.is_some()
+            || self.save_menu.is_some()
+            || self.lobby.active
+            || self.event_modal.is_some()
+            || self.peace_modal.is_some()
+            || self
+                .active_panel
+                .as_ref()
+                .map(|(_, s, _)| s.widget_at(cx, cy).is_some())
+                .unwrap_or(false)
+            || self
+                .mapmodes
+                .as_ref()
+                .map(|(s, _)| s.widget_at(cx, cy).is_some())
+                .unwrap_or(false);
+        let edge_active = !edge_blocked
+            && self.drag.is_none()
+            && self.rotate.is_none()
+            && self.focus_drag.is_none()
+            && cx > 0.0
+            && cy > 0.0
+            && cx < vw
+            && cy < vh
+            && (cx < camera::EDGE_SCROLL_MARGIN_PX
+                || cx > vw - camera::EDGE_SCROLL_MARGIN_PX
+                || cy < camera::EDGE_SCROLL_MARGIN_PX
+                || cy > vh - camera::EDGE_SCROLL_MARGIN_PX);
+        if edge_active && self.cam.edge_scroll((cx, cy), (vw, vh), dt_secs) {
             self.map_units_dirty = true;
             need_redraw = true;
         }
@@ -1624,7 +1938,7 @@ impl ApplicationHandler for App {
         }
 
         let frame_wait = std::time::Duration::from_millis(16);
-        match (self.clock.next_tick_wait(), self.cam_gliding) {
+        match (self.clock.next_tick_wait(), self.cam_gliding || edge_active) {
             (None, false) => event_loop.set_control_flow(ControlFlow::Wait),
             (None, true) => event_loop.set_control_flow(ControlFlow::WaitUntil(now + frame_wait)),
             (Some(wait), _) => {
