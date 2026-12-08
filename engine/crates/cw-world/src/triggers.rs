@@ -32,6 +32,15 @@ use cw_parser::reader::Member;
 use cw_parser::Val;
 use std::collections::BTreeMap;
 
+/// Numeric comparison by engine operator.
+fn cmp_op(have: f64, want: f64, op: cw_parser::reader::Op) -> bool {
+    match op {
+        cw_parser::reader::Op::GreaterThan => have > want,
+        cw_parser::reader::Op::LessThan => have < want,
+        _ => (have - want).abs() < 1e-9,
+    }
+}
+
 /// A scripted-trigger catalog (common/scripted_triggers/*.txt):
 /// `name = { <trigger body> }` at file top level. Parameterized
 /// triggers (`$PARAM$`) inline too — parameter uses inside resolve to
@@ -127,6 +136,20 @@ impl TriggerCtx<'_> {
     fn country_state(&self, tag: &str) -> Option<&crate::exec::CountryState> {
         let t = tag.to_ascii_uppercase();
         self.world.countries.get(&t).and_then(|c| c.state.as_ref())
+    }
+
+    /// A child context scoped to another country (same world/config).
+    fn child(&self, tag: impl Into<String>, state_scope: Option<i64>) -> TriggerCtx<'_> {
+        TriggerCtx {
+            world: self.world,
+            cfg: self.cfg,
+            tag: tag.into(),
+            scripted: self.scripted,
+            state_scope,
+            country_adjacency: self.country_adjacency,
+            idea_db: self.idea_db,
+            from_tag: self.from_tag.clone(),
+        }
     }
 
     /// `original_tag`/`tag`: the country's tag (cosmetic-tag
@@ -237,13 +260,12 @@ impl TriggerCtx<'_> {
             "exists" => {
                 // doc: Check if the current country exist —
                 // `DEN = { exists = yes }`; with a value = another tag
-                match as_text(&m.val) {
-                    Some(tag) => {
-                        let want = tag.to_ascii_uppercase();
-                        Some(self.world.countries.contains_key(&want))
-                    }
-                    None => Some(as_bool(&m.val).unwrap_or(true)),
+                if let Some(b) = as_bool(&m.val) {
+                    return Some(b);
                 }
+                let tag = as_text(&m.val)?;
+                let want = tag.to_ascii_uppercase();
+                Some(self.world.countries.contains_key(&want))
             }
             "is_subject" => {
                 let want = as_bool(&m.val).unwrap_or(true);
@@ -1682,8 +1704,347 @@ impl TriggerCtx<'_> {
                     None
                 }
             }
+            // ---- S7 coverage batch (fidelity/script-vm) ----
+            // `count_triggers = { amount = N <trigger> … }`
+            "count_triggers" => {
+                let Val::Container(_) = m.val else { return Some(true) };
+                let mut amount = 1i64;
+                let mut count = 0i64;
+                let mut unknown = false;
+                let mut inner_v = TriggerVerdict::default();
+                for f in doc.members(m.idx) {
+                    if f.key.as_deref().map_or(false, |k| k.eq_ignore_ascii_case("amount")) {
+                        amount = as_i64(&f.val).unwrap_or(1);
+                        continue;
+                    }
+                    match self.eval_one(doc, &f, &mut inner_v) {
+                        Some(true) => count += 1,
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+                // unknown members are not true; if the threshold is
+                // already met the answer is certain
+                if count >= amount {
+                    Some(true)
+                } else if unknown {
+                    for (k, n) in inner_v.unknown {
+                        *v.unknown.entry(k).or_default() += n;
+                    }
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            // `any_of = { … }` (OR over the members; the array-loop
+            // form needs loop temporaries the world ctx does not
+            // carry, so it stays honestly unknown).
+            "any_of" => {
+                let Val::Container(_) = m.val else { return Some(true) };
+                let mut any = false;
+                let mut unknown = false;
+                for f in doc.members(m.idx) {
+                    if f.key.as_deref().map_or(false, |k| {
+                        matches!(k.to_ascii_lowercase().as_str(),
+                            "array" | "value" | "index" | "tooltip")
+                    }) {
+                        continue;
+                    }
+                    match self.eval_one(doc, &f, v) {
+                        Some(true) => any = true,
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+                if any {
+                    Some(true)
+                } else if unknown {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            // `is_guaranteed_by = TAG` (reverse guarantee index).
+            "is_guaranteed_by" => {
+                let want = as_text(&m.val)?;
+                let me = self.tag.to_ascii_uppercase();
+                Some(
+                    self.world
+                        .countries
+                        .get(&want.to_ascii_uppercase())
+                        .and_then(|c| c.state.as_ref())
+                        .map_or(false, |s| s.guarantees.contains(&me)),
+                )
+            }
+            // `is_claimed_by = TAG` (STATE scope; claim records).
+            "is_claimed_by" => {
+                let want = as_text(&m.val)?;
+                let sid = self.state_scope?;
+                let claimant = self.country_state(&want);
+                Some(claimant.map_or(false, |c| {
+                    c.state_claims.contains(&sid)
+                        || c.claims_by.values().any(|s| s.contains(&sid))
+                }))
+            }
+            // `is_neighbor_of = TAG` (controlled-territory adjacency).
+            "is_neighbor_of" => {
+                let want = as_text(&m.val)?;
+                let Some(adj) = self.country_adjacency else { return None };
+                let me = self.tag.to_ascii_uppercase();
+                let other = want.to_ascii_uppercase();
+                Some(
+                    adj.get(&me).map_or(false, |n| n.contains(&other))
+                        || adj.get(&other).map_or(false, |n| n.contains(&me)),
+                )
+            }
+            // `any_country_with_original_tag = { original_tag_to_check = X … }`
+            "any_country_with_original_tag" => {
+                let Val::Container(_) = m.val else { return Some(true) };
+                let mut want = None;
+                let mut body: Vec<Member> = Vec::new();
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "original_tag_to_check" || k == "tag" => {
+                            want = as_text(&f.val)
+                        }
+                        Some(ref k) if k == "tooltip" => {}
+                        _ => body.push(f),
+                    }
+                }
+                let Some(want) = want else { return None };
+                let tags: Vec<String> = self
+                    .world
+                    .countries
+                    .keys()
+                    .filter(|t| t.eq_ignore_ascii_case(&want))
+                    .cloned()
+                    .collect();
+                if tags.is_empty() {
+                    return Some(false);
+                }
+                let mut unknown = false;
+                for tag in tags {
+                    let inner = self.child(tag, None);
+                    let mut vv = TriggerVerdict::default();
+                    let mut r = true;
+                    for b in &body {
+                        r &= match inner.eval_one(doc, b, &mut vv) {
+                            Some(x) => x,
+                            None => {
+                                unknown = true;
+                                false
+                            }
+                        };
+                    }
+                    for (k, n) in vv.unknown {
+                        *v.unknown.entry(k).or_default() += n;
+                    }
+                    if r {
+                        return Some(true);
+                    }
+                }
+                if unknown {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            // `all_other_country = { … }` / `all_country = { … }`
+            "all_other_country" | "all_country" => {
+                let Val::Container(_) = m.val else { return Some(true) };
+                let tags: Vec<String> = self
+                    .world
+                    .countries
+                    .keys()
+                    .filter(|t| kl != "all_other_country" || !t.eq_ignore_ascii_case(&self.tag))
+                    .cloned()
+                    .collect();
+                if tags.is_empty() {
+                    return Some(true);
+                }
+                let mut unknown = false;
+                for tag in tags {
+                    let inner = self.child(tag, None);
+                    let mut vv = TriggerVerdict::default();
+                    let mut r = true;
+                    for b in doc.members(m.idx) {
+                        r &= match inner.eval_one(doc, &b, &mut vv) {
+                            Some(x) => x,
+                            None => {
+                                unknown = true;
+                                false
+                            }
+                        };
+                    }
+                    for (k, n) in vv.unknown {
+                        *v.unknown.entry(k).or_default() += n;
+                    }
+                    if !r {
+                        if unknown {
+                            return None;
+                        }
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            // `has_event_target = NAME` (local or global).
+            "has_event_target" => {
+                let want = as_text(&m.val)?;
+                let local = self
+                    .country_state(&self.tag)
+                    .map_or(false, |s| s.event_targets.keys().any(|k| k.eq_ignore_ascii_case(&want)));
+                let global = self.world.countries.values().any(|c| {
+                    c.state.as_ref().map_or(false, |s| {
+                        s.global_event_targets.keys().any(|k| k.eq_ignore_ascii_case(&want))
+                    })
+                });
+                Some(local || global)
+            }
+            // numeric comparisons against the executed country state.
+            "command_power" | "fuel_ratio" | "has_army_experience" | "political_power_growth" => {
+                let want = match &m.val {
+                    Val::Bare(t) => t.parse::<f64>().ok()?,
+                    v => as_i64(v)? as f64,
+                };
+                let st = self.country_state(&self.tag)?;
+                let have = match kl.as_str() {
+                    "command_power" => st.command_power,
+                    "fuel_ratio" => st.fuel_ratio.unwrap_or(0.0),
+                    "has_army_experience" => st.experience.get("army").copied().unwrap_or(0.0),
+                    "political_power_growth" => st.political_power_growth,
+                    _ => st.political_power,
+                };
+                Some(cmp_op(have, want, m.op))
+            }
+            // `has_opinion_modifier = { target = X modifier = Y }` / scalar.
+            "has_opinion_modifier" => {
+                let st = self.country_state(&self.tag)?;
+                if let Val::Container(_) = m.val {
+                    let mut target = None;
+                    let mut modifier = None;
+                    for f in doc.members(m.idx) {
+                        match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                            Some(ref k) if k == "target" => target = as_text(&f.val),
+                            Some(ref k) if k == "modifier" => modifier = as_text(&f.val),
+                            _ => {}
+                        }
+                    }
+                    let (Some(target), Some(modifier)) = (target, modifier) else { return None };
+                    Some(
+                        st.opinion_modifiers
+                            .get(&target.to_ascii_uppercase())
+                            .map_or(false, |s| {
+                                s.iter().any(|x| x.eq_ignore_ascii_case(&modifier))
+                            }),
+                    )
+                } else {
+                    let want = as_text(&m.val)?;
+                    Some(
+                        st.opinion_modifiers
+                            .values()
+                            .any(|s| s.iter().any(|x| x.eq_ignore_ascii_case(&want))),
+                    )
+                }
+            }
+            // `has_opinion = { target = TAG value > N }`.
+            "has_opinion" => {
+                let Val::Container(_) = m.val else { return None };
+                let st = self.country_state(&self.tag)?;
+                let mut target = None;
+                let mut want = None;
+                let mut op = cw_parser::reader::Op::Equal;
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "target" => target = as_text(&f.val),
+                        Some(ref k) if k == "value" => {
+                            want = as_i64(&f.val).map(|x| x as f64);
+                            op = cw_parser::reader::Op::from_lexeme(f.op.lexeme());
+                        }
+                        _ => {}
+                    }
+                }
+                let (Some(target), Some(want)) = (target, want) else { return None };
+                let have = st.opinions.get(&target.to_ascii_uppercase()).copied().unwrap_or(0.0);
+                Some(match op {
+                    cw_parser::reader::Op::GreaterThan => have > want,
+                    cw_parser::reader::Op::LessThan => have < want,
+                    _ => (have - want).abs() < 1e-9,
+                })
+            }
+            "has_non_aggression_pact_with" => {
+                let want = as_text(&m.val)?;
+                let st = self.country_state(&self.tag)?;
+                Some(st.non_aggression_pacts.contains(&want.to_ascii_uppercase()))
+            }
+            "is_government_in_exile" => {
+                let want = as_bool(&m.val).unwrap_or(true);
+                let st = self.country_state(&self.tag)?;
+                Some(st.government_in_exile == want)
+            }
+            // `has_character_flag = { flag = X }` / scalar.
+            "has_character_flag" => {
+                let want = match m.val {
+                    Val::Container(_) => {
+                        let mut flag = None;
+                        for f in doc.members(m.idx) {
+                            if f.key.as_deref().map_or(false, |k| k.eq_ignore_ascii_case("flag")) {
+                                flag = as_text(&f.val);
+                            }
+                        }
+                        flag?
+                    }
+                    ref v2 => as_text(v2)?,
+                };
+                let st = self.country_state(&self.tag)?;
+                Some(
+                    st.character_flags
+                        .values()
+                        .any(|s| s.iter().any(|x| x.eq_ignore_ascii_case(&want))),
+                )
+            }
+            "has_decision" => {
+                let want = as_text(&m.val)?;
+                let st = self.country_state(&self.tag)?;
+                Some(st.decisions.iter().any(|d| d.eq_ignore_ascii_case(&want)))
+            }
+            // `is_in_array = { array = A value = V }` / `{ A = V }`.
+            "is_in_array" => {
+                let Val::Container(_) = m.val else { return None };
+                let st = self.country_state(&self.tag)?;
+                let mut array: Option<String> = None;
+                let mut value: Option<f64> = None;
+                for f in doc.members(m.idx) {
+                    match f.key.as_deref().map(|k| k.to_ascii_lowercase()) {
+                        Some(ref k) if k == "array" => array = as_text(&f.val),
+                        Some(ref k) if k == "value" => value = as_i64(&f.val).map(|x| x as f64),
+                        Some(ref k) if array.is_none() => {
+                            array = Some(k.clone());
+                            value = as_i64(&f.val).map(|x| x as f64);
+                        }
+                        _ => {}
+                    }
+                }
+                let (Some(array), Some(value)) = (array, value) else { return None };
+                Some(st.array(&array).iter().any(|x| (*x - value).abs() < 1e-9))
+            }
+            // `has_state_category = X` (STATE scope).
+            "has_state_category" => {
+                let want = as_text(&m.val)?;
+                let sid = self.state_scope?;
+                Some(
+                    self.world
+                        .states
+                        .get(&sid)
+                        .map_or(false, |s| s.category.eq_ignore_ascii_case(&want)),
+                )
+            }
+            "has_trait" => {
+                let want = as_text(&m.val)?;
+                let st = self.country_state(&self.tag)?;
+                Some(st.leader_traits.iter().any(|t| t.eq_ignore_ascii_case(&want)))
+            }
             _ => {
-                // ---- state-scope keys: `123 = {…}` (numeric state
                 // ids inside trigger blocks — the inner triggers
                 // evaluate against that state) ----
                 if let Ok(sid) = key.parse::<i64>() {
@@ -1756,5 +2117,143 @@ impl TriggerCtx<'_> {
             result &= self.eval_one(doc, m, v)?;
         }
         Some(result)
+    }
+}
+
+/// S7 coverage batch tests (fidelity/script-vm) for the world-aware
+/// trigger family, against a hand-built minimal world.
+#[cfg(test)]
+mod s7_coverage_tests {
+    use super::*;
+    use crate::{Country, CountryState, ExecConfig, State};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn snippet(text: &str) -> (Doc, u32) {
+        let data = format!("root = {{ {text} }}").into_bytes();
+        let parsed = cw_parser::text::parse(&data, 0).unwrap();
+        let doc = Doc {
+            path: "inline".into(),
+            data,
+            nodes: parsed.nodes,
+            strkeys: parsed.strkeys,
+            binkeys: Vec::new(),
+            fmt: cw_parser::Format::Text,
+            start: 0,
+            tokens: cw_tokens::Tokens::default(),
+        };
+        let idx = doc.members(0).next().map(|m| m.idx).expect("snippet container");
+        (doc, idx)
+    }
+
+    fn test_world() -> World {
+        let mut w = World::default();
+        w.states.insert(
+            64,
+            State {
+                id: 64,
+                owner: Some("GER".into()),
+                cores: vec!["GER".into()],
+                category: "metropolis".into(),
+                ..Default::default()
+            },
+        );
+        let ger = CountryState {
+            tag: "GER".into(),
+            guarantees: ["POL".to_string()].into_iter().collect(),
+            state_claims: [64].into_iter().collect(),
+            event_targets: [("saved".to_string(), "GER".to_string())].into_iter().collect(),
+            opinion_modifiers: [(
+                "POL".to_string(),
+                ["mod_x".to_string()].into_iter().collect(),
+            )]
+            .into_iter()
+            .collect(),
+            opinions: [("POL".to_string(), 25.0)].into_iter().collect(),
+            ..Default::default()
+        };
+        let pol = CountryState { tag: "POL".into(), ..Default::default() };
+        w.countries.insert(
+            "GER".into(),
+            Country { tag: "GER".into(), state: Some(ger), ..Default::default() },
+        );
+        w.countries.insert(
+            "POL".into(),
+            Country { tag: "POL".into(), state: Some(pol), ..Default::default() },
+        );
+        w
+    }
+
+    #[test]
+    fn world_trigger_coverage() {
+        let w = test_world();
+        let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        adj.entry("GER".into()).or_default().insert("POL".into());
+        let cfg = ExecConfig::default();
+        let ctx = TriggerCtx {
+            world: &w,
+            cfg: &cfg,
+            tag: "GER".into(),
+            scripted: None,
+            state_scope: None,
+            country_adjacency: Some(&adj),
+            idea_db: None,
+            from_tag: None,
+        };
+        let check = |text: &str| -> Option<bool> {
+            let (d, i) = snippet(text);
+            let mut v = TriggerVerdict::default();
+            ctx.eval_block(&d, i, &mut v)
+        };
+        assert_eq!(check("is_neighbor_of = POL"), Some(true));
+        assert_eq!(check("is_neighbor_of = SOV"), Some(false));
+        assert_eq!(check("is_claimed_by = GER"), None, "needs state scope");
+        assert_eq!(check("has_state_category = metropolis"), None, "needs state scope");
+        assert_eq!(check("has_opinion_modifier = { target = POL modifier = mod_x }"), Some(true));
+        assert_eq!(check("has_opinion = { target = POL value > 20 }"), Some(true));
+        assert_eq!(check("has_opinion = { target = POL value > 30 }"), Some(false));
+        assert_eq!(check("has_event_target = saved"), Some(true));
+        assert_eq!(check("all_other_country = { original_tag = POL }"), Some(true));
+        assert_eq!(
+            check("any_country_with_original_tag = { original_tag_to_check = POL original_tag = POL }"),
+            Some(true)
+        );
+        assert_eq!(
+            check("count_triggers = { amount = 2 is_neighbor_of = POL exists = yes }"),
+            Some(true)
+        );
+
+        // state-scoped forms
+        let state_ctx = TriggerCtx {
+            world: &w,
+            cfg: &cfg,
+            tag: "GER".into(),
+            scripted: None,
+            state_scope: Some(64),
+            country_adjacency: Some(&adj),
+            idea_db: None,
+            from_tag: None,
+        };
+        let check_state = |text: &str| -> Option<bool> {
+            let (d, i) = snippet(text);
+            let mut v = TriggerVerdict::default();
+            state_ctx.eval_block(&d, i, &mut v)
+        };
+        assert_eq!(check_state("is_claimed_by = GER"), Some(true));
+        assert_eq!(check_state("has_state_category = metropolis"), Some(true));
+
+        // is_guaranteed_by reads the guarantor's state
+        let pol_ctx = TriggerCtx {
+            world: &w,
+            cfg: &cfg,
+            tag: "POL".into(),
+            scripted: None,
+            state_scope: None,
+            country_adjacency: Some(&adj),
+            idea_db: None,
+            from_tag: None,
+        };
+        let (d, i) = snippet("is_guaranteed_by = GER");
+        let mut v = TriggerVerdict::default();
+        assert_eq!(pol_ctx.eval_block(&d, i, &mut v), Some(true));
     }
 }
