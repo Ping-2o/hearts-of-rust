@@ -249,6 +249,12 @@ impl Registry {
         self.definition(name).map(|d| d.type_id)
     }
 
+    /// Category bitmask of a ModifierType (`CPdxModifierDefinition.categories`,
+    /// `+0x4c`; `0xffffff` = all categories). Returns `0` for unknown types.
+    pub fn category_bits(&self, type_id: u32) -> u32 {
+        self.definition_by_type(type_id).map(|d| d.categories).unwrap_or(0)
+    }
+
     /// Case-insensitive type lookup (matching the engine's case-insensitive
     /// lexer token table, e.g. `army_org_Factor` -> `army_org_factor`).
     pub fn type_of_ci(&self, name: &str) -> Option<u32> {
@@ -369,6 +375,66 @@ impl ModifierSet {
     /// Accumulate every entry of `other` at scale `1.0`.
     pub fn merge(&mut self, other: &ModifierSet) {
         self.merge_scaled(other, 1.0);
+    }
+
+    /// Accumulate a fixed-point delta then clamp the stored value into
+    /// `[floor_fp, cap_fp]` (either bound optional).
+    ///
+    /// HOI4 applies a number of hard caps when a modifier is consumed, not
+    /// when it is stored (e.g. consumer-goods ratio clamp `0.10..=1.0`,
+    /// `SUPPLY_ORG_MAX_CAP`, research-speed floor). This helper keeps the
+    /// aggregation additive (the `CPdxModifier::AddModifier` semantics
+    /// verified at `sub_101132aa0` / `sub_101132840`) and applies the cap
+    /// exactly once, at read time.
+    pub fn add_delta_capped(
+        &mut self,
+        type_id: u32,
+        delta_fp: i64,
+        floor_fp: Option<i64>,
+        cap_fp: Option<i64>,
+    ) {
+        self.add_delta(type_id, delta_fp);
+        let Some(cur) = self.entries.get(&type_id).copied() else {
+            return;
+        };
+        let mut v = cur;
+        if let Some(floor) = floor_fp {
+            v = v.max(floor);
+        }
+        if let Some(cap) = cap_fp {
+            v = v.min(cap);
+        }
+        if v == 0 {
+            self.entries.remove(&type_id);
+        } else {
+            self.entries.insert(type_id, v);
+        }
+    }
+
+    /// Value of `type_id` clamped to `[min, max]` (float form).
+    pub fn value_clamped(&self, type_id: u32, min: f64, max: f64) -> f64 {
+        self.value(type_id).clamp(min, max)
+    }
+
+    /// Group the set's values by the definition category bits
+    /// (`CPdxModifierDefinition.categories`, `+0x4c`). A modifier may carry
+    /// several category bits, so it contributes to each matching group.
+    /// Returns `bit index -> summed float value` for every non-empty group.
+    pub fn grouped_by_category(&self, reg: &Registry) -> std::collections::BTreeMap<u32, f64> {
+        let mut groups: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
+        for (&type_id, &val) in &self.entries {
+            let mask = reg.category_bits(type_id);
+            let mut bit = 0u32;
+            let mut m = mask;
+            while m != 0 {
+                if m & 1 != 0 {
+                    *groups.entry(bit).or_insert(0.0) += val as f64 / SCALE as f64;
+                }
+                m >>= 1;
+                bit += 1;
+            }
+        }
+        groups
     }
 
     /// Sorted insert semantics of ReadModifier's binary search

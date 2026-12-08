@@ -212,7 +212,7 @@ fn modifier_blocks_resolve_across_shipped_data() {
     let mut blocks = 0usize;
     let mut entries = 0usize;
 
-    let mut dirs: Vec<PathBuf> = vec![
+    let dirs: Vec<PathBuf> = vec![
         common.join("ideas"),
         common.join("country_leader"),
         common.join("bop"),
@@ -264,6 +264,12 @@ fn modifier_blocks_resolve_across_shipped_data() {
     //  - exotic composed families not yet modeled: special-project tags,
     //    ship hulls / plane airframes, sub-unit categories, spirit
     //    category types
+    //  - members the engine's ModifierType table does not define but the
+    //    shipped data still uses (dead / legacy-handled members, all
+    //    ignored with the engine's non-strict "Unknown modifier" path):
+    //    mastery gain factors, energy gain, local coal, army non-core
+    //    attack/defence (BN: no AddDefinition site in sub_1007c3210 and no
+    //    common/modifier_definitions entry defines them)
     //  - idea-block members that are not modifiers:
     //    custom_modifier_tooltip, hidden_modifier
     let known_unresolved: &[&str] = &[
@@ -287,6 +293,12 @@ fn modifier_blocks_resolve_across_shipped_data() {
         "production_cost_max_ship_hull_cruiser",
         "production_cost_max_ship_hull_heavy",
         "production_cost_max_ship_hull_carrier",
+        "energy_gain_factor",
+        "land_mastery_gain_factor",
+        "naval_mastery_gain_factor",
+        "local_resources_coal_factor",
+        "army_non_core_attack_factor",
+        "army_non_core_defence_factor",
     ];
     let unexpected: Vec<_> = unresolved
         .keys()
@@ -326,4 +338,36 @@ fn modifier_set_aggregation_helpers() {
     // Canceling delta removes entry cleanly
     base.add_f64(rsf, -0.05);
     assert_eq!(base.get(rsf), None);
+}
+
+#[test]
+fn modifier_category_grouping_and_caps() {
+    let reg = Registry::new();
+    // research_speed_factor: categories 0x1008 (bits 3 and 12)
+    let rsf = reg.type_of("research_speed_factor").unwrap();
+    assert_eq!(reg.category_bits(rsf), 0x1008);
+    // "none": all 24 category bits
+    let none = reg.type_of("none").unwrap();
+    assert_eq!(reg.category_bits(none), 0xff_ffff);
+
+    let mut set = cw_modifier::ModifierSet::default();
+    set.add_f64(rsf, 0.10);
+    set.add_f64(none, 0.05);
+    let groups = set.grouped_by_category(&reg);
+    // bit 3 (0x8) and bit 12 (0x1000) each get research 0.10 + none 0.05
+    assert!((groups[&3] - 0.15).abs() < 1e-6);
+    assert!((groups[&12] - 0.15).abs() < 1e-6);
+    // every other of the 24 bits only sees "none"
+    assert!((groups[&0] - 0.05).abs() < 1e-6);
+
+    // Read-time cap: additive accumulation, then a single clamp.
+    let mut capped = cw_modifier::ModifierSet::default();
+    capped.add_delta_capped(rsf, 40_000, None, Some(SCALE)); // +0.4, cap 1.0
+    capped.add_delta_capped(rsf, 90_000, None, Some(SCALE)); // +0.9 -> 1.3 -> capped 1.0
+    assert_eq!(capped.get(rsf), Some(SCALE));
+    // Floor applies before the cap.
+    capped.add_delta_capped(rsf, -200_000, Some(10_000), Some(SCALE));
+    assert_eq!(capped.get(rsf), Some(10_000));
+    // Clamped float read.
+    assert!((capped.value_clamped(rsf, 0.0, 0.5) - 0.10).abs() < 1e-6);
 }

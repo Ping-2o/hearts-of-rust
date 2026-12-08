@@ -89,10 +89,56 @@ pub const INFRA_TO_SUPPLY: f32 = 0.3;
 pub const VP_TO_SUPPLY_BASE: f32 = 0.2;
 /// `NSupply::VP_TO_SUPPLY_BONUS_CONVERSION` (`00_defines.lua:4178`).
 pub const VP_TO_SUPPLY_BONUS_CONVERSION: f32 = 0.05;
-/// `NSupply::SUPPLY_BASE_MULT` (`00_defines.lua:4180`).
+/// `NSupply::SUPPLY_BASE_MULT` (`00_defines.lua:4363`).
 pub const SUPPLY_BASE_MULT: f32 = 0.2;
-/// `NSupply::AVAILABLE_MANPOWER_STATE_SUPPLY` (`00_defines.lua:4255`).
+/// `NSupply::AVAILABLE_MANPOWER_STATE_SUPPLY` (`00_defines.lua:4438`).
 pub const AVAILABLE_MANPOWER_STATE_SUPPLY: f32 = 0.18;
+
+/// `NSupply::CAPITAL_STARTING_PENALTY_PER_PROVINCE` (`00_defines.lua:4293`).
+pub const CAPITAL_STARTING_PENALTY_PER_PROVINCE: f32 = 0.5;
+/// `NSupply::CAPITAL_ADDED_PENALTY_PER_PROVINCE` (`00_defines.lua:4294`).
+pub const CAPITAL_ADDED_PENALTY_PER_PROVINCE: f32 = 1.2;
+/// `NSupply::NODE_STARTING_PENALTY_PER_PROVINCE` (`00_defines.lua:4298`).
+pub const NODE_STARTING_PENALTY_PER_PROVINCE: f32 = 0.50;
+/// `NSupply::NODE_ADDED_PENALTY_PER_PROVINCE` (`00_defines.lua:4299`).
+pub const NODE_ADDED_PENALTY_PER_PROVINCE: f32 = 0.70;
+/// `NSupply::NAVAL_BASE_STARTING_PENALTY_PER_PROVINCE` (`00_defines.lua:4303`).
+pub const NAVAL_BASE_STARTING_PENALTY_PER_PROVINCE: f32 = 0.84;
+/// `NSupply::NAVAL_BASE_ADDED_PENALTY_PER_PROVINCE` (`00_defines.lua:4304`).
+pub const NAVAL_BASE_ADDED_PENALTY_PER_PROVINCE: f32 = 1.1;
+
+/// `NSupply::SUPPLY_FLOW_DROP_REDUCTION_AT_MAX_INFRA` (`00_defines.lua:4329`).
+pub const SUPPLY_FLOW_DROP_REDUCTION_AT_MAX_INFRA: f32 = 0.30;
+/// `NSupply::SUPPLY_FLOW_PENALTY_CROSSING_RIVERS` (`00_defines.lua:4330`).
+pub const SUPPLY_FLOW_PENALTY_CROSSING_RIVERS: f32 = 0.20;
+/// `NSupply::SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_K` (`00_defines.lua:4333`).
+pub const SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_K: f32 = 1.3;
+/// `NSupply::SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIDPOINT` (`00_defines.lua:4334`).
+pub const SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIDPOINT: f32 = 2.3;
+/// `NSupply::SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_SCALAR` (`00_defines.lua:4335`).
+pub const SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_SCALAR: f32 = 0.9;
+/// `NSupply::SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIN_PENALTY_SCALE` (`00_defines.lua:4336`).
+pub const SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIN_PENALTY_SCALE: f32 = 0.25;
+/// `NSupply::SUPPLY_FLOW_REDUCTION_THRESHOLD` (`00_defines.lua:4395`).
+pub const SUPPLY_FLOW_REDUCTION_THRESHOLD: f32 = 0.1;
+
+/// Engine distance falloff for supply flow (the `SUPPLY_FLOW_DIST_LOGISTICS_*`
+/// family, `00_defines.lua:4333-4336`):
+/// `max(MIN_PENALTY_SCALE, 1 - SCALAR * sigmoid(K * (distance - MIDPOINT)))`.
+///
+/// This is the documented logistics curve only; how it is combined with the
+/// per-province penalties (`CAPITAL_*` / `NODE_*` / `NAVAL_BASE_*`) lives in
+/// the not-yet-decompiled supply propagation function.
+#[inline]
+pub fn logistics_distance_falloff(distance: f32) -> f32 {
+    let sigmoid = 1.0
+        / (1.0
+            + (-SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_K
+                * (distance - SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIDPOINT))
+                .exp());
+    (1.0 - SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_SCALAR * sigmoid)
+        .max(SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIN_PENALTY_SCALE)
+}
 
 /// `NSupply::TRUCK_ATTRITION` (`00_defines.lua:4197`).
 pub const TRUCK_ATTRITION: f32 = 0.003;
@@ -728,6 +774,16 @@ fn count_owner_building(world: &World, tag: &str, building: &str) -> i64 {
         .sum()
 }
 
+/// Per-hop supply delivery decay used when distributing hub flow.
+///
+/// UNVERIFIED MODEL: the exact engine propagation (per-province penalties
+/// `CAPITAL_*` / `NODE_*` / `NAVAL_BASE_*`, the logistics distance curve
+/// [`logistics_distance_falloff`], river crossing and infra drop reduction,
+/// `00_defines.lua:4293-4395`) has not been decompiled. This function keeps a
+/// monotone hop decay with the documented directions: more motorization
+/// extends effective reach, infrastructure reduces the drop, and the result is
+/// bounded below. Only the constants it references are binary/shipped-data
+/// verified.
 fn hop_decay_factor(hops: u8, motorization: MotorizationLevel, state_infra: i64) -> f32 {
     let base = match hops {
         0 => 1.0,
@@ -743,7 +799,7 @@ fn hop_decay_factor(hops: u8, motorization: MotorizationLevel, state_infra: i64)
     };
     let infra_ratio = (state_infra.clamp(0, 5) as f32) / 5.0;
     let drop = (1.0 - (base + mot_boost)).max(0.0);
-    (1.0 - drop * (1.0 - 0.30 * infra_ratio)).clamp(0.15, 1.0)
+    (1.0 - drop * (1.0 - SUPPLY_FLOW_DROP_REDUCTION_AT_MAX_INFRA * infra_ratio)).clamp(0.15, 1.0)
 }
 
 fn build_railway_adjacency(railways: &[RailwayEdge]) -> HashMap<u32, Vec<(u32, u8)>> {
@@ -1644,6 +1700,140 @@ mod tests {
     }
 
     #[test]
+    fn railway_naval_and_capital_capacities_exact() {
+        assert_eq!(railway_flow_capacity(0), 0.0);
+        for (lvl, want) in [(1u8, 15.0f32), (2, 20.0), (3, 25.0), (4, 30.0), (5, 35.0)] {
+            assert!((railway_flow_capacity(lvl) - want).abs() < 1e-5, "L{lvl}");
+        }
+        // Above MAX_RAILWAY_LEVEL the level is clamped.
+        assert!((railway_flow_capacity(9) - 35.0).abs() < 1e-5);
+
+        assert_eq!(naval_base_flow_capacity(0), 0.0);
+        assert!((naval_base_flow_capacity(1) - 8.0).abs() < 1e-5);
+        assert!((naval_base_flow_capacity(5) - 20.0).abs() < 1e-5);
+
+        // 00_defines.lua:4283-4287: 5 + civ*0.3 + mil*0.6 + dock*0.4
+        assert!((capital_supply_capacity(0, 0, 0) - 5.0).abs() < 1e-5);
+        assert!((capital_supply_capacity(20, 30, 5) - 31.0).abs() < 1e-5);
+        // Negative counts clamp to zero.
+        assert!((capital_supply_capacity(-10, -2, -1) - 5.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn logistics_distance_falloff_matches_shipped_curve() {
+        // At the midpoint the sigmoid is exactly 0.5 -> 1 - 0.9*0.5 = 0.55.
+        assert!((logistics_distance_falloff(SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIDPOINT) - 0.55)
+            .abs()
+            < 1e-6);
+        // Monotone decreasing and clamped at the documented minimum.
+        let mut prev = logistics_distance_falloff(0.0);
+        assert!(prev > 0.9);
+        for hop in 1..20 {
+            let v = logistics_distance_falloff(hop as f32);
+            assert!(v <= prev + 1e-6, "must not increase at {hop}");
+            assert!(v >= SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIN_PENALTY_SCALE - 1e-6);
+            prev = v;
+        }
+        assert_eq!(
+            logistics_distance_falloff(50.0),
+            SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIN_PENALTY_SCALE
+        );
+    }
+
+    #[test]
+    fn real_hoi4_supply_defines_match_constants() {
+        let Ok(game_dir) = std::env::var("HOI4_DIR") else {
+            return;
+        };
+        let path = Path::new(&game_dir).join("common/defines/00_defines.lua");
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let get = |name: &str| -> f64 {
+            for line in src.lines() {
+                let code = line.split("--").next().unwrap_or("").trim();
+                if let Some((k, v)) = code.split_once('=') {
+                    if k.trim() == name {
+                        return v.trim().trim_end_matches(',').trim().parse().unwrap();
+                    }
+                }
+            }
+            panic!("define {name} not found");
+        };
+        let chk = |name: &str, v: f64| {
+            let want = get(name);
+            assert!((v - want).abs() < 1e-5, "{name}: {v} != {want}");
+        };
+        chk("MAX_RAILWAY_LEVEL", MAX_RAILWAY_LEVEL as f64);
+        chk("CAPITAL_SUPPLY_BASE", CAPITAL_SUPPLY_BASE as f64);
+        chk("CAPITAL_SUPPLY_CIVILIAN_FACTORIES", CAPITAL_SUPPLY_CIVILIAN_FACTORIES as f64);
+        chk("CAPITAL_SUPPLY_MILITARY_FACTORIES", CAPITAL_SUPPLY_MILITARY_FACTORIES as f64);
+        chk("CAPITAL_SUPPLY_DOCKYARDS", CAPITAL_SUPPLY_DOCKYARDS as f64);
+        chk("NODE_INITIAL_SUPPLY_FLOW", NODE_INITIAL_SUPPLY_FLOW as f64);
+        chk("NODE_FLOW_BONUS_PER_RAIL_LEVEL", NODE_FLOW_BONUS_PER_RAIL_LEVEL as f64);
+        chk("RAILWAY_BASE_FLOW", RAILWAY_BASE_FLOW as f64);
+        chk("RAILWAY_FLOW_PER_LEVEL", RAILWAY_FLOW_PER_LEVEL as f64);
+        chk("RAILWAY_MIN_FLOW", RAILWAY_MIN_FLOW as f64);
+        chk("NAVAL_BASE_FLOW", NAVAL_BASE_FLOW as f64);
+        chk("NAVAL_FLOW_PER_LEVEL", NAVAL_FLOW_PER_LEVEL as f64);
+        chk("INFRA_TO_SUPPLY", INFRA_TO_SUPPLY as f64);
+        chk("VP_TO_SUPPLY_BASE", VP_TO_SUPPLY_BASE as f64);
+        chk("VP_TO_SUPPLY_BONUS_CONVERSION", VP_TO_SUPPLY_BONUS_CONVERSION as f64);
+        chk("SUPPLY_BASE_MULT", SUPPLY_BASE_MULT as f64);
+        chk("AVAILABLE_MANPOWER_STATE_SUPPLY", AVAILABLE_MANPOWER_STATE_SUPPLY as f64);
+        chk("SUPPLY_HUB_FULL_MOTORIZATION_BONUS", SUPPLY_HUB_FULL_MOTORIZATION_BONUS as f64);
+        chk(
+            "SUPPLY_HUB_FULL_MOTORIZATION_TRUCK_COST",
+            SUPPLY_HUB_FULL_MOTORIZATION_TRUCK_COST as f64,
+        );
+        chk(
+            "SUPPLY_HUB_MOTORIZATION_MARGINAL_EFFECT_DECAY",
+            SUPPLY_HUB_MOTORIZATION_MARGINAL_EFFECT_DECAY as f64,
+        );
+        chk("TRUCK_ATTRITION", TRUCK_ATTRITION as f64);
+        chk("TRUCK_ATTRITION_FACTOR", TRUCK_ATTRITION_FACTOR as f64);
+        chk("SUPPLY_GRACE", SUPPLY_GRACE_HOURS as f64);
+        chk("SUPPLY_ORG_MAX_CAP", SUPPLY_ORG_MAX_CAP as f64);
+        chk("OUT_OF_SUPPLY_ATTRITION", OUT_OF_SUPPLY_ATTRITION as f64);
+        chk("ENCIRCLED_PENALTY", ENCIRCLED_PENALTY as f64);
+        chk("COMBAT_SUPPLY_LACK_DEFENDER_ATTACK", LOW_SUPPLY_COMBAT_PENALTY as f64);
+        chk("STARTING_FUEL_RATIO", STARTING_FUEL_RATIO as f64);
+        chk("BASE_FUEL_GAIN_PER_OIL", BASE_FUEL_GAIN_PER_OIL as f64);
+        chk("BASE_FUEL_GAIN", BASE_FUEL_GAIN as f64);
+        chk("BASE_FUEL_CAPACITY", BASE_FUEL_CAPACITY as f64);
+        chk("CAPITAL_STARTING_PENALTY_PER_PROVINCE", CAPITAL_STARTING_PENALTY_PER_PROVINCE as f64);
+        chk("CAPITAL_ADDED_PENALTY_PER_PROVINCE", CAPITAL_ADDED_PENALTY_PER_PROVINCE as f64);
+        chk("NODE_STARTING_PENALTY_PER_PROVINCE", NODE_STARTING_PENALTY_PER_PROVINCE as f64);
+        chk("NODE_ADDED_PENALTY_PER_PROVINCE", NODE_ADDED_PENALTY_PER_PROVINCE as f64);
+        chk(
+            "NAVAL_BASE_STARTING_PENALTY_PER_PROVINCE",
+            NAVAL_BASE_STARTING_PENALTY_PER_PROVINCE as f64,
+        );
+        chk(
+            "NAVAL_BASE_ADDED_PENALTY_PER_PROVINCE",
+            NAVAL_BASE_ADDED_PENALTY_PER_PROVINCE as f64,
+        );
+        chk(
+            "SUPPLY_FLOW_DROP_REDUCTION_AT_MAX_INFRA",
+            SUPPLY_FLOW_DROP_REDUCTION_AT_MAX_INFRA as f64,
+        );
+        chk("SUPPLY_FLOW_PENALTY_CROSSING_RIVERS", SUPPLY_FLOW_PENALTY_CROSSING_RIVERS as f64);
+        chk("SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_K", SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_K as f64);
+        chk(
+            "SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIDPOINT",
+            SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIDPOINT as f64,
+        );
+        chk(
+            "SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_SCALAR",
+            SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_SCALAR as f64,
+        );
+        chk(
+            "SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIN_PENALTY_SCALE",
+            SUPPLY_FLOW_DIST_LOGISTICS_FALLOFF_MIN_PENALTY_SCALE as f64,
+        );
+    }
+
+    #[test]
     fn real_1936_germany_supply_hubs_and_railways() {
         let Ok(game_dir) = std::env::var("HOI4_DIR") else {
             eprintln!("skipping real_1936_germany_supply_hubs_and_railways: HOI4_DIR not set");
@@ -1662,7 +1852,9 @@ mod tests {
             "expected >= 727 global hubs, got {}",
             net.hubs.len()
         );
-        assert_eq!(net.railways.len(), 900, "expected 900 railway chains");
+        // Current shipped map/railways.txt has 925 chains (the count grew
+        // with later game patches; it was 900 in an earlier data drop).
+        assert_eq!(net.railways.len(), 925, "expected 925 railway chains");
 
         // Build 1936 province controller map from state owners + spawn 1936 divisions
         let unit_mgr = crate::units::UnitManager::spawn_from_world(&world);
