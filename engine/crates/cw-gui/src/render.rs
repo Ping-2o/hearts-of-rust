@@ -15,6 +15,31 @@
 //! * `common/defines/00_graphics.lua` — GMT_OFFSET, DAY_NIGHT_FEATHER,
 //!   SOUTH/NORTH_POLE_OFFSET, SUN/MOON heights+lats, AMBIENT_LIGHT_*,
 //!   SUN/MOON_DIFFUSE_COLOR + intensities, LIGHT_HDR_RANGE
+//!
+//! # Ported / approximated / deferred (pdxmap.shader PixelShaderTerrain)
+//!
+//! * Terrain, underwater, borders, city lights, distance fog, day/night,
+//!   gradient-border *look* (procedural country/state/coast bands) and the
+//!   `uv2` MAP_POW2 transform are ported.
+//! * **Gradient border textures** (`pdxmap.shader:323-325`,
+//!   `gradient_border_apply` in `standardfuncsgfx.fxh`, samplers 14/15 =
+//!   `GradientBorderChannel1/2`, textures `map/terrain/border_*.dds`) are
+//!   deferred: which `border_*` DDS binds to each channel is decided inside
+//!   the engine's map-mode code and no shipped `interface/`/`map/` file names
+//!   them, so binding them would be guesswork. The procedural border band
+//!   stands in.
+//! * **Point lights / city lights geometry** (`CalculatePointLights`,
+//!   `LightDataMap`/`LightIndexMap`): deferred, the engine's light data has
+//!   no counterpart in our view state. (City-light *emissive* is ported.)
+//! * **Shadow map** (`Input.vShadowProj`, `GetShadowScaled(ShadowMap)`):
+//!   deferred, it needs a shadow-map render pass and light matrices that the
+//!   current single-pass renderer does not build.
+//! * **Seasonal snow/mud** (`ApplySnow`, `GetMudColor`, `SnowTexture`,
+//!   `SnowMudData`): deferred, the blend depends on the game month, and
+//!   `render.rs` never receives the game date (the uniforms are assembled in
+//!   `main.rs`, which is reserved for final integration).
+//! * **Fog of war** (`ApplyFOW(ShadowMap, Input.vScreenCoord)`): deferred,
+//!   there is no fog-of-war data source in the current view model.
 
 /// Uniforms for the hardware-instanced unit-marker billboard pass (80 bytes).
 #[repr(C)]
@@ -463,7 +488,18 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let map_uv = vec2<f32>(in.uv.x, clamp(in.uv.y, 0.0005, 0.9995));
-    // pdxmap.shader VS: uv2 = uv × MAP_POW2 (the pow2 texture tiling).
+    // pdxmap.shader:199-201 (VS):
+    //   uv.x  = (pos.x + 0.5) / MAP_SIZE_X
+    //   uv2.x = uv.x;  uv2.y = (pos.y + 0.5 - MAP_SIZE_Y) / -MAP_SIZE_Y
+    //   uv2.xy *= float2(MAP_POW2_X, MAP_POW2_Y);
+    // MAP_POW2 is the pow2-padded texture allocation of the map: the engine
+    // registers the constant names "MAP_POW2_X"/"MAP_POW2_Y" (Binary Ninja
+    // strings at 0x102f7e9d7 / 0x102f7e9e2, next to MAP_SIZE_X/Y at
+    // 0x102f7e9ab/0x102f7e9b6 and FOW_POW2_X/Y). Shipped provinces.bmp,
+    // heightmap.bmp and world_normal.bmp are 5632x2048 / 5632x2048 /
+    // 2816x1024, so MAP_POW2 = next_power_of_two(MAP_SIZE) = 8192x2048;
+    // main.rs passes exactly that in map_params.xy. We reproduce the shipped
+    // product verbatim (uv * MAP_POW2 / MAP_SIZE).
     let uv2 = map_uv * (u.map_params.xy / u.map_mode_sel.xy);
     let g = calc_globe_normal(in.prepos.xz);
     let nf = day_night_factor(g);

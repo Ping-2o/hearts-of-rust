@@ -428,6 +428,10 @@ impl Screen {
         } else if w.is_hidden() {
             return;
         }
+        // `dontrender = yes`: keep layout space but draw nothing.
+        if w.dont_render() {
+            return;
+        }
 
         // 2. Sprite lookup + metadata (`bindings.sprites` overrides `.gui` sprite).
         let sprite_name = if wname.is_empty() {
@@ -1630,6 +1634,12 @@ impl Screen {
         if resolved.is_empty() {
             return 0;
         }
+        // `text_color_code = g` tints the whole box: wrap the expanded text in
+        // that `§` run so any inner code still overrides locally.
+        let resolved = match w.text_color_code() {
+            Some(code) => format!("§{code}{resolved}§!"),
+            None => resolved,
+        };
         let Some(loaded) = ui.load_font_uploaded(font_name, sink) else {
             return 0;
         };
@@ -1678,7 +1688,7 @@ impl Screen {
             &valign,
             clip_horiz,
             w.truncate(),
-            true,
+            w.multiline(),
             scissor,
         )
     }
@@ -2140,6 +2150,10 @@ fn animation_clock_secs() -> f32 {
 
 /// 0-based animation frame of `def` at `time` seconds, honouring
 /// `animation_rate_fps` / `animation_time`, `looping` and `pause_on_loop`.
+///
+/// `play_on_show` (149 shipped uses) is not honoured yet: the retained screen
+/// model has no per-widget "first shown" timestamp, so playback starts on the
+/// shared process clock (`animation_clock_secs`). `pause_on_loop` is.
 fn animation_frame(def: &SpriteDef, frames: u32, time: f32) -> u32 {
     if frames <= 1 || !time.is_finite() || time <= 0.0 {
         return 0;
@@ -3377,7 +3391,24 @@ mod tests {
                         position = { x = 10 y = 10 }
                         size = { width = 40 height = 20 }
                         spriteType = "GFX_spr_a"
-                        tooltip = "MY_TIP"
+                        pdx_tooltip = "MY_TIP"
+                    }
+                    iconType = {
+                        name = "invisible_icon"
+                        position = { x = 60 y = 10 }
+                        size = { width = 40 height = 20 }
+                        spriteType = "GFX_spr_a"
+                        dontrender = yes
+                    }
+                    instantTextBoxType = {
+                        name = "single"
+                        position = { x = 10 y = 70 }
+                        size = { width = 60 height = 40 }
+                        font = "test_font"
+                        text = "AAAA BBBB CCCC DDDD EEEE"
+                        maxWidth = 60
+                        maxHeight = 40
+                        multiline = no
                     }
                     instantTextBoxType = {
                         name = "greet"
@@ -3416,6 +3447,18 @@ mod tests {
         let tip = screen.hovered_tooltip(20.0, 15.0).expect("tooltip");
         assert_eq!(tip.0, "Tip for Germany");
         assert!(screen.text_quads > 0, "dynamic text must emit glyph quads");
+        // `dontrender = yes` widget is laid out but not emitted.
+        assert!(!screen.widgets.iter().any(|w| w.name == "invisible_icon"));
+        // `multiline = no`: every glyph of the long text stays on one line.
+        // Text quads are not recorded in `widget.quads`, so look at the quads
+        // in the text's own region (the only widget below y = 70).
+        let ys: std::collections::BTreeSet<u32> = screen
+            .quads
+            .iter()
+            .filter(|q| q.pos.1 >= 70.0)
+            .map(|q| q.pos.1 as u32)
+            .collect();
+        assert_eq!(ys.len(), 1, "multiline=no must not wrap (ys={ys:?})");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
