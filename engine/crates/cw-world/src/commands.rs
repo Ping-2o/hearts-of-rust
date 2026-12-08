@@ -237,6 +237,10 @@ pub(crate) fn execute_command(
 
     let day = cw_sim::days_from_civil(date.y, date.m, date.d);
     sim.cfg.current_date = Some(date);
+    // Fresh day snapshot for gate evaluation (TAG-scope peers +
+    // state facts) — the SAME builder the daily tick installs, so a
+    // SelectFocus command evaluates exactly what the runtime would.
+    world.install_scope_snapshot(&mut sim.cfg);
 
     match cmd {
         PlayerCommand::SelectFocus(focus_id) => {
@@ -413,6 +417,16 @@ fn apply_select_focus(
     if st.completed_focuses.iter().any(|f| f == focus_id) {
         return Err(format!("focus '{focus_id}' is already completed"));
     }
+    // Never silently discard progress: selecting the active focus is a
+    // no-op, selecting another one requires cancelling first.
+    if st.focus.as_deref() == Some(focus_id) {
+        return Ok(());
+    }
+    if let Some(active) = st.focus.as_deref() {
+        return Err(format!(
+            "focus '{active}' is in progress; cancel it before selecting '{focus_id}'"
+        ));
+    }
     let has_db = !sim.focus_db().trees.is_empty() || !sim.focus_db().shared.is_empty();
     if has_db {
         let Some(f) = sim.focus_db().focus(focus_id) else {
@@ -434,9 +448,17 @@ fn apply_select_focus(
             return Err(format!("mutually exclusive focus blocks '{focus_id}'"));
         }
         let doc = sim.focus_doc(f.doc_id);
+        // Tri-state gates: only an explicit false refuses; an unmodelled
+        // trigger (None) passes with the honesty ledger, matching the
+        // runtime's daily pass instead of blocking forever.
         if let Some(av) = f.available_idx {
-            if !matches!(eval_trigger_public(st, doc, av, &sim.cfg), Some(true)) {
+            if matches!(eval_trigger_public(st, doc, av, &sim.cfg), Some(false)) {
                 return Err(format!("focus '{focus_id}' is not currently available"));
+            }
+        }
+        if let Some(vi) = f.visible_idx {
+            if matches!(eval_trigger_public(st, doc, vi, &sim.cfg), Some(false)) {
+                return Err(format!("focus '{focus_id}' is not currently visible"));
             }
         }
         let carried = st.focus_bank.clamp(0.0, MAX_SAVED_FOCUS_PROGRESS);

@@ -55,6 +55,7 @@ use crate::weight::WeightBlock;
 use crate::{EventDb, FocusDb, GameDate, World};
 use cw_parser::model::Doc;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Lazy decision catalog with parsed documents for `PlayerCommand::TakeDecision`.
 pub struct DecisionRuntimeDb {
@@ -98,6 +99,27 @@ pub const FOCUS_PROGRESS_PEACE: f64 = 1.0;
 pub const FOCUS_PROGRESS_WAR: f64 = 1.0;
 /// `NFocus.MAX_SAVED_FOCUS_PROGRESS` (shipped: 10).
 pub const MAX_SAVED_FOCUS_PROGRESS: f64 = 10.0;
+
+/// Daily focus points: the base peace/war rate plus the
+/// `daily_focus_progress` modifier.
+///
+/// The engine's modifier stack is not modelled yet, so a script-set
+/// country variable of that name is honoured as the modifier surface
+/// (0 = plain 1/day, the shipped behaviour).
+pub fn focus_daily_progress(st: &CountryState, at_war: bool) -> f64 {
+    let base = if at_war { FOCUS_PROGRESS_WAR } else { FOCUS_PROGRESS_PEACE };
+    let bonus = st.variables.get("daily_focus_progress").copied().unwrap_or(0.0);
+    (base + bonus).max(0.0)
+}
+
+/// Cost in focus points: script `cost` × [`FOCUS_POINT_DAYS`], with the
+/// `focus_cost` modifier applied as a percentage (same variable-surface
+/// caveat as [`focus_daily_progress`]).
+pub fn focus_cost_days(st: &CountryState, cost: Option<i64>) -> f64 {
+    let base = cost.unwrap_or(10).max(0) as f64 * FOCUS_POINT_DAYS;
+    let pct = st.variables.get("focus_cost").copied().unwrap_or(0.0);
+    (base * (1.0 + pct / 100.0)).max(0.0)
+}
 /// `NCountry.EVENT_PROCESS_OFFSET` (shipped: 20 — "Events are
 /// checked every X day per country or state").
 pub const EVENT_PROCESS_OFFSET: i64 = 20;
@@ -234,7 +256,7 @@ pub struct PendingEvent {
 /// The focus/event runtime — owned by the tick runner.
 pub struct SimRuntime {
     pub cfg: ExecConfig,
-    focus_docs: Vec<Doc>,
+    focus_docs: Arc<Vec<Doc>>,
     event_docs: Vec<Doc>,
     focus_db: FocusDb,
     event_db: EventDb,
@@ -275,7 +297,8 @@ impl SimRuntime {
         let (focus_db, focus_docs) = if has_game_dir {
             crate::focus::load_focus_db_with_docs(&world.game_dir).map_err(crate::Error)?
         } else {
-            (world.focus_db.clone(), Vec::new())
+            // reuse whatever documents the world already carries
+            (world.focus_db.clone(), world.focus_db.docs.clone())
         };
         let (event_db, event_docs) = if has_game_dir {
             crate::events::load_event_db_with_docs(&world.game_dir).map_err(crate::Error)?
@@ -593,26 +616,9 @@ impl SimRuntime {
         let mut report = DayTickReport::default();
         let day = cw_sim::days_from_civil(date.y, date.m as u32, date.d as u32);
         // the per-day cross-country snapshot (TAG-SCOPE gate
-        // evaluation) + the state facts (state-scope triggers)
-        let peers: BTreeMap<String, CountryState> = world
-            .countries
-            .iter()
-            .filter_map(|(t, c)| c.state.clone().map(|s| (t.clone(), s)))
-            .collect();
-        let facts = crate::exec::StateFacts {
-            buildings: world
-                .states
-                .iter()
-                .map(|(id, s)| (*id, s.buildings.clone()))
-                .collect(),
-            cores: world
-                .states
-                .iter()
-                .map(|(id, s)| (*id, s.cores.clone()))
-                .collect(),
-        };
-        self.cfg.peers = Some(std::sync::Arc::new(peers));
-        self.cfg.state_facts = Some(std::sync::Arc::new(facts));
+        // evaluation) + the state facts (state-scope triggers) —
+        // the SAME builder `execute_command` installs per command
+        world.install_scope_snapshot(&mut self.cfg);
         let tags: Vec<String> = world.countries.keys().cloned().collect();
         for tag in tags {
             let is_player = player_tag.map_or(false, |pt| pt == tag);
@@ -691,9 +697,8 @@ impl SimRuntime {
                 let Some(f) = f else {
                     // Synthetic focus (not in focus_db): progress 1/day against default 70d cost
                     let at_war = !st.wars_with.is_empty();
-                    let inc = if at_war { FOCUS_PROGRESS_WAR } else { FOCUS_PROGRESS_PEACE };
-                    st.focus_progress += inc;
-                    if st.focus_progress >= 10.0 * FOCUS_POINT_DAYS {
+                    st.focus_progress += focus_daily_progress(st, at_war);
+                    if st.focus_progress >= focus_cost_days(st, None) {
                         self.complete_focus(st, &fid);
                         return Some(fid);
                     }
@@ -710,17 +715,31 @@ impl SimRuntime {
                     }
                 }
                 // gates: available → paused (evidence: the +0x2a8
-                // trigger fails → paused; the visible gate second)
+                // trigger fails → paused; the visible gate second).
+                // Tri-state: only an explicit false is invalid; an
+                // unmodelled trigger (None) is passed-with-ledger (the
+                // evaluator recorded it in `skipped_triggers`), never a
+                // permanent freeze.
+                let gate = f
+                    .available_idx
+                    .and_then(|av| eval_trigger_public(st, doc, av, &self.cfg));
+                let invalid = matches!(gate, Some(false));
                 let mut paused = false;
-                if let Some(av) = f.available_idx {
-                    paused = !matches!(eval_trigger_public(st, doc, av, &self.cfg), Some(true));
+                if invalid {
+                    // cancel_if_invalid: drop the focus; continue_if_invalid:
+                    // keep progressing; default: pause in place.
+                    if f.cancel_if_invalid == Some(true) {
+                        st.focus = None;
+                        st.focus_progress = 0.0;
+                        return None;
+                    }
+                    paused = f.continue_if_invalid != Some(true);
                 }
                 if !paused {
                     let at_war = !st.wars_with.is_empty();
-                    let inc = if at_war { FOCUS_PROGRESS_WAR } else { FOCUS_PROGRESS_PEACE };
-                    st.focus_progress += inc;
+                    st.focus_progress += focus_daily_progress(st, at_war);
                 }
-                let cost_days = f.cost.unwrap_or(10) as f64 * FOCUS_POINT_DAYS;
+                let cost_days = focus_cost_days(st, f.cost);
                 if st.focus_progress >= cost_days {
                     self.complete_focus(st, &fid);
                     return Some(fid);
@@ -729,7 +748,7 @@ impl SimRuntime {
             }
             None => {
                 // idle: bank (clamped) + paused — evidence §3 else-branch
-                st.focus_bank += FOCUS_PROGRESS_PEACE;
+                st.focus_bank += focus_daily_progress(st, false);
                 if st.focus_bank > MAX_SAVED_FOCUS_PROGRESS {
                     st.focus_bank = MAX_SAVED_FOCUS_PROGRESS;
                 }
@@ -825,10 +844,11 @@ impl SimRuntime {
             if !mx_ok {
                 continue;
             }
-            // available gate
+            // available gate (tri-state: only an explicit false blocks;
+            // unknown triggers pass with the ledger)
             let doc = &self.focus_docs[f.doc_id];
             if let Some(av) = f.available_idx {
-                if !matches!(eval_trigger_public(&mut st2, doc, av, &self.cfg), Some(true)) {
+                if matches!(eval_trigger_public(&mut st2, doc, av, &self.cfg), Some(false)) {
                     continue;
                 }
             }
@@ -1453,4 +1473,121 @@ fn tag_token(tag: &str) -> i64 {
         h = h.wrapping_mul(16777619);
     }
     h as i32 as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Country, Focus, FocusTree};
+
+    fn doc_from(text: &str) -> Doc {
+        let data = text.as_bytes().to_vec();
+        let parsed = cw_parser::text::parse(&data, 0).expect("test doc parses");
+        Doc {
+            path: "<test>".into(),
+            data,
+            nodes: parsed.nodes,
+            strkeys: parsed.strkeys,
+            binkeys: Vec::new(),
+            fmt: cw_parser::model::Format::Text,
+            start: 0,
+            tokens: cw_tokens::Tokens::default(),
+        }
+    }
+
+    fn gated_sim(focus: Focus) -> (SimRuntime, CountryState) {
+        let doc = doc_from("available = { has_completed_focus = GER_missing }\n");
+        let av = doc
+            .members_ro(doc.root())
+            .find(|m| m.key == Some("available"))
+            .unwrap()
+            .idx;
+        let mut focus = focus;
+        focus.available_idx = Some(av);
+        focus.doc_id = 0;
+
+        let mut world = World::default();
+        world.focus_db.trees.push(FocusTree {
+            id: "german_focus".into(),
+            countries: vec!["GER".into()],
+            focuses: vec![focus],
+            ..Default::default()
+        });
+        world.focus_db.docs = Arc::new(vec![doc]);
+        let st = CountryState {
+            tag: "GER".into(),
+            focus: Some("ger_invalid".into()),
+            ..Default::default()
+        };
+        world.countries.insert(
+            "GER".into(),
+            Country {
+                tag: "GER".into(),
+                name: "Germany".into(),
+                state: Some(st.clone()),
+                ..Default::default()
+            },
+        );
+        let mut sim = SimRuntime::new(&world, &ExecConfig::default(), 7).unwrap();
+        world.install_scope_snapshot(&mut sim.cfg);
+        (sim, st)
+    }
+
+    fn focus_with(flags: (Option<bool>, Option<bool>)) -> Focus {
+        Focus {
+            id: "ger_invalid".into(),
+            cost: Some(10),
+            cancel_if_invalid: flags.0,
+            continue_if_invalid: flags.1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cancel_if_invalid_drops_the_focus() {
+        let (mut sim, mut st) = gated_sim(focus_with((Some(true), None)));
+        assert_eq!(sim.focus_pass(&mut st, "GER", 0, true), None);
+        assert!(st.focus.is_none());
+        assert_eq!(st.focus_progress, 0.0);
+    }
+
+    #[test]
+    fn continue_if_invalid_keeps_progressing() {
+        let (mut sim, mut st) = gated_sim(focus_with((None, Some(true))));
+        assert_eq!(sim.focus_pass(&mut st, "GER", 0, true), None);
+        assert_eq!(st.focus.as_deref(), Some("ger_invalid"));
+        assert_eq!(st.focus_progress, focus_daily_progress(&st, false));
+    }
+
+    #[test]
+    fn default_invalid_pauses_without_freezing_or_dropping() {
+        let (mut sim, mut st) = gated_sim(focus_with((None, None)));
+        assert_eq!(sim.focus_pass(&mut st, "GER", 0, true), None);
+        assert_eq!(st.focus.as_deref(), Some("ger_invalid"));
+        assert_eq!(st.focus_progress, 0.0);
+    }
+
+    #[test]
+    fn unknown_gate_passes_with_ledger() {
+        let (mut sim, mut st) = gated_sim(Focus {
+            id: "ger_invalid".into(),
+            cost: Some(10),
+            ..Default::default()
+        });
+        // replace the doc's gate with an unmodelled trigger
+        let doc = doc_from("available = { some_unmodelled_trigger = yes }\n");
+        let av = doc
+            .members_ro(doc.root())
+            .find(|m| m.key == Some("available"))
+            .unwrap()
+            .idx;
+        sim.focus_db.trees[0].focuses[0].available_idx = Some(av);
+        sim.focus_docs = Arc::new(vec![doc]);
+
+        assert_eq!(sim.focus_pass(&mut st, "GER", 0, true), None);
+        assert_eq!(st.focus.as_deref(), Some("ger_invalid"));
+        // not frozen: progress advanced despite the unknown trigger
+        assert_eq!(st.focus_progress, focus_daily_progress(&st, false));
+        assert!(st.skipped_triggers.contains_key("some_unmodelled_trigger"));
+    }
 }
