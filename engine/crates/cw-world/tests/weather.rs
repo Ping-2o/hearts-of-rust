@@ -46,7 +46,12 @@ fn weather_periods_all_regions() {
             total += 1;
         }
     }
-    assert_eq!(total, 298 * 12, "298 regions × 12 periods");
+    assert!(w.strategic_regions.len() > 250, "sanity: {}", w.strategic_regions.len());
+    assert_eq!(
+        total,
+        w.strategic_regions.len() * 12,
+        "every loaded region × 12 periods"
+    );
 }
 
 #[test]

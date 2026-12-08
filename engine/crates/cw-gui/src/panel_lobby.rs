@@ -2094,14 +2094,29 @@ mod tests {
             );
         }
 
-        // Only the selected major (`GER`) shows `country_shine`.
+        // The shipped `country_entry` template no longer carries a
+        // `country_shine` element (it is absent from interface/*.gui in
+        // this install), so selection is expressed by the `country`
+        // button's active frame: exactly one major card is selected and
+        // it is the default one (GER).
+        let selected: Vec<&ScreenWidget> = screen
+            .widgets
+            .iter()
+            .filter(|w| w.name == "country" && w.frame == 1)
+            .collect();
+        assert_eq!(selected.len(), 1, "exactly one selected major");
+        assert_eq!(selected[0].action_key(), "lobby_tag:GER");
+        // If an interface ever ships the shine element again, it must
+        // still appear at most once, on the selected major.
         let shines: Vec<&ScreenWidget> = screen
             .widgets
             .iter()
             .filter(|w| w.name == "country_shine")
             .collect();
-        assert_eq!(shines.len(), 1);
-        assert_eq!(shines[0].action_key(), "lobby_tag:GER");
+        assert!(shines.len() <= 1, "at most one country_shine");
+        if let Some(s) = shines.first() {
+            assert_eq!(s.action_key(), "lobby_tag:GER");
+        }
 
         // All 7 major cards carry real flags & leader portraits and are not clipped to 120px.
         let flags_with_quads = screen

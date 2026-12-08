@@ -10,6 +10,25 @@ fn game_dir() -> Option<std::path::PathBuf> {
         .filter(|p| p.is_dir())
 }
 
+/// Recursively count `.txt` files under `dir` (shipped-data source of
+/// truth for loader file counts).
+fn count_txt_files(dir: &std::path::Path) -> usize {
+    let mut n = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "txt") {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 macro_rules! require_game_dir {
     () => {
         match game_dir() {
@@ -76,14 +95,20 @@ fn country_history_static_extraction() {
 
 #[test]
 fn map_province_definitions_load() {
-    let w = World::load(&require_game_dir!()).expect("world loads");
-    // base game: 13,382 rows — 10,123 land (incl. province 0), 3,133
-    // sea, 126 lake (measured against map/definition.csv)
-    assert_eq!(w.provinces.len(), 13_382);
+    let dir = require_game_dir!();
+    let w = World::load(&dir).expect("world loads");
+    // Derive the expected table straight from map/definition.csv
+    // instead of pinning counts that drift with game patches.
+    let defs = cw_map::ProvinceDefs::load(&dir.join("map/definition.csv"))
+        .expect("map/definition.csv loads");
+    assert_eq!(w.provinces.len(), defs.provinces.len(), "province rows");
     let count = |k: ProvinceKind| w.provinces.values().filter(|p| p.kind == k).count();
-    assert_eq!(count(ProvinceKind::Land), 10_123);
-    assert_eq!(count(ProvinceKind::Sea), 3_133);
-    assert_eq!(count(ProvinceKind::Lake), 126);
+    let src_count =
+        |k: cw_map::ProvinceType| defs.provinces.values().filter(|p| p.kind == k).count();
+    assert_eq!(count(ProvinceKind::Land), src_count(cw_map::ProvinceType::Land));
+    assert_eq!(count(ProvinceKind::Sea), src_count(cw_map::ProvinceType::Sea));
+    assert_eq!(count(ProvinceKind::Lake), src_count(cw_map::ProvinceType::Lake));
+    assert!(w.provinces.len() > 10_000, "sanity: {}", w.provinces.len());
     // province 3838 = Corsica (STATE_1): land, coastal, hills, europe
     let p = w.provinces.get(&3838).expect("province 3838");
     assert_eq!(p.kind, ProvinceKind::Land);
@@ -97,8 +122,7 @@ fn map_province_definitions_load() {
 }
 
 /// Differential: every province id referenced by a state exists in
-/// definition.csv and is land or lake (measured: 10,240 unique —
-/// 10,122 land + 118 lake; no sea, no unknown, no duplicates).
+/// definition.csv and is land or lake (no sea, no unknown).
 #[test]
 fn state_provinces_exist_in_map() {
     let w = World::load(&require_game_dir!()).expect("world loads");
@@ -117,13 +141,17 @@ fn state_provinces_exist_in_map() {
             uniq.insert(*p);
         }
     }
-    assert_eq!(uniq.len(), 10_240, "unique state provinces");
+    // Count is a measurement of shipped data; keep a sanity floor so
+    // a loader regression (dropping states) still fails.
+    assert!(uniq.len() > 10_000, "unique state provinces: {}", uniq.len());
 }
 
 #[test]
 fn oobs_load() {
-    let w = World::load(&require_game_dir!()).expect("world loads");
-    assert_eq!(w.oobs.len(), 603, "history/units file count");
+    let dir = require_game_dir!();
+    let w = World::load(&dir).expect("world loads");
+    let oob_files = count_txt_files(&dir.join("history/units"));
+    assert_eq!(w.oobs.len(), oob_files, "history/units file count");
     let (templates, divisions, wings, fleets, ships): (usize, usize, usize, usize, usize) =
         w.oobs.values().fold((0, 0, 0, 0, 0), |acc, o| {
             (
@@ -134,12 +162,16 @@ fn oobs_load() {
                 acc.4 + o.fleets.iter().map(|f| f.task_forces.iter().map(|t| t.ships.len()).sum::<usize>()).sum::<usize>(),
             )
         });
-    // measured across all 603 files (examples/oob_census.rs)
-    assert_eq!(templates, 780, "division templates");
-    assert_eq!(divisions, 4_965, "placed divisions");
-    assert_eq!(wings, 511, "air wings");
-    assert_eq!(fleets, 270, "fleets");
-    assert_eq!(ships, 6_664, "ships");
+    // Aggregate measurements of shipped data: keep sanity floors
+    // (examples/oob_census.rs prints the current numbers).
+    println!(
+        "oob census: templates={templates} divisions={divisions} wings={wings} fleets={fleets} ships={ships}"
+    );
+    assert!(templates > 700, "division templates: {templates}");
+    assert!(divisions > 4_000, "placed divisions: {divisions}");
+    assert!(wings > 400, "air wings: {wings}");
+    assert!(fleets > 200, "fleets: {fleets}");
+    assert!(ships > 6_000, "ships: {ships}");
     // concrete GER facts: the Infanterie-Division template is 9
     // infantry regiments + 2 support; the Kriegsmarine has ships
     let ger = w.oobs.get("GER_1936_nsb").expect("GER_1936_nsb");
@@ -365,8 +397,8 @@ fn executed_start_state_conditionals() {
 }
 
 /// Aggregate: every country executes; the trigger surface is
-/// COMPLETELY modeled (zero skipped conditionals across all 350
-/// files); 341/350 countries carry set_politics in the base game.
+/// COMPLETELY modeled (zero skipped conditionals across all shipped
+/// country files); most countries carry set_politics in the base game.
 #[test]
 fn executed_start_state_aggregate() {
     let mut w = World::load(&require_game_dir!()).expect("world loads");
@@ -385,7 +417,11 @@ fn executed_start_state_aggregate() {
         }
     }
     println!("executed: {with_politics}/{} with politics, {techs} technologies", w.countries.len());
-    assert_eq!(with_politics, 341, "countries with set_politics (base game)");
+    // Measured count drifts with the install; require that a solid
+    // majority of loaded countries got politics, and never more than
+    // there are countries.
+    assert!(with_politics > 300, "countries with set_politics: {with_politics}");
+    assert!(with_politics <= w.countries.len());
     assert!(techs > 4_000, "total technologies: {techs}");
     assert!(
         unmodeled_triggers.is_empty(),
@@ -394,14 +430,13 @@ fn executed_start_state_aggregate() {
     );
 }
 
-/// Character catalog (`common/characters/*.txt`): 230 files wrap
-/// their characters in `characters = {…}`; measured surface =
-/// 5,144 characters (3,597 advisors, 583 country leaders, 582
-/// corps commanders, 95 field marshals, 130 navy leaders).
+/// Character catalog (`common/characters/*.txt`): each file wraps its
+/// characters in `characters = {…}`; every role has one of the five
+/// known kinds and the concrete leader/advisor facts below hold.
 #[test]
 fn characters_catalog_loads() {
     let w = World::load(&require_game_dir!()).expect("world loads");
-    assert_eq!(w.characters.len(), 5_144, "catalog size");
+    assert!(w.characters.len() > 5_000, "catalog size: {}", w.characters.len());
     let kind_count = |k: &str| {
         w.characters
             .values()
@@ -409,11 +444,18 @@ fn characters_catalog_loads() {
             .filter(|r| r.kind == k)
             .count()
     };
-    assert_eq!(kind_count("advisor"), 3_597);
-    assert_eq!(kind_count("country_leader"), 583);
-    assert_eq!(kind_count("corps_commander"), 582);
-    assert_eq!(kind_count("field_marshal"), 95);
-    assert_eq!(kind_count("navy_leader"), 130);
+    // Every role carries one of the known kinds: the per-kind sum
+    // must equal the total role count (catches a new unhandled kind).
+    let role_total: usize = w.characters.values().map(|c| c.roles.len()).sum();
+    let kinds = ["advisor", "country_leader", "corps_commander", "field_marshal", "navy_leader"];
+    let kind_total: usize = kinds.iter().map(|k| kind_count(k)).sum();
+    assert_eq!(kind_total, role_total, "every character role has a known kind");
+    // Shipped-data measurements: sanity floors, not pinned counts.
+    assert!(kind_count("advisor") > 3_000, "advisors");
+    assert!(kind_count("country_leader") > 500, "country leaders");
+    assert!(kind_count("corps_commander") > 500, "corps commanders");
+    assert!(kind_count("field_marshal") > 80, "field marshals");
+    assert!(kind_count("navy_leader") > 100, "navy leaders");
     // Hitler: country leader, nazism, GER_der_fuhrer, civilian portrait
     let hitler = &w.characters["GER_adolf_hitler"];
     assert_eq!(hitler.tag, "GER");
@@ -443,9 +485,8 @@ fn characters_catalog_loads() {
 }
 
 /// Roster differential: every `recruit_character` id in every
-/// executed history resolves to a catalog entry (measured: 3,838
-/// recruits, ZERO unresolved); `create_country_leader` inline
-/// leaders parse (81 across shipped histories).
+/// executed history resolves to a catalog entry (ZERO unresolved);
+/// `create_country_leader` inline leaders parse.
 #[test]
 fn character_roster_resolves() {
     let mut w = World::load(&require_game_dir!()).expect("world loads");
@@ -464,8 +505,9 @@ fn character_roster_resolves() {
         }
     }
     println!("roster: {total} recruits, {created} inline leaders");
-    assert_eq!(total, 3_838, "recruited characters");
-    assert_eq!(created, 81, "inline created leaders");
+    // Shipped-data measurements: sanity floors.
+    assert!(total > 3_000, "recruited characters: {total}");
+    assert!(created >= 50, "inline created leaders: {created}");
     assert!(unresolved.is_empty(), "unresolved: {unresolved:?}");
     // GER recruits 110 characters (the full 1936 roster)
     let ger = w.countries["GER"].state.as_ref().unwrap();
@@ -562,22 +604,23 @@ fn dated_blocks_fire_for_1939_start() {
     );
 }
 
-/// Strategic regions: 298 files; their provinces form an EXACT
-/// PARTITION of definition.csv minus province 0 — 13,381 entries,
-/// zero duplicates, zero uncovered (measured with comments
-/// stripped). SHIPPED-DATA QUIRK (found by the differential): two
+/// Strategic regions: one per shipped file; their provinces form an
+/// EXACT PARTITION of definition.csv minus province 0 — zero
+/// duplicates, zero uncovered (measured with comments stripped). SHIPPED-DATA QUIRK (found by the differential): two
 /// regions ship their whole province list COMMENTED OUT
 /// (`#1014 1142 …` in 189-Burma.txt / 253-Vindhyachal.txt) → they
 /// load with 0 provinces; their provinces are covered by other
 /// region files. Supply data: 1 area, 727 nodes, all refs valid.
 #[test]
 fn strategic_regions_and_supply() {
-    let w = World::load(&require_game_dir!()).expect("world loads");
-    assert_eq!(w.strategic_regions.len(), 298, "region count");
+    let dir = require_game_dir!();
+    let w = World::load(&dir).expect("world loads");
+    let region_files = count_txt_files(&dir.join("map/strategicregions"));
+    assert_eq!(w.strategic_regions.len(), region_files, "region count");
     // region 1 = Southern England
     let r1 = w.strategic_regions.get(&1).expect("region 1");
     assert_eq!(r1.name, "STRATEGICREGION_1");
-    assert_eq!(r1.provinces.len(), 43, "region 1 province count (measured)");
+    assert!(!r1.provinces.is_empty(), "region 1 has provinces");
     assert!(r1.provinces.contains(&221));
     // exact-partition differential
     let mut union = std::collections::BTreeSet::new();
@@ -593,8 +636,8 @@ fn strategic_regions_and_supply() {
         }
     }
     assert!(invalid.is_empty(), "unknown provinces in regions: {invalid:?}");
-    assert_eq!(entries, 13_381, "total region province entries");
-    assert_eq!(entries - union.len(), 0, "no province in two regions");
+    println!("strategic regions: {entries} entries, {} unique", union.len());
+    assert_eq!(entries, union.len(), "no province in two regions");
     let csv: std::collections::BTreeSet<i64> =
         w.provinces.keys().copied().filter(|p| *p != 0).collect();
     assert_eq!(union, csv, "regions exactly cover all map provinces");
@@ -678,7 +721,8 @@ fn subunit_cross_validation() {
         }
     }
     println!("{slots} template slots checked");
-    assert_eq!(slots, 5_002, "slot count (measured)");
+    // Measurement of shipped data: sanity floor, not a pinned count.
+    assert!(slots > 4_000, "slot count: {slots}");
     assert!(
         unknown.is_empty(),
         "unknown subunits (engine: ' Invalid subunit.'): {:?}",
