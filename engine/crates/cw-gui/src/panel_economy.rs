@@ -215,10 +215,10 @@ pub fn build_production_screen(
     }
 
     let econ = compute_country_economy(world, tag);
-    let used_mil: u32 = lines
-        .iter()
-        .map(|l| l.active_factories.max(l.requested_factories).max(0) as u32)
-        .sum();
+    // Real assigned factories only: `active_factories` is rebalanced against the
+    // country's military-factory pool, so the header can never exceed the total.
+    let used_mil: u32 = lines.iter().map(|l| l.active_factories.max(0) as u32).sum();
+    let used_mil = used_mil.min(econ.total_mil);
     let view_state = view_state_for_tag(world, tag);
     let mut bindings = GuiBindings::default();
 
@@ -269,7 +269,7 @@ pub fn build_production_screen(
     // Replace static placeholder "110" filter counts with live category counts.
     let (mut eq_fac, mut arm_fac, mut air_fac) = (0u32, 0u32, 0u32);
     for l in lines {
-        let f = l.active_factories.max(l.requested_factories).max(0) as u32;
+        let f = l.active_factories.max(0) as u32;
         if l.equipment.contains("tank") {
             arm_fac += f;
         } else if l.equipment.contains("fighter")
@@ -330,7 +330,7 @@ pub fn build_production_screen(
             (line.active_factories.max(0) as f64 * BASE_FACTORY_SPEED_MIL * line.efficiency.max(0.0))
                 / cost
         };
-        let factories = line.requested_factories.max(line.active_factories).max(0);
+        let factories = line.active_factories.max(0);
 
         eb.texts.insert("name".into(), eq_name.clone());
         eb.texts.insert("general_name".into(), category.to_string());
@@ -397,7 +397,7 @@ pub fn build_production_screen(
 
         if has_fac_tpl {
             let active = line.active_factories.max(0) as usize;
-            let requested = factories as usize;
+            let requested = line.requested_factories.max(0) as usize;
             let mut fac_slots = Vec::with_capacity(15);
             for slot in 0..15 {
                 let mut fb = GuiBindings::default();
@@ -652,9 +652,6 @@ pub fn build_construction_screen(
         "construction_speed_value".into(),
         format!("{:+.0}%", (econ.construction_speed_mult - 1.0) * 100.0),
     );
-    bindings
-        .texts
-        .insert("factories_used_txt".into(), "0".into());
 
     // Populate the 3 real building palettes with `start_construction_entry`.
     let make_palette = |items: &[(&str, &str, u32)]| -> Vec<GridEntrySpec> {
@@ -711,9 +708,11 @@ pub fn build_construction_screen(
     }
 
     let mut remaining_civ = econ.available_civ;
+    let mut assigned_total: u32 = 0;
     for (i, line) in queue.iter().enumerate() {
         let assigned = remaining_civ.min(15);
         remaining_civ = remaining_civ.saturating_sub(assigned);
+        assigned_total += assigned;
         let state_name = world
             .states
             .get(&line.state)
@@ -755,6 +754,9 @@ pub fn build_construction_screen(
     bindings
         .scroll_offsets
         .insert("item_grid".into(), (0.0, panel.scroll_y.max(0.0)));
+    bindings
+        .texts
+        .insert("factories_used_txt".into(), assigned_total.to_string());
     bindings
         .grid_items
         .insert("item_grid".into(), queue_entries);

@@ -5,8 +5,33 @@
 
 use crate::screens::{GridEntrySpec, GuiBindings, Screen, TextureSink, Ui, UiViewState};
 use cw_world::runtime::FOCUS_POINT_DAYS;
+use cw_world::typed::{load_ideas, IdeaDb};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const LAW_PP_COST: f64 = 150.0;
+
+/// Lazily load and cache `common/ideas` per `game_dir` (World does not carry
+/// the idea catalog, but the GUI has the game root).
+fn cached_idea_db(game_dir: &Path) -> Arc<IdeaDb> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<IdeaDb>>>> = OnceLock::new();
+    if game_dir.as_os_str().is_empty() {
+        return Arc::new(IdeaDb::new());
+    }
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(hit) = guard.get(game_dir) {
+            return hit.clone();
+        }
+    }
+    let loaded = load_ideas(&game_dir.join("common/ideas")).unwrap_or_default();
+    let arc = Arc::new(loaded);
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(game_dir.to_path_buf(), arc.clone());
+    }
+    arc
+}
 
 const ECONOMY_LAWS: &[(&str, &str)] = &[
     ("undisturbed_isolation", "Undisturbed Isolation"),
@@ -583,7 +608,7 @@ fn build_idea_category_entries(
                             slot_title,
                             vec![
                                 format!("Current: {cur_label}"),
-                                format!("Click to change ({LAW_PP_COST:.0} PP)"),
+                                format!("Click to change (cost shown in picker)"),
                             ],
                         ),
                     );
@@ -666,7 +691,8 @@ fn stamp_political_ideas_window(
         .iter()
         .map(|(idea_id, fallback_name)| {
             let is_active = current.as_deref() == Some(idea_id.as_str());
-            let affordable = pp >= LAW_PP_COST && !is_active;
+            let cost = idea_cost(world, slot, idea_id);
+            let affordable = pp >= cost && !is_active;
             let click_id = format!("pol_pick:{slot}:{idea_id}");
             if !affordable && !is_active {
                 unaffordable_ids.push(click_id.clone());
@@ -687,7 +713,7 @@ fn stamp_political_ideas_window(
             let cost_str = if is_active {
                 "Active".to_string()
             } else {
-                format!("{LAW_PP_COST:.0}")
+                format!("{cost:.0}")
             };
 
             let mut eb = GuiBindings::default();
@@ -695,7 +721,10 @@ fn stamp_political_ideas_window(
             eb.texts.insert("name".into(), label.clone());
             eb.texts.insert("traits".into(), traits_str);
             eb.texts.insert("cost".into(), cost_str);
-            eb.click_ids.insert("idea_entry_bg".into(), click_id);
+            // Only bind a click target for options the player can afford.
+            if affordable {
+                eb.click_ids.insert("idea_entry_bg".into(), click_id);
+            }
             eb.frames
                 .insert("idea_entry_bg".into(), if is_active { 1 } else { 0 });
             eb.hidden.insert("stats".into());
@@ -704,9 +733,9 @@ fn stamp_political_ideas_window(
             let status_line = if is_active {
                 "Currently active".to_string()
             } else if affordable {
-                format!("Cost: {LAW_PP_COST:.0} Political Power")
+                format!("Cost: {cost:.0} Political Power")
             } else {
-                format!("Requires {LAW_PP_COST:.0} Political Power (have {pp:.0})")
+                format!("Requires {cost:.0} Political Power (have {pp:.0})")
             };
             eb.tooltips
                 .insert("idea_entry_bg".into(), (label, vec![status_line]));
@@ -793,7 +822,14 @@ pub struct DecisionRowData {
     pub name: String,
     pub pp_cost: f32,
     pub can_take: bool,
-    pub days_left: Option<u32>,
+    /// `days_remove` from the decision data (duration of the active effect).
+    pub days_remove: u32,
+    /// Remaining days of an active decision, if it is currently running.
+    pub active_days_left: Option<u32>,
+    /// Remaining days of a re-enable cooldown, if one is running.
+    pub cooldown_days_left: Option<u32>,
+    /// Why the decision cannot be taken (shown in the tooltip).
+    pub reason: Option<String>,
 }
 
 /// Route a widget click inside the Decisions panel to a [`DecisionsAction`].
@@ -876,8 +912,10 @@ pub fn build_decisions_screen(
                 .get(&row.name)
                 .map(str::to_string)
                 .unwrap_or_else(|| row.name.clone());
-            let cost_timer = if let Some(d) = row.days_left {
+            let cost_timer = if let Some(d) = row.active_days_left {
                 format!("{d}d")
+            } else if let Some(d) = row.cooldown_days_left {
+                format!("CD {d}d")
             } else {
                 format!("{:.0}", row.pp_cost)
             };
@@ -889,38 +927,57 @@ pub fn build_decisions_screen(
             db.texts.insert("name_text".into(), dname.clone());
             db.texts
                 .insert("cost_and_timer_text".into(), cost_timer.clone());
+            // Bind the click target here; disabled entries are stripped of it
+            // (and made non-interactive) after stamping.
             db.click_ids.insert("btn_select".into(), click_id);
             db.frames
                 .insert("btn_select".into(), if row.can_take { 1 } else { 0 });
-            db.frames
-                .insert("btn_bg".into(), if row.days_left.is_some() { 1 } else { 0 });
+            db.frames.insert(
+                "btn_bg".into(),
+                if row.active_days_left.is_some() { 1 } else { 0 },
+            );
 
             let dec_icon = format!("GFX_decision_{}", row.id);
             if ui.gfx.sprites.contains_key(&dec_icon) {
                 db.sprites.insert("icon".into(), dec_icon);
             }
 
-            // Show progress bar only when active; hide unused target-flag and track widgets.
-            if let Some(d) = row.days_left {
+            // Active progress uses the decision's real `days_remove`; a re-enable
+            // cooldown is drawn on the separate "bad" bar.
+            if let Some(d) = row.active_days_left {
                 db.shown.insert("btn_progress_good".into());
+                let total = row.days_remove.max(1) as f32;
                 db.fills.insert(
                     "btn_progress_good".into(),
-                    (1.0 - (d as f32 / 90.0).clamp(0.0, 1.0)).clamp(0.05, 1.0),
+                    (1.0 - (d as f32 / total).clamp(0.0, 1.0)).clamp(0.05, 1.0),
                 );
             } else {
                 db.hidden.insert("btn_progress_good".into());
             }
-            db.hidden.insert("btn_progress_bad".into());
+            if let Some(d) = row.cooldown_days_left {
+                db.shown.insert("btn_progress_bad".into());
+                let total = row.days_remove.max(d).max(1) as f32;
+                db.fills.insert(
+                    "btn_progress_bad".into(),
+                    (1.0 - (d as f32 / total).clamp(0.0, 1.0)).clamp(0.05, 1.0),
+                );
+            } else {
+                db.hidden.insert("btn_progress_bad".into());
+            }
             db.hidden.insert("target_flag".into());
             db.hidden.insert("target_flag_frame".into());
             db.hidden.insert("track_decision_checkbox".into());
 
-            let status = if let Some(d) = row.days_left {
-                format!("Active ({d} days remaining)")
+            let status = if let Some(d) = row.active_days_left {
+                format!("Active ({d} of {} days remaining)", row.days_remove.max(d))
+            } else if let Some(d) = row.cooldown_days_left {
+                format!("Cooldown ({d} days remaining)")
             } else if row.can_take {
                 format!("Cost: {:.0} Political Power — Click to enact", row.pp_cost)
             } else {
-                format!("Unavailable (cost: {:.0} PP)", row.pp_cost)
+                row.reason
+                    .clone()
+                    .unwrap_or_else(|| format!("Unavailable (cost: {:.0} PP)", row.pp_cost))
             };
             db.tooltips.insert("btn_select".into(), (dname, vec![status]));
 
@@ -974,6 +1031,11 @@ pub fn build_decisions_screen(
             .collect();
         for idx in to_disable {
             screen.set_widget_state(idx, 4);
+            if let Some(w) = screen.widgets.get_mut(idx) {
+                // A disabled row must not remain a click target.
+                w.click_id = None;
+                w.is_button = false;
+            }
         }
     }
 
@@ -1022,21 +1084,17 @@ fn options_for_slot(
     country_state: Option<&cw_world::CountryState>,
     slot: &str,
 ) -> Vec<(String, String)> {
+    // Primary source: the shipped `common/ideas` catalog for this game root.
+    let idea_db = cached_idea_db(&world.game_dir);
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Some(ideas) = idea_db.get(slot) {
+        for idea in ideas {
+            out.push((idea.name.clone(), pretty_id(&idea.name)));
+        }
+    }
     match slot {
-        "economy" => ECONOMY_LAWS
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect(),
-        "trade_laws" => TRADE_LAWS
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect(),
-        "mobilization_laws" => MOBILIZATION_LAWS
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect(),
-        "political_advisor" => {
-            let mut advisors = Vec::new();
+        // Roster-driven advisor fallback when the idea DB has no entries.
+        "political_advisor" if out.is_empty() => {
             if let Some(st) = country_state {
                 for cid in &st.roster {
                     if let Some(ch) = world.characters.get(cid) {
@@ -1044,33 +1102,61 @@ fn options_for_slot(
                             if role.kind == "advisor"
                                 && role.slot.as_deref() == Some("political_advisor")
                             {
-                                let token = role
-                                    .idea_token
-                                    .clone()
-                                    .unwrap_or_else(|| ch.id.clone());
+                                let token =
+                                    role.idea_token.clone().unwrap_or_else(|| ch.id.clone());
                                 let label = if ch.name.is_empty() {
                                     pretty_id(&token)
                                 } else {
                                     ch.name.clone()
                                 };
-                                if !advisors.iter().any(|(id, _)| id == &token) {
-                                    advisors.push((token, label));
+                                if !out.iter().any(|(id, _)| id == &token) {
+                                    out.push((token, label));
                                 }
                             }
                         }
                     }
                 }
             }
-            if advisors.is_empty() {
-                advisors = FALLBACK_ADVISORS
+            if out.is_empty() {
+                out = FALLBACK_ADVISORS
                     .iter()
                     .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                     .collect();
             }
-            advisors
         }
-        _ => Vec::new(),
+        // No idea DB: keep the static law ladders usable.
+        "economy" if out.is_empty() => {
+            out = ECONOMY_LAWS
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        }
+        "trade_laws" if out.is_empty() => {
+            out = TRADE_LAWS
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        }
+        "mobilization_laws" if out.is_empty() => {
+            out = MOBILIZATION_LAWS
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        }
+        _ => {}
     }
+    out
+}
+
+/// Political-power cost of `idea_id` in `slot`, read from the loaded idea DB.
+/// Falls back to the historical 150 PP only when the idea is unknown.
+fn idea_cost(world: &cw_world::World, slot: &str, idea_id: &str) -> f64 {
+    cached_idea_db(&world.game_dir)
+        .get(slot)
+        .and_then(|ideas| ideas.iter().find(|i| i.name == idea_id))
+        .and_then(|i| i.cost)
+        .map(|c| c.max(0) as f64)
+        .unwrap_or(LAW_PP_COST)
 }
 
 fn current_idea_for_slot(
@@ -1887,7 +1973,10 @@ mod tests {
                 name: "War Bonds".into(),
                 pp_cost: 50.0,
                 can_take: true,
-                days_left: None,
+                days_remove: 0,
+                active_days_left: None,
+                cooldown_days_left: None,
+                reason: None,
             },
             DecisionRowData {
                 id: "mefo_bills".into(),
@@ -1895,7 +1984,10 @@ mod tests {
                 name: "MEFO Bills".into(),
                 pp_cost: 100.0,
                 can_take: false,
-                days_left: Some(45),
+                days_remove: 45,
+                active_days_left: Some(45),
+                cooldown_days_left: None,
+                reason: Some("Active (45d remaining)".into()),
             },
         ];
         let screen =
@@ -1913,11 +2005,16 @@ mod tests {
             .iter()
             .find(|w| w.action_key() == "decision_take:war_bonds")
             .expect("war_bonds");
+        // Disabled rows carry no click target (defect: they used to stay clickable).
+        assert!(!screen
+            .widgets
+            .iter()
+            .any(|w| w.action_key() == "decision_take:mefo_bills"));
         let b2 = screen
             .widgets
             .iter()
-            .find(|w| w.action_key() == "decision_take:mefo_bills")
-            .expect("mefo_bills");
+            .find(|w| w.name == "btn_select" && w.state == 4)
+            .expect("mefo_bills disabled row");
         assert_eq!(b1.state, 0);
         assert_eq!(b2.state, 4);
         assert_eq!(screen.quads[b2.quads[0]].desat, 1.0);
@@ -2000,7 +2097,10 @@ mod tests {
                 name: "War Bonds".into(),
                 pp_cost: 50.0,
                 can_take: true,
-                days_left: None,
+                days_remove: 0,
+                active_days_left: None,
+                cooldown_days_left: None,
+                reason: None,
             },
             DecisionRowData {
                 id: "mefo_bills".into(),
@@ -2008,7 +2108,10 @@ mod tests {
                 name: "MEFO Bills".into(),
                 pp_cost: 100.0,
                 can_take: false,
-                days_left: Some(30),
+                days_remove: 30,
+                active_days_left: Some(30),
+                cooldown_days_left: None,
+                reason: Some("Active (30d remaining)".into()),
             },
         ];
         let dec = build_decisions_screen(
@@ -2032,11 +2135,15 @@ mod tests {
             .iter()
             .find(|w| w.action_key() == "decision_take:war_bonds")
             .expect("real war_bonds");
+        assert!(!dec
+            .widgets
+            .iter()
+            .any(|w| w.action_key() == "decision_take:mefo_bills"));
         let b2 = dec
             .widgets
             .iter()
-            .find(|w| w.action_key() == "decision_take:mefo_bills")
-            .expect("real mefo_bills");
+            .find(|w| w.name == "btn_select" && w.state == 4)
+            .expect("real mefo_bills disabled row");
         assert_eq!(b1.state, 0);
         assert_eq!(b2.state, 4);
         assert_eq!(dec.quads[b2.quads[0]].desat, 1.0);
