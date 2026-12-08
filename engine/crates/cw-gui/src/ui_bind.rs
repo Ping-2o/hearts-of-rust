@@ -894,10 +894,17 @@ pub fn build_flag_rgba(
 }
 
 /// Composite a `maskedSpriteType` / `maskingTextureType`: multiply the base
-/// image's alpha by the mask. The mask is sampled at the base image's
-/// resolution (bilinear). When the mask carries no alpha variation (all
-/// pixels opaque) its luminance is used instead, matching the common
-/// "white shape on opaque black" mask convention.
+/// image's alpha by the mask's **alpha** channel. The mask is sampled at the
+/// base image's resolution (bilinear).
+///
+/// This is the engine's own rule, verbatim from the shipped
+/// `gfx/FX/buttonstate.shader` (the generic UI sprite shader), in every
+/// pixel-shader variant:
+/// `float4 MaskColor = tex2D( MaskingTexture, v.vTexCoord );`
+/// `OutColor.a *= MaskColor.a;`
+/// `gfx/FX/maskedflag.shader` does the same (`OutColor.a = MaskColor.a`).
+/// Luminance is never consulted, so an opaque mask leaves the sprite fully
+/// opaque regardless of its RGB.
 pub fn apply_mask(base: &Rgba, mask: Option<&Rgba>) -> Rgba {
     let Some(m) = mask else {
         return base.clone();
@@ -905,7 +912,6 @@ pub fn apply_mask(base: &Rgba, mask: Option<&Rgba>) -> Rgba {
     if m.width == 0 || m.height == 0 {
         return base.clone();
     }
-    let use_alpha = m.data.chunks_exact(4).any(|p| p[3] != 255);
     let mut data = Vec::with_capacity(base.data.len());
     for y in 0..base.height {
         let v = (y as f32 + 0.5) / base.height as f32;
@@ -923,11 +929,7 @@ pub fn apply_mask(base: &Rgba, mask: Option<&Rgba>) -> Rgba {
             } else {
                 sample_bilinear(m, u, v)
             };
-            let factor = if use_alpha {
-                sample[3]
-            } else {
-                (0.2126 * sample[0] + 0.7152 * sample[1] + 0.0722 * sample[2]).clamp(0.0, 1.0)
-            };
+            let factor = sample[3].clamp(0.0, 1.0);
             data.push(base.data[i]);
             data.push(base.data[i + 1]);
             data.push(base.data[i + 2]);
@@ -1288,7 +1290,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_mask_uses_alpha_then_luminance() {
+    fn apply_mask_uses_mask_alpha_only() {
         let base = Rgba {
             width: 2,
             height: 1,
@@ -1304,15 +1306,26 @@ mod tests {
         assert_eq!(out.data[3], 255);
         assert_eq!(out.data[7], 0);
 
-        // Opaque mask -> luminance drives the cut-out.
-        let luma_mask = Rgba {
+        // Opaque black mask -> alpha is 1, so nothing is cut out
+        // (buttonstate.shader only reads MaskColor.a).
+        let opaque_black_mask = Rgba {
             width: 2,
             height: 1,
-            data: vec![255, 255, 255, 255, 0, 0, 0, 255],
+            data: vec![0, 0, 0, 255, 0, 0, 0, 255],
         };
-        let out = apply_mask(&base, Some(&luma_mask));
+        let out = apply_mask(&base, Some(&opaque_black_mask));
         assert_eq!(out.data[3], 255);
-        assert_eq!(out.data[7], 0);
+        assert_eq!(out.data[7], 200);
+
+        // Half-transparent mask -> base alpha is multiplied.
+        let half_mask = Rgba {
+            width: 2,
+            height: 1,
+            data: vec![0, 0, 0, 128, 0, 0, 0, 64],
+        };
+        let out = apply_mask(&base, Some(&half_mask));
+        assert_eq!(out.data[3], 128);
+        assert_eq!(out.data[7], 50);
 
         // No mask is a straight copy.
         let out = apply_mask(&base, None);

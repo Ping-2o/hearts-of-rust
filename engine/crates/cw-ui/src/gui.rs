@@ -419,12 +419,49 @@ impl Widget {
         self.scalar_ci("horizontalScrollbar")
     }
 
-    /// The widget's own tooltip loc key: `tooltip = "KEY"` (or `tooltip_text`).
-    /// Shipped `.gui` widgets use either spelling; both are loc keys resolved
-    /// through `LocDb` at draw time.
+    /// The widget's own tooltip loc key, in engine priority order.
+    ///
+    /// Census of the shipped `interface/**/*.gui` files: `pdx_tooltip`
+    /// (851), `tooltip` (176), `context_aware_tooltip` (48),
+    /// `pdx_tooltip_delayed` (46), `tooltiptext` (4), `delayedtooltiptext`
+    /// (4), `pdx_disabled_tooltip(_delayed)` (2 each), `bound_tooltip` (1).
+    /// All of them are loc keys resolved through `LocDb` at draw time; the
+    /// delayed/disabled variants differ only in *when* the engine shows them.
     pub fn tooltip_key(&self) -> Option<&str> {
-        self.scalar_ci("tooltip")
+        self.scalar_ci("pdx_tooltip")
+            .or_else(|| self.scalar_ci("tooltip"))
             .or_else(|| self.scalar_ci("tooltip_text"))
+            .or_else(|| self.scalar_ci("tooltiptext"))
+            .or_else(|| self.scalar_ci("context_aware_tooltip"))
+            .or_else(|| self.scalar_ci("pdx_tooltip_delayed"))
+            .or_else(|| self.scalar_ci("delayedtooltiptext"))
+            .or_else(|| self.scalar_ci("pdx_disabled_tooltip"))
+            .or_else(|| self.scalar_ci("pdx_disabled_tooltip_delayed"))
+            .or_else(|| self.scalar_ci("bound_tooltip"))
+    }
+
+    /// `multiline = yes|no` (default `yes`): `no` keeps the text on one line
+    /// instead of word-wrapping (184 shipped uses, mostly `no`).
+    pub fn multiline(&self) -> bool {
+        self.scalar_ci("multiline")
+            .map(|v| !v.eq_ignore_ascii_case("no") && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    }
+
+    /// `dontrender = yes`: the widget occupies layout space but is never
+    /// drawn (53 uses in the shipped `.gui` files, mostly invisible spacers
+    /// and hit areas).
+    pub fn dont_render(&self) -> bool {
+        self.bool_ci("dontrender")
+    }
+
+    /// `text_color_code = g|L|…`: a one-letter `§` color code that tints the
+    /// whole text box when the text carries no explicit code of its own
+    /// (148 uses in the shipped `.gui` files).
+    pub fn text_color_code(&self) -> Option<&str> {
+        self.scalar_ci("text_color_code")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     /// `slider = "<child name>"` on a `scrollbarType` (the draggable thumb).
@@ -1121,5 +1158,35 @@ mod tests {
         assert!(!overlap.kind.is_list_box());
         assert_eq!(overlap.spacing(), 1.5);
         assert_eq!(overlap.format_ci(), Some("center"));
+    }
+
+    #[test]
+    fn tooltip_priority_dontrender_and_text_color_code() {
+        let wins = parse_gui_snippet(
+            r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "host"
+                    pdx_tooltip = "PDX_TIP"
+                    tooltip = "PLAIN_TIP"
+                    dontrender = yes
+
+                    instantTextBoxType = {
+                        name = "colored"
+                        font = "hoi_16mbs"
+                        text = "HELLO"
+                        text_color_code = g
+                    }
+                }
+            }
+            "#,
+        );
+        let w = wins.get("host").expect("host");
+        // pdx_tooltip wins over the plain tooltip key.
+        assert_eq!(w.tooltip_key(), Some("PDX_TIP"));
+        assert!(w.dont_render());
+        let t = w.children.iter().find(|c| c.name() == "colored").expect("text");
+        assert_eq!(t.text_color_code(), Some("g"));
+        assert!(!t.dont_render());
     }
 }
