@@ -203,17 +203,39 @@ impl Camera {
             CAMERA_START_Z
         };
         let pos = [sx, CAMERA_START_HEIGHT, sz];
-        Camera {
+        let mut cam = Camera {
             pos,
             target_pos: pos,
             target_height: CAMERA_START_HEIGHT,
             yaw: 0.0,
             pitch: pitch_for_height(CAMERA_START_HEIGHT),
             map_size: (map_w, map_h),
+        };
+        // Diagnostic/screenshot overrides (never set in normal play):
+        // CWGUI_CAM_HEIGHT / CWGUI_CAM_X / CWGUI_CAM_Z pin the start view.
+        let env_f = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok());
+        if let Some(h) = env_f("CWGUI_CAM_HEIGHT") {
+            cam.pos[1] = h.clamp(MIN_HEIGHT, MAX_HEIGHT);
+            cam.target_height = cam.pos[1];
+            cam.target_pos[1] = cam.pos[1];
+            cam.pitch = pitch_for_height(cam.pos[1]);
         }
+        if let Some(x) = env_f("CWGUI_CAM_X") {
+            cam.pos[0] = cam.wrap_x(x);
+            cam.target_pos[0] = cam.pos[0];
+        }
+        if let Some(z) = env_f("CWGUI_CAM_Z") {
+            cam.pos[2] = z;
+            cam.target_pos[2] = z;
+        }
+        cam.clamp_to_map(0.0);
+        cam
     }
 
     /// Playable latitude clamp bounds `[z_min, z_max]` scaled to `map_size.1`.
+    /// At high altitude the ground footprint (`h·tan(fov/2)` each way) grows
+    /// past the map, so the camera is centred vertically instead of letting
+    /// the pole void fill the frame (the span exceeds the map entirely).
     fn z_bounds(&self) -> (f32, f32) {
         let h = self.map_size.1;
         if h <= 0.0 {
@@ -222,7 +244,16 @@ impl Camera {
         let scale = h / MAP_HEIGHT;
         let z_min = (CAMERA_MIN_Z * scale).min(h * 0.45);
         let z_max = (CAMERA_MAX_Z * scale).max(h * 0.55).min(h);
-        (z_min, z_max)
+        // Half-extent of the visible ground footprint at the current height.
+        let span = (self.pos[1] * (FOV_MAIN * 0.5).tan()).max(0.0);
+        if span > h * 0.25 {
+            let mid = h * 0.5;
+            let lo = z_min.max(span).min(mid);
+            let hi = z_max.min(h - span).max(mid);
+            (lo, hi)
+        } else {
+            (z_min, z_max)
+        }
     }
 
     /// Wrap X seamlessly into `[0, map_w)`.
@@ -276,6 +307,12 @@ impl Camera {
     /// wraps X seamlessly into `[0, map_w)`, clamps Z inside playable latitude
     /// bounds `[120, 1960]` (scaled to `map_h`), and clamps height to
     /// `[max(terrain, MIN_HEIGHT), MAX_HEIGHT]`.
+    ///
+    /// BN re-check: `sub_1018533a0` clamps X/Z to `[0, map_size]` only when the
+    /// flag at `+0x6f8` is clear (the engine's map-wrap mode sets it); the
+    /// height floor is `max(terrain_height, +0x6d0 = CAMERA_MIN_HEIGHT)` and
+    /// the ceiling `+0x6d4 = CAMERA_MAX_HEIGHT`. We keep soft latitude bounds
+    /// so the pole void never enters the frame.
     pub fn clamp_to_map(&mut self, ground_h: f32) {
         let (z_min, z_max) = self.z_bounds();
         let floor = ground_h.max(MIN_HEIGHT);
@@ -382,8 +419,10 @@ impl Camera {
             if t > 0.0 && t.is_finite() {
                 let hit_x = orig[0] + dir[0] * t;
                 let hit_z = orig[2] + dir[2] * t;
-                // Fraction of altitude change moves eye horizontally toward/from ground hit.
-                let frac = (-actual_dh / old_h.max(MIN_HEIGHT)).clamp(-0.65, 0.65);
+                // Keeping the ground hit fixed on screen is exact when the eye moves
+                // to `P + (old - P) * new_h / old_h`, i.e. a fraction
+                // `1 - new_h / old_h = -dh / old_h` of the way toward P.
+                let frac = (-actual_dh / old_h.max(MIN_HEIGHT)).clamp(-1.0, 1.0);
                 let mut dx = hit_x - self.target_pos[0];
                 let w = self.map_size.0;
                 if w > 0.0 {
@@ -504,7 +543,7 @@ impl Camera {
             }
         };
         let near = unproj(0.0);
-        let far = unproj(0.9);
+        let far = unproj(1.0);
         let d = [
             far[0] - near[0],
             far[1] - near[1],

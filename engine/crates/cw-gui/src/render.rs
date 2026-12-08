@@ -125,8 +125,14 @@ pub const GMT_OFFSET: f32 = 2793.0;
 pub const DAY_NIGHT_FEATHER: f32 = 0.024;
 pub const SOUTH_POLE_OFFSET: f32 = 0.17;
 pub const NORTH_POLE_OFFSET: f32 = 0.93;
-pub const FEATHER_MIN: f32 = -DAY_NIGHT_FEATHER / 2.0;
-pub const FEATHER_MAX: f32 = DAY_NIGHT_FEATHER / 2.0;
+/// The map shader's own feather constants (standardfuncsgfx.fxh:324-327
+/// `static const float FEATHER_MIN = -0.01f; FEATHER_MAX = 0.01f;` and the
+/// matching `MOON_FEATHER_MIN/MAX`). These statics override the lua define
+/// for the map/water/river shaders.
+pub const FEATHER_MIN: f32 = -0.01;
+pub const FEATHER_MAX: f32 = 0.01;
+pub const MOON_FEATHER_MIN: f32 = -0.01;
+pub const MOON_FEATHER_MAX: f32 = 0.01;
 pub const NIGHT_OPACITY: f32 = 0.85;
 pub const NIGHT_DARKNESS: f32 = 0.5;
 /// The virtual light bodies (00_graphics.lua:1035-1041).
@@ -140,7 +146,11 @@ pub const MOON_HEIGHT_WATER: f32 = 550.0;
 /// × SUN/MOON_INTENSITY; HSVtoRGB with s=0 → v in all channels, and
 /// with s=0.5 → the shader's HSVtoRGBPost formula.
 pub const SUN_DIFFUSE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-pub const MOON_DIFFUSE: [f32; 4] = [0.75, 0.75, 1.0, 2.5];
+/// MOON_DIFFUSE_COLOR = HSV(0.58, 0.5, 1.0) through HSVtoRGBPost (the
+/// post-process hue wheel): Hue(0.58) = (0, 0.52, 1.0), so
+/// `clamp(hue * C + (V - C))` with C = 0.5 gives (0.5, 0.76, 1.0),
+/// times MOON_INTENSITY = 2.5.
+pub const MOON_DIFFUSE: [f32; 4] = [0.5, 0.76, 1.0, 2.5];
 /// LIGHT_HDR_RANGE (00_graphics.lua:763).
 pub const HDR_RANGE: f32 = 1.0;
 
@@ -203,7 +213,7 @@ fn vs(@location(0) position: vec3<f32>) -> VsOut {
 fn sat3(v: vec3<f32>) -> vec3<f32> { return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)); }
 fn sat(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
 fn fmod_loop(a: f32) -> f32 { return a - floor(a); }
-fn to_gamma(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(0.45454545)); }
+fn to_gamma(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(0.45)); }
 fn to_linear(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)); }
 
 // Uncharted2Tonemap (restorescene.shader:155-204) + exposure (MiddleGrey 0.5 / AvgLum ~0.19)
@@ -311,18 +321,21 @@ fn calc_globe_normal(world_xz: vec2<f32>) -> vec3<f32> {
 fn day_night_factor_range(g: vec3<f32>, lo: f32, hi: f32) -> f32 {
     return sat((dot(g, u.hour_sun.yzw) - lo) / (hi - lo));
 }
+// DayNightFactor (standardfuncsgfx.fxh:365) uses FEATHER_MIN/FEATHER_MAX
+// (±0.01 statics); the moon term uses MOON_FEATHER_MIN/MAX (±0.01).
 fn day_night_factor(g: vec3<f32>) -> f32 {
-    return day_night_factor_range(g, -0.025, 0.025);
+    return day_night_factor_range(g, -0.01, 0.01);
 }
 
-// NightifyColor (standardfuncsgfx.fxh:370)
+// NightifyColor (standardfuncsgfx.fxh:370-381), verbatim constants.
 fn nightify_color(day: vec3<f32>, blend: f32) -> vec3<f32> {
-    let desat = mix(0.0, 0.72, blend * blend * blend);
-    let grey = dot(day, vec3<f32>(0.28, 0.52, 0.20));
-    let night = max(vec3<f32>(0.0), mix(vec3<f32>(grey), grey * vec3<f32>(0.32, 0.62, 1.25), vec3<f32>(0.42)));
-    return mix(day, night, vec3<f32>(desat)) * 0.24;
+    let desat = mix(0.0, 0.8, blend * blend * blend);
+    let grey = dot(day, vec3<f32>(0.4, 0.3, 0.05));
+    let night = sat3(mix(vec3<f32>(grey), grey * vec3<f32>(0.2, 0.7, 1.2), vec3<f32>(0.25)));
+    return mix(day, night, vec3<f32>(desat)) * 0.5;
 }
 
+// DayNightWithBlend (standardfuncsgfx.fxh:384).
 fn day_night_with_blend(day: vec3<f32>, nf: f32, blend: f32) -> vec3<f32> {
     return mix(day, nightify_color(day, blend), vec3<f32>(nf * 0.85));
 }
@@ -348,53 +361,60 @@ fn calc_sun_direction(world: vec3<f32>, g: vec3<f32>) -> vec3<f32> {
     return normalize(world - src);
 }
 
-// AmbientLight (standardfuncsgfx.fxh:456) with constants.fxh directional ambient maps
+// AmbientLight (standardfuncsgfx.fxh:456) with constants.fxh:17-29 directional ambient maps.
 fn amb_pair(day_p: vec3<f32>, day_n: vec3<f32>, night_p: vec3<f32>, night_n: vec3<f32>, neg: bool, night: f32) -> vec3<f32> {
     let d = select(day_p, day_n, neg);
     let nn = select(night_p, night_n, neg);
     return mix(d, sat3(nn * 3.0), vec3<f32>(night));
 }
 fn ambient_light(n_in: vec3<f32>, night: f32) -> vec3<f32> {
+    // NegFogMultiplier defaults to 1.0 in the engine's per-frame constants,
+    // so the lerp in the shader reduces to this normalize.
     let n = normalize(n_in - smoothstep(-0.6, 0.5, dot(n_in, vec3<f32>(0.0, -1.0, 0.0))) * vec3<f32>(0.0, 0.9, 0.0));
     let sq = n * n;
     return sq.x * amb_pair(
-            vec3<f32>(0.12, 0.12, 0.09), vec3<f32>(0.16, 0.16, 0.16),
-            vec3<f32>(0.18, 0.20, 0.24), vec3<f32>(0.04, 0.05, 0.08), n.x < 0.0, night)
+            vec3<f32>(0.1, 0.1, 0.05), vec3<f32>(0.15, 0.15, 0.15),
+            vec3<f32>(0.2, 0.2, 0.2), vec3<f32>(0.0, 0.0, 0.0), n.x < 0.0, night)
          + sq.y * amb_pair(
-            vec3<f32>(0.12, 0.14, 0.17), vec3<f32>(0.0, 0.0, 0.0),
-            vec3<f32>(0.04, 0.06, 0.10), vec3<f32>(0.0, 0.0, 0.05), n.y < 0.0, night)
+            vec3<f32>(0.03, 0.03, 0.06), vec3<f32>(0.0, 0.0, 0.0),
+            vec3<f32>(0.01, 0.01, 0.01), vec3<f32>(0.0, 0.0, 0.1), n.y < 0.0, night)
          + sq.z * amb_pair(
-            vec3<f32>(0.08, 0.09, 0.13), vec3<f32>(0.06, 0.06, 0.07),
-            vec3<f32>(0.06, 0.10, 0.16), vec3<f32>(0.12, 0.13, 0.18), n.z < 0.0, night);
+            vec3<f32>(0.0502, 0.05023, 0.1023), vec3<f32>(0.03, 0.033, 0.033),
+            vec3<f32>(0.06, 0.1, 0.15), vec3<f32>(0.14, 0.14, 0.2), n.z < 0.0, night);
 }
 
+// CalculateDistanceFogFactor (standardfuncsgfx.fxh:203) with constants.fxh
+// FOG_BEGIN=1, FOG_END=150, FOG_MAX=0.35.
 fn distance_fog(world: vec3<f32>) -> f32 {
     let diff = u.cam_pos.xyz - world;
     let vfog = 1.0 - abs(normalize(diff).y);
     let sqd = dot(diff, diff);
-    let b = 200.0 * 200.0;
-    let e = 2200.0 * 2200.0;
-    return sat(min((sqd - b) / (e - b), 0.28)) * vfog * vfog;
+    let begin = 1.0;
+    let end = 150.0 * 150.0;
+    return sat(min((sqd - begin) / (end - begin), 0.35)) * vfog;
 }
 
 fn sun_light(world: vec3<f32>, g: vec3<f32>, nf: f32, nrm: vec3<f32>, to_cam: vec3<f32>,
               spec_color: vec3<f32>, gloss_nl: f32, snow_alpha: f32, diffuse: vec3<f32>) -> vec3<f32> {
+    // CalculateSunLight (standardfuncsgfx.fxh:642-662).
     let day_f = 1.0 - nf;
-    let night_f = day_night_factor_range(g, -0.025, 0.025);
+    let night_f = day_night_factor_range(g, -0.01, 0.01); // MOON_FEATHER_MIN/MAX
     let shadow_term = sat(day_f + night_f);
     let sun_intensity = u.sun_diffuse.rgb * u.sun_diffuse.a * shadow_term * day_f
-                      + u.moon_diffuse.rgb * (u.moon_diffuse.a * 0.25) * shadow_term * night_f;
+                      + u.moon_diffuse.rgb * u.moon_diffuse.a * shadow_term * night_f;
     let light_dir = -calc_sun_direction(world, g);
     let h = normalize(to_cam + light_dir);
     let ndl = sat(dot(nrm, light_dir));
     let ndh = sat(dot(nrm, h));
+    // ImprovedBlinnPhong (standardfuncsgfx.fxh:567-578).
     let norm = (gloss_nl + 2.0) / 8.0;
     let fres = spec_color + (vec3<f32>(1.0) - spec_color) * pow(1.0 - sat(dot(light_dir, h)), 5.0);
     let spec = norm * pow(ndh, gloss_nl) * fres;
-    let diff_light = sun_intensity * (0.28 + 0.72 * ndl);
-    let spec_light = spec * sun_intensity * ndl * 0.35;
+    let diff_light = sun_intensity * ndl;
+    let spec_light = spec * sun_intensity * ndl;
     let amb = ambient_light(nrm, nf);
-    let snow_amb = vec3<f32>(0.2, 0.5, 0.85) * 0.04 * smoothstep(0.0, 0.1, snow_alpha);
+    // CalcSnowAmbient (standardfuncsgfx.fxh:690).
+    let snow_amb = vec3<f32>(0.2, 0.7, 1.0) * 0.07 * smoothstep(0.0, 0.1, snow_alpha);
     return ((snow_amb + amb + diff_light) * diffuse) + spec_light;
 }
 
@@ -443,6 +463,8 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let map_uv = vec2<f32>(in.uv.x, clamp(in.uv.y, 0.0005, 0.9995));
+    // pdxmap.shader VS: uv2 = uv × MAP_POW2 (the pow2 texture tiling).
+    let uv2 = map_uv * (u.map_params.xy / u.map_mode_sel.xy);
     let g = calc_globe_normal(in.prepos.xz);
     let nf = day_night_factor(g);
 
@@ -451,17 +473,19 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     // ==================================================================
     let is_sea = textureSampleLevel(water_mask, atlas_s, map_uv, 0.0).r > 0.5;
     if (is_sea) {
-        let hn_w = textureSampleLevel(height_normal, atlas_s, map_uv, 0.0).rbg - vec3<f32>(0.5);
-        let n_w = normalize(vec3<f32>(hn_w.x, hn_w.y, -hn_w.z));
-        let dw = map_uv * vec2<f32>(u.map_mode_sel.x / 32.0, u.map_mode_sel.y / 32.0);
+        // clip(WATER_HEIGHT - y + TERRAIN_WATER_CLIP_HEIGHT): discard above 12.5.
+        if (in.prepos.y > 9.5 + 3.0) {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+        let hn_w = textureSampleLevel(height_normal, atlas_s, uv2, 0.0).rbg - vec3<f32>(0.5);
+        let n_w = normalize(hn_w);
+        let dw = uv2 * vec2<f32>(u.map_mode_sel.x / 32.0, u.map_mode_sel.y / 32.0);
         let diff_w = to_linear(textureSampleLevel(atlas, atlas_s, dw, 0.0).rgb);
-        let tint_w = to_linear(textureSampleLevel(wm, atlas_s, map_uv, 0.0).rgb) * 0.5;
+        let tint_w = to_linear(textureSampleLevel(terrain_cmap, atlas_s, uv2, 0.0).rgb) * u.mode_params.z;
         let wa = sat((in.prepos.y - 5.3) / (13.0 - 5.3));
         let sun_w = sun_light(in.prepos, g, nf, n_w, normalize(u.cam_pos.xyz - in.prepos),
-            u.sun_diffuse.rgb * 0.08, 1.0 + 15.0 * 4.0, 0.0, diff_w);
-        var out_w = mix(tint_w, sun_w, vec3<f32>(wa * 0.65));
-        out_w = mix(out_w, to_linear(vec3<f32>(0.12, 0.28, 0.6)), vec3<f32>(distance_fog(in.prepos) * 0.5));
-        out_w = day_night_with_blend(out_w, nf, 0.25);
+            u.sun_diffuse.rgb * 0.1, 15.0, 0.0, diff_w);
+        let out_w = mix(tint_w, sun_w, vec3<f32>(wa));
         return vec4<f32>(tonemap_srgb(out_w), 1.0);
     }
 
@@ -495,15 +519,16 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let v_gloss = diffuse.a;
 
     // ---- Surface normal: world_normal.bmp (mountain relief) × atlas_normal0 detail
-    let hn_raw = textureSampleLevel(height_normal, atlas_s, map_uv, 0.0).rbg - vec3<f32>(0.5);
-    var normal = normalize(vec3<f32>(hn_raw.x * 1.45, hn_raw.y, -hn_raw.z * 1.45));
+    // pdxmap.shader:250 `normal = normalize( tex2D( HeightNormal, Input.uv2 ).rbg - 0.5f )`
+    let hn_raw = textureSampleLevel(height_normal, atlas_s, uv2, 0.0).rbg - vec3<f32>(0.5);
+    var normal = normalize(hn_raw);
     let detail_raw = tnraw.rbg - vec3<f32>(0.5);
-    let detail = normalize(vec3<f32>(detail_raw.x * 0.7, detail_raw.y, detail_raw.z * 0.7));
+    let detail = normalize(detail_raw);
     normal = normalize(rotate_vector_by_vector(normal, detail));
-    let v_spec = tnraw.a * tnraw.a * 0.35;
+    let v_spec = tnraw.a;
 
     // ---- Real geographic terrain base (atlas0 overlaid with colormap_rgb_cityemissivemask_a.dds)
-    let tc_sample = textureSampleLevel(terrain_cmap, atlas_s, map_uv, 0.0);
+    let tc_sample = textureSampleLevel(terrain_cmap, atlas_s, uv2, 0.0);
     let city_mask = tc_sample.a;
     let atlas_lin = to_linear(diffuse.rgb);
     let geo_tint_lin = to_linear(tc_sample.rgb);
@@ -586,16 +611,16 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let country_mask = 1.0 - smoothstep(max(country_w - 0.6, 0.0), country_w + 0.65, d_country / px_per_screen);
     let coast_mask = 1.0 - smoothstep(0.35, 1.35, d_coast / px_per_screen);
 
-    // State border fade: STATE_BORDER_FADE_NEAR=400, FAR=680 (00_graphics.lua:767-768)
-    let state_fade = 1.0 - smoothstep(400.0, 680.0, cam_y);
+    // State border fade: STATE_BORDER_FADE_NEAR=400, FAR=500 (00_graphics.lua:776-777)
+    let state_fade = 1.0 - smoothstep(400.0, 500.0, cam_y);
     let state_mask = (1.0 - smoothstep(0.2, 1.05, d_state / px_per_screen)) * state_fade;
 
-    // Province border fade: PROVINCE_BORDER_FADE_NEAR=200, FAR=380 (00_graphics.lua:765-766)
-    let prov_fade = 1.0 - smoothstep(200.0, 380.0, cam_y);
+    // Province border fade: PROVINCE_BORDER_FADE_NEAR=200, FAR=300 (00_graphics.lua:774-775)
+    let prov_fade = 1.0 - smoothstep(200.0, 300.0, cam_y);
     let prov_mask = (1.0 - smoothstep(0.1, 0.85, d_prov / px_per_screen)) * prov_fade;
 
-    // ---- Zoom-dependent Political vs Terrain Blend (constants.fxh GB_CAM_MIN=100, MAX=350)
-    let cam_dist = sat((cam_y - 100.0) / (420.0 - 100.0));
+    // ---- Zoom-dependent Political vs Terrain Blend (constants.fxh:195-197 GB_CAM_MIN=100, MAX=350)
+    let cam_dist = sat((cam_y - 100.0) / (350.0 - 100.0));
     var col = terrain_lin;
     var country_col_lin = terrain_lin;
 
@@ -606,8 +631,9 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         // States mode
         let sc_srgb = textureLoad(state_col, lut_xy(st_here), 0).rgb;
         var hsv = rgb_to_hsv(sc_srgb);
-        hsv.y = sat(hsv.y * 0.78);
-        hsv.z = sat(hsv.z * 0.85);
+        // COUNTRY_COLOR_SATURATION_MODIFIER=0.6, BRIGHTNESS_MODIFIER=0.8 (00_graphics.lua:1165-1166)
+        hsv.y = sat(hsv.y * 0.6);
+        hsv.z = sat(hsv.z * 0.8);
         let sc_lin = to_linear(hsv_to_rgb_gamma(hsv));
         country_col_lin = sc_lin;
         let terrain_luma = dot(terrain_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -616,10 +642,10 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     } else {
         // Political mode: HOI4 Gradient Border + Zoom-dependent fill
         let pol_srgb = textureLoad(colormap, ti, 0).rgb;
-        // Apply 00_graphics.lua COUNTRY_COLOR_SATURATION/BRIGHTNESS_MODIFIER
+        // COUNTRY_COLOR_SATURATION_MODIFIER=0.6, BRIGHTNESS_MODIFIER=0.8 (00_graphics.lua:1165-1166)
         var hsv = rgb_to_hsv(pol_srgb);
-        hsv.y = sat(hsv.y * 0.78);
-        hsv.z = sat(hsv.z * 0.90);
+        hsv.y = sat(hsv.y * 0.6);
+        hsv.z = sat(hsv.z * 0.8);
         let pol_lin = to_linear(hsv_to_rgb_gamma(hsv));
         country_col_lin = pol_lin;
 
@@ -667,22 +693,26 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 
     let strong_border = max(country_mask, max(coast_mask * 0.7, state_mask * 0.4));
     let shaded = sun_light(in.prepos, g, nf, normal, normalize(u.cam_pos.xyz - in.prepos),
-        vec3<f32>(v_spec), 1.0 + v_gloss * 8.0, 1.0 - v_spec, pre_lit);
+        vec3<f32>(v_spec * v_spec * 0.4), exp2(11.0 * v_gloss), 1.0 - v_spec, pre_lit);
 
-    // BORDER_LIGHT_REMOVAL_FACTOR = 0.8 (constants.fxh:206) keeps outlines crisp at all sun angles
-    var v_out = mix(shaded, pre_lit * 0.82, 0.65 * strong_border);
+    // BORDER_LIGHT_REMOVAL_FACTOR = 0.8 (constants.fxh:206): pdxmap.shader:378
+    // lerps toward the unlit diffuse by 0.8 × (1 - vBloomAlpha) — away from a
+    // border the map is mostly flat diffuse, on a border the lit color stays.
+    var v_out = mix(shaded, pre_lit, 0.8 * (1.0 - strong_border));
 
-    // Distance fog + day/night terminator
-    v_out = mix(v_out, to_linear(vec3<f32>(0.12, 0.28, 0.6)), vec3<f32>(distance_fog(in.prepos)));
-    v_out = day_night_with_blend(v_out, nf, mix(0.2, 1.0, 1.0 - strong_border));
-
-    // ---- Authentic City Lights at Night (ONLY where colormap_rgb_cityemissivemask_a.dds .a > 0!)
+    // ---- City lights at night (pdxmap.shader:384-385, verbatim):
+    // CityLights * CITY_LIGHTS_INTENSITY(5.5) * CityLightsMask * vNightFactor.
+    // Added BEFORE fog/day-night exactly like the shipped shader.
     if (city_mask > 0.01 && nf > 0.01) {
         let cl_raw = textureSampleLevel(city_lights, atlas_s, in.prepos.xz * 0.09103, 0.0).rgb;
         let cl_lin = to_linear(cl_raw);
-        let warm_glow = cl_lin * vec3<f32>(1.35, 0.98, 0.52) + vec3<f32>(0.22, 0.14, 0.04) * city_mask;
-        v_out = v_out + warm_glow * 5.2 * city_mask * nf;
+        v_out = v_out + cl_lin * 5.5 * city_mask * nf;
     }
+
+    // ApplyDistanceFog (FOG_COLOR mixed as-is) then DayNightWithBlend with
+    // blend = lerp(BORDER_NIGHT_DESATURATION_MAX = 0.2, 1.0, vBloomAlpha).
+    v_out = mix(v_out, vec3<f32>(0.12, 0.28, 0.6), vec3<f32>(distance_fog(in.prepos)));
+    v_out = day_night_with_blend(v_out, nf, mix(0.2, 1.0, strong_border));
 
     return vec4<f32>(tonemap_srgb(v_out), 1.0);
 }
@@ -732,7 +762,7 @@ fn vs(@location(0) p: vec2<f32>) -> VsOut {
 fn sat(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
 fn sat3(v: vec3<f32>) -> vec3<f32> { return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)); }
 fn fmod_loop(a: f32) -> f32 { return a - floor(a); }
-fn to_gamma(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(0.45454545)); }
+fn to_gamma(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(0.45)); }
 fn to_linear(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)); }
 
 fn uc2_curve(x: vec3<f32>) -> vec3<f32> {
@@ -783,12 +813,14 @@ fn calc_globe_normal(world_xz: vec2<f32>) -> vec3<f32> {
     let xz_len = 1.0 - abs(y);
     return normalize(vec3<f32>(sin(x * 6.2831) * xz_len, y, cos(x * 6.2831) * xz_len));
 }
-fn dnf(g: vec3<f32>) -> f32 { return sat((dot(g, u.hour_sun.yzw) + 0.025) / 0.05); }
+fn dnf(g: vec3<f32>) -> f32 { return sat((dot(g, u.hour_sun.yzw) + 0.01) / 0.02); }
 
-fn nightify_water(day: vec3<f32>) -> vec3<f32> {
-    let grey = dot(day, vec3<f32>(0.28, 0.52, 0.20));
-    let night = max(vec3<f32>(0.0), mix(vec3<f32>(grey), grey * vec3<f32>(0.25, 0.58, 1.35), vec3<f32>(0.5)));
-    return mix(day, night, vec3<f32>(0.55)) * 0.24;
+// NightifyColor (standardfuncsgfx.fxh:370-381), verbatim constants.
+fn nightify_water(day: vec3<f32>, blend: f32) -> vec3<f32> {
+    let desat = mix(0.0, 0.8, blend * blend * blend);
+    let grey = dot(day, vec3<f32>(0.4, 0.3, 0.05));
+    let night = sat3(mix(vec3<f32>(grey), grey * vec3<f32>(0.2, 0.7, 1.2), vec3<f32>(0.25)));
+    return mix(day, night, vec3<f32>(desat)) * 0.5;
 }
 
 fn amb_pair_w(day_p: vec3<f32>, day_n: vec3<f32>, night_p: vec3<f32>, night_n: vec3<f32>, neg: bool, night: f32) -> vec3<f32> {
@@ -800,14 +832,14 @@ fn ambient_light(n_in: vec3<f32>, night: f32) -> vec3<f32> {
     let n = normalize(n_in - smoothstep(-0.6, 0.5, dot(n_in, vec3<f32>(0.0, -1.0, 0.0))) * vec3<f32>(0.0, 0.9, 0.0));
     let sq = n * n;
     return sq.x * amb_pair_w(
-            vec3<f32>(0.10, 0.11, 0.09), vec3<f32>(0.14, 0.15, 0.16),
-            vec3<f32>(0.18, 0.20, 0.24), vec3<f32>(0.04, 0.05, 0.08), n.x < 0.0, night)
+            vec3<f32>(0.1, 0.1, 0.05), vec3<f32>(0.15, 0.15, 0.15),
+            vec3<f32>(0.2, 0.2, 0.2), vec3<f32>(0.0, 0.0, 0.0), n.x < 0.0, night)
          + sq.y * amb_pair_w(
-            vec3<f32>(0.10, 0.13, 0.18), vec3<f32>(0.0, 0.0, 0.0),
-            vec3<f32>(0.03, 0.05, 0.09), vec3<f32>(0.0, 0.0, 0.05), n.y < 0.0, night)
+            vec3<f32>(0.03, 0.03, 0.06), vec3<f32>(0.0, 0.0, 0.0),
+            vec3<f32>(0.01, 0.01, 0.01), vec3<f32>(0.0, 0.0, 0.1), n.y < 0.0, night)
          + sq.z * amb_pair_w(
-            vec3<f32>(0.07, 0.09, 0.14), vec3<f32>(0.05, 0.06, 0.08),
-            vec3<f32>(0.06, 0.10, 0.16), vec3<f32>(0.12, 0.13, 0.18), n.z < 0.0, night);
+            vec3<f32>(0.0502, 0.05023, 0.1023), vec3<f32>(0.03, 0.033, 0.033),
+            vec3<f32>(0.06, 0.1, 0.15), vec3<f32>(0.14, 0.14, 0.2), n.z < 0.0, night);
 }
 
 fn calc_sun_dir_water(world: vec3<f32>, sel: f32) -> vec3<f32> {
@@ -833,7 +865,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let map_uv = vec2<f32>(in.uv.x, clamp(in.uv.y, 0.0005, 0.9995));
     if (textureSampleLevel(sea_mask, s, map_uv, 0.0).r < 0.5) { discard; }
 
-    // MultiSampleTexX(HeightTexture) — pdxwater.shader:257-282
+    // MultiSampleTexX(HeightTexture) — pdxwater.shader:257-282 (9 taps, ±0.5 texel)
     var h = 0.0;
     let px = 1.0 / vec2<f32>(textureDimensions(height_tex));
     for (var i = -1; i <= 1; i = i + 1) {
@@ -841,8 +873,12 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
             h = h + textureSampleLevel(height_tex, s, map_uv + vec2<f32>(f32(i), f32(j)) * px * 0.5, 0.0).r;
         }
     }
-    let world_h = (h / 9.0) * (255.0 * 0.1);
-    let water_shore = sat((world_h / 9.57 - 0.954) * 25.0);
+    // pdxwater.shader:281-282: waterHeight = sample / (95.7/255); shore = (h-0.954)*25.
+    let sample_h = h / 9.0;
+    let water_height = sample_h * (255.0 / 95.7);
+    let water_shore = sat((water_height - 0.954) * 25.0);
+    // World-space seabed height (heightmap value × 0.1) for the bathymetry tint.
+    let world_h = sample_h * 255.0 * 0.1;
     let shallow = sat(1.0 - (9.5 - world_h) / 3.8);
 
     // SampleWater — 4-octave animated LEAN wave advection (standardfuncsgfx.fxh:1230)
@@ -855,66 +891,70 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let b2 = blend_lean(0.5, c1, c2);
     let m = blend_lean(0.5, b1, b2);
 
-    // SpecularMap wave flattening (pdxwater.shader:289-296)
+    // SpecularMap wave flattening (pdxwater.shader:289-296, verbatim)
     let v_spec_map = textureSampleLevel(waterspec, s, map_uv, 0.0).a;
-    let flatten = mix(0.35, 1.0, v_spec_map);
-    var normal = normalize(vec3<f32>(m[0] * flatten * 0.6, 1.0 + (1.0 - flatten), m[1] * flatten * 0.6));
-    let bvec = vec2<f32>(m[0], m[1]) * flatten;
-    let mvec = vec3<f32>(m[2], m[3], m[4]) * (flatten * flatten);
+    var normal = normalize(vec3<f32>(m[0] * v_spec_map, 1.0 + (1.0 - v_spec_map), m[1] * v_spec_map));
+    let bvec = vec2<f32>(m[0], m[1]) * v_spec_map;
+    let mvec = vec3<f32>(m[2], m[3], m[4]) * (v_spec_map * v_spec_map);
 
     let g = calc_globe_normal(in.world.xz);
     let night_f = dnf(g);
     let day_f = 1.0 - night_f;
 
-    // LEAN Beckmann specular (pdxwater.shader:303-310 — fixed sigma components!)
+    // LEAN Beckmann specular (pdxwater.shader:303-310)
     let sun_dir = calc_sun_dir_water(in.world, night_f);
     let to_cam = normalize(u.cam_pos.xyz - in.world);
     let hh = normalize(to_cam.xzy + -sun_dir.xzy);
-    let hwave = hh.xy / max(abs(hh.z), 0.05) - bvec;
+    let hz = select(hh.z, 1e-4, abs(hh.z) < 1e-4);
+    let hwave = hh.xy / hz - bvec;
     let sigma = mvec - vec3<f32>(bvec.x * bvec.x, bvec.y * bvec.y, bvec.x * bvec.y);
     let det = sigma.x * sigma.y - sigma.z * sigma.z;
     let e = hwave.x * hwave.x * sigma.y + hwave.y * hwave.y * sigma.x - 2.0 * hwave.x * hwave.y * sigma.z;
-    let lean_spec = select(0.0, exp(-0.5 * e / max(det, 1e-4)) / sqrt(max(det, 1e-4)), det > 1e-4);
+    let lean_spec = select(0.0, exp(-0.5 * e / max(det, 1e-6)) / sqrt(max(det, 1e-6)), det > 0.0);
 
-    // Sun specular glint + directional light
+    // Sun/moon lighting + ImprovedBlinnPhong (standardfuncsgfx.fxh:642, 567)
     let shadow_term = sat(day_f + night_f);
     let sun_i = u.sun_diffuse.rgb * u.sun_diffuse.a * shadow_term * day_f
-              + u.moon_diffuse.rgb * (u.moon_diffuse.a * 0.28) * shadow_term * night_f;
+              + u.moon_diffuse.rgb * u.moon_diffuse.a * shadow_term * night_f;
     let to_light = -sun_dir;
     let hv = normalize(to_cam + to_light);
     let ndl = sat(dot(normal, to_light));
     let ndh = sat(dot(normal, hv));
-    let spec_pow = 48.0 + sat(lean_spec) * 96.0;
-    let fres_spec = vec3<f32>(0.025) + vec3<f32>(0.975) * pow(1.0 - sat(dot(to_light, hv)), 5.0);
-    let spec_glint = pow(ndh, spec_pow) * fres_spec * sun_i * ndl * (0.65 + 0.35 * v_spec_map);
+    // vGlossiness = (spec/9) * (1 - vSpecMap); non-linear = exp2(11 * gloss).
+    let gloss = sat((lean_spec / 9.0) * (1.0 - v_spec_map));
+    let gloss_nl = exp2(11.0 * gloss);
+    let spec_color = vec3<f32>(0.010);
+    let normalization = (gloss_nl + 2.0) / 8.0;
+    let fresnel_spec = spec_color + (vec3<f32>(1.0) - spec_color) * pow(1.0 - sat(dot(to_light, hv)), 5.0);
+    let spec_light = normalization * pow(ndh, gloss_nl) * fresnel_spec * sun_i * ndl;
+    let diff_light = sun_i * ndl;
 
-    // Deep-to-shallow ocean bathymetry + reflection cubemap (linear space)
+    // Water body color: shipped deep-water tint + shallow bathymetry.
     let wcm_lin = to_linear(textureSampleLevel(wm, s, map_uv, 0.0).rgb);
     let shallow_tint = to_linear(vec3<f32>(0.18, 0.44, 0.56));
     let body = mix(wcm_lin * 1.15, mix(wcm_lin * 1.35, shallow_tint, 0.48), shallow * shallow);
 
-    let eye_dir = -to_cam;
+    // Cubemap reflection with the shader's Fresnel (pdxwater.shader:318-337).
+    let eye_dir = -to_cam; // = normalize(Input.pos - vCamPos)
     let refl_lin = to_linear(textureSampleLevel(reflection_cube, s, reflect(eye_dir, normal), 0.0).rgb);
-    let ndotv = sat(dot(to_cam, normal));
-    let fresnel = sat(0.08 + 0.42 * pow(1.0 - ndotv, 4.0));
-    var diffuse_col = mix(body, refl_lin * vec3<f32>(0.55, 0.72, 0.92), vec3<f32>(fresnel * 0.45));
+    let f0 = sat(dot(-eye_dir, normal)) * 0.5;
+    let fresnel = sat(0.5 + 0.5 * pow(1.0 - f0, 10.0));
+    // pdxwater.shader:361 darkness offset (lerp toward black by 0.2).
+    let diffuse_col = (body * (1.0 - fresnel) + refl_lin * fresnel) * 0.8;
 
-    // Subtle coastal shoreline foam right next to land
-    let foam_band = smoothstep(0.08, 0.55, water_shore) * (1.0 - smoothstep(0.75, 1.0, water_shore));
-    let foam_wave = 0.65 + 0.35 * sin(in.world.x * 0.55 + in.world.z * 0.45 + u.time.x * 1.6);
-    diffuse_col = mix(diffuse_col, to_linear(vec3<f32>(0.62, 0.76, 0.84)), foam_band * foam_wave * 0.32);
-
-    // ComposeLight
+    // ComposeLight (standardfuncsgfx.fxh:679)
     let amb = ambient_light(normal, night_f);
-    var v_out = ((amb + sun_i * (0.28 + 0.72 * ndl)) * diffuse_col) + spec_glint;
+    var v_out = ((amb + diff_light) * diffuse_col) + spec_light;
 
-    // Distance fog + day/night terminator
+    // ApplyDistanceFog (standardfuncsgfx.fxh:203-229)
     let diff = u.cam_pos.xyz - in.world;
-    let vfog = 1.0 - abs(to_cam.y);
+    let vfog = 1.0 - abs(normalize(diff).y);
     let sqd = dot(diff, diff);
-    let fog = sat(min((sqd - 200.0 * 200.0) / (2200.0 * 2200.0 - 200.0 * 200.0), 0.28)) * vfog * vfog;
-    v_out = mix(v_out, to_linear(vec3<f32>(0.12, 0.28, 0.6)), vec3<f32>(fog));
-    v_out = mix(v_out, nightify_water(v_out), vec3<f32>(night_f * 0.85));
+    let fog = sat(min((sqd - 1.0) / (150.0 * 150.0 - 1.0), 0.35)) * vfog;
+    v_out = mix(v_out, vec3<f32>(0.12, 0.28, 0.6), vec3<f32>(fog));
+    // DayNightWithBlend: blend = lerp(BORDER_NIGHT_DESATURATION_MAX, 1.0, vBloomAlpha);
+    // open water carries no border overlay, so the blend is 0.2.
+    v_out = mix(v_out, nightify_water(v_out, 0.2), vec3<f32>(night_f * 0.85));
 
     return vec4<f32>(tonemap_srgb(v_out), 1.0 - water_shore);
 }
@@ -962,7 +1002,7 @@ fn vs(@location(0) p: vec4<f32>, @location(1) uv_tan: vec4<f32>) -> VsOut {
 fn sat(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
 fn sat3(v: vec3<f32>) -> vec3<f32> { return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)); }
 fn fmod_loop(a: f32) -> f32 { return a - floor(a); }
-fn to_gamma(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(0.45454545)); }
+fn to_gamma(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(0.45)); }
 fn to_linear(c: vec3<f32>) -> vec3<f32> { return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)); }
 
 fn uc2_curve(x: vec3<f32>) -> vec3<f32> {
@@ -991,57 +1031,154 @@ fn calc_globe_normal(world_xz: vec2<f32>) -> vec3<f32> {
     return normalize(vec3<f32>(sin(x * 6.2831) * xz_len, y, cos(x * 6.2831) * xz_len));
 }
 
+// SampleLEAN / BlendLEAN (standardfuncsgfx.fxh:1180-1198) for the river's
+// SampleWater variant.
+fn sample_lean(uv: vec2<f32>) -> array<f32, 5> {
+    let l1 = textureSampleLevel(lean1, s, uv, 0.0);
+    let l2 = textureSampleLevel(lean2, s, uv, 0.0);
+    let vscale = 1.7;
+    let b = (2.0 * l2.xy - vec2<f32>(1.0)) * vscale;
+    let m = vec3<f32>(l2.zw, (2.0 * l1.w - 1.0) * 0.5) * vscale * vscale;
+    return array<f32, 5>(b.x, b.y, m.x, m.y, m.z);
+}
+fn blend_lean(t: f32, a: array<f32, 5>, b: array<f32, 5>) -> array<f32, 5> {
+    let v = 1.0 - t;
+    let t2 = v * v;
+    let uu2 = t * t;
+    return array<f32, 5>(
+        a[0] * v + b[0] * t,
+        a[1] * v + b[1] * t,
+        a[2] * t2 + b[2] * uu2 + 2.0 * v * t * a[0] * b[0],
+        a[3] * t2 + b[3] * uu2 + 2.0 * v * t * a[1] * b[1],
+        a[4] * t2 + b[4] * uu2 + v * t * a[0] * b[1] + v * t * a[1] * b[0]);
+}
+fn amb_pair(day_p: vec3<f32>, day_n: vec3<f32>, night_p: vec3<f32>, night_n: vec3<f32>, neg: bool, night: f32) -> vec3<f32> {
+    return mix(select(day_p, day_n, neg), sat3(select(night_p, night_n, neg) * 3.0), vec3<f32>(night));
+}
+fn ambient_light(n_in: vec3<f32>, night: f32) -> vec3<f32> {
+    let n = normalize(n_in - smoothstep(-0.6, 0.5, dot(n_in, vec3<f32>(0.0, -1.0, 0.0))) * vec3<f32>(0.0, 0.9, 0.0));
+    let sq = n * n;
+    return sq.x * amb_pair(vec3<f32>(0.1, 0.1, 0.05), vec3<f32>(0.15, 0.15, 0.15),
+                           vec3<f32>(0.2), vec3<f32>(0.0), n.x < 0.0, night)
+         + sq.y * amb_pair(vec3<f32>(0.03, 0.03, 0.06), vec3<f32>(0.0),
+                           vec3<f32>(0.01), vec3<f32>(0.0, 0.0, 0.1), n.y < 0.0, night)
+         + sq.z * amb_pair(vec3<f32>(0.0502, 0.05023, 0.1023), vec3<f32>(0.03, 0.033, 0.033),
+                           vec3<f32>(0.06, 0.1, 0.15), vec3<f32>(0.14, 0.14, 0.2), n.z < 0.0, night);
+}
+fn nightify(day: vec3<f32>, blend: f32) -> vec3<f32> {
+    let desat = mix(0.0, 0.8, blend * blend * blend);
+    let grey = dot(day, vec3<f32>(0.4, 0.3, 0.05));
+    let night = sat3(mix(vec3<f32>(grey), grey * vec3<f32>(0.2, 0.7, 1.2), vec3<f32>(0.25)));
+    return mix(day, night, vec3<f32>(desat)) * 0.5;
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    // Symmetric cross-section profile (river.shader:266-288)
+    // Cross-section profile (river.shader:266-289, verbatim).
     var nuv = in.uv;
-    if (nuv.y < 0.5) { nuv.y = 1.0 - nuv.y; }
-    let edge_v = sat(nuv.y * 4.0 - 3.0);
-    let flow_u = in.uv.x - u.time.x * 0.06;
-    let bank_uv = vec2<f32>(flow_u, 1.0 - edge_v);
+    var flip = -1.0;
+    if (nuv.y < 0.5) {
+        nuv.y = 1.0 - nuv.y;
+        flip = 1.0;
+    }
+    nuv.y = sat(nuv.y * 4.0 - 3.0);
 
-    // Real shipped water color + animated river surface diffuse + riverbank mask
     let world_uv = vec2<f32>(in.world_uv.x, clamp(in.world_uv.y, 0.0005, 0.9995));
-    let wc_lin = to_linear(textureSampleLevel(water_color, s, world_uv, 0.0).rgb) * 1.15;
-    let diff_lin = to_linear(textureSampleLevel(river_diffuse, s, bank_uv, 0.0).rgb);
-    let mask_sample = textureSampleLevel(river_masks, s, vec2<f32>(flow_u * 0.5, edge_v), 0.0);
-
-    var bank_mix = mask_sample.b;
-    var river_alpha = mask_sample.r;
+    let water_col = textureSampleLevel(water_color, s, world_uv, 0.0).rgb;
+    let diffuse_s = textureSampleLevel(river_diffuse, s, vec2<f32>(nuv.x, 1.0 - nuv.y), 0.0);
+    // RiverData: .b = river/bank mixer, .r = river alpha.
+    var side = textureSampleLevel(river_masks, s, nuv, 0.0).br;
     if (abs(in.uv.y - 0.5) <= 0.25) {
-        bank_mix = 0.0;
-        river_alpha = 1.0;
+        side.x = 0.0;
+        side.y = 1.0;
     }
 
-    // Animated wave normal from lean2 + riverbank normal
-    let l1 = textureSampleLevel(lean1, s, vec2<f32>(flow_u * 2.2, in.uv.y * 1.5), 0.0);
-    let l2 = textureSampleLevel(lean2, s, vec2<f32>(flow_u * 3.1, in.uv.y * 2.0) + vec2<f32>(0.0, u.time.x * 0.02), 0.0);
-    let w_nrm = normalize(vec3<f32>((l2.x * 2.0 - 1.0) * 0.5, 1.0, (l2.y * 2.0 - 1.0) * 0.5 + (l1.w - 0.5) * 0.2));
-    let b_nrm = normalize(textureSampleLevel(river_normal, s, bank_uv, 0.0).rbg - vec3<f32>(0.5));
-    let nrm = normalize(mix(w_nrm, b_nrm, bank_mix));
+    // SampleWater (river.shader:294-309): per-octave UV/time multipliers.
+    let vt = u.time.x * 0.05;
+    let b1 = blend_lean(0.5,
+        sample_lean(in.uv * 0.24 + vt * vec2<f32>(0.392)),
+        sample_lean(in.uv * 0.24 + vt * vec2<f32>(0.412)));
+    let b2 = blend_lean(0.5,
+        sample_lean(in.uv * vec2<f32>(0.4, -0.4) + vt * vec2<f32>(0.38)),
+        sample_lean(in.uv * vec2<f32>(0.4, -0.4) + vt * vec2<f32>(0.408)));
+    let m = blend_lean(0.5, b1, b2);
+    let bvec = vec2<f32>(m[0], m[1]);
+    let mvec = vec3<f32>(m[2], m[3], m[4]);
+    let water_normal = normalize(vec3<f32>(bvec.x, 1.0, bvec.y));
 
-    // Blend river water body with riverbank diffuse + specular glint
-    var col = mix(wc_lin * vec3<f32>(0.82, 1.02, 1.18), diff_lin, bank_mix * 0.65);
+    // Canal/side normal (river.shader:328-336): mirrored bank normal, z flipped
+    // on the lower half. TBN collapses to this orientation for our ribbons.
+    let cn = normalize(textureSampleLevel(river_normal, s, vec2<f32>(nuv.x, 1.0 - nuv.y), 0.0).rbg - vec3<f32>(0.5));
+    let canal = normalize(vec3<f32>(cn.x, cn.y, cn.z * flip));
+    let nrm = normalize(mix(water_normal, canal, side.x));
 
+    // Sun/moon direction (CalculateSunDirectionWater): the same virtual bodies
+    // main.rs derives from the hour fraction, at SUN/MOON_HEIGHT_WATER.
     let g = calc_globe_normal(in.world.xz);
-    let nf = sat((dot(g, u.hour_sun.yzw) + 0.025) / 0.05);
-    let day_f = 1.0 - nf;
+    let night_f = sat((dot(g, u.hour_sun.yzw) + 0.01) / 0.02);
+    let day_f = 1.0 - night_f;
+    let raw_sun_x = 2793.0 + (0.5 - u.hour_sun.x) * u.map_size.x;
+    let sun_x = raw_sun_x - floor(raw_sun_x / u.map_size.x) * u.map_size.x;
+    let raw_moon_x = sun_x + u.map_size.x * 0.5;
+    let moon_x = raw_moon_x - floor(raw_moon_x / u.map_size.x) * u.map_size.x;
+    let sun_z = u.map_size.y - 848.0;
+    let sun2_z = u.map_size.y - 100.0;
+    var src = mix(vec3<f32>(sun_x, 5000.0, sun_z), vec3<f32>(moon_x, 550.0, sun_z), vec3<f32>(night_f));
+    var src2 = mix(vec3<f32>(sun_x, 5000.0, sun2_z), vec3<f32>(moon_x, 550.0, sun2_z), vec3<f32>(night_f));
+    let half_w = u.map_size.x * 0.5;
+    if (in.world.x - src.x > half_w) { src.x = src.x + u.map_size.x; }
+    else if (in.world.x - src.x < -half_w) { src.x = src.x - u.map_size.x; }
+    if (in.world.x - src2.x > half_w) { src2.x = src2.x + u.map_size.x; }
+    else if (in.world.x - src2.x < -half_w) { src2.x = src2.x - u.map_size.x; }
+    let lf = smoothstep(0.5, 1.0, abs(in.world.x - src.x) / half_w);
+    let sun_dir = normalize(in.world - mix(src, src2, vec3<f32>(lf)));
+
     let to_cam = normalize(u.cam_pos.xyz - in.world);
-    let light_dir = normalize(vec3<f32>(0.25, 0.85, 0.45));
-    let ndl = sat(dot(nrm, light_dir));
-    let hv = normalize(to_cam + light_dir);
-    let spec = pow(sat(dot(nrm, hv)), 32.0) * (1.0 - bank_mix) * 0.12 * day_f;
+    let hvec = normalize(to_cam.xzy + -sun_dir.xzy);
+    let hz = select(hvec.z, 1e-4, abs(hvec.z) < 1e-4);
+    let hwave = hvec.xy / hz - bvec;
+    let sigma = mvec - vec3<f32>(bvec.x * bvec.x, bvec.y * bvec.y, bvec.x * bvec.y);
+    let det = sigma.x * sigma.y - sigma.z * sigma.z;
+    let e = hwave.x * hwave.x * sigma.y + hwave.y * hwave.y * sigma.x - 2.0 * hwave.x * hwave.y * sigma.z;
+    let spec = select(0.0, exp(-0.5 * e / max(det, 1e-6)) / sqrt(max(det, 1e-6)), det > 0.0);
 
-    let lit = col * (0.28 + 0.72 * ndl * day_f + 0.14 * nf) + vec3<f32>(spec);
-    let grey = dot(lit, vec3<f32>(0.28, 0.52, 0.20));
-    let night_lit = mix(lit, vec3<f32>(grey) * vec3<f32>(0.28, 0.58, 1.30), vec3<f32>(0.55)) * 0.24;
-    let final_lin = mix(lit, night_lit, vec3<f32>(nf * 0.85));
+    // Glossiness / specular intensity (river.shader:368-370, no snow pass).
+    let gloss = mix(sat(spec / 0.5), 5.0, side.x);
+    let gloss_nl = exp2(11.0 * gloss);
+    let gb_cam_dist = sat((u.cam_pos.y - 100.0) / (350.0 - 100.0));
+    let gb_factor = 1.0 - (1.0 - clamp(gb_cam_dist, 0.0, 0.8));
+    let spec_int = mix(0.085, diffuse_s.a, side.x) * (1.0 - gb_factor * 0.5);
 
-    // Crisp riverbank alpha feathering + subtle fade when zoomed far out
-    let cam_fade = 1.0 - smoothstep(1100.0, 2200.0, u.cam_pos.y);
-    let cross_feather = smoothstep(0.0, 0.22, 0.5 - abs(in.uv.y - 0.5));
-    let alpha = sat(river_alpha * cross_feather * 0.88 * cam_fade);
-    return vec4<f32>(tonemap_srgb(final_lin), alpha);
+    // CalculateSunLight + ImprovedBlinnPhong + ComposeLight.
+    let shadow_term = sat(day_f + night_f);
+    let sun_i = vec3<f32>(1.0) * shadow_term * day_f
+              + vec3<f32>(0.5, 0.76, 1.0) * 2.5 * shadow_term * night_f;
+    let to_light = -sun_dir;
+    let hv = normalize(to_cam + to_light);
+    let ndl = sat(dot(nrm, to_light));
+    let ndh = sat(dot(nrm, hv));
+    let normalization = (gloss_nl + 2.0) / 8.0;
+    let fres = vec3<f32>(spec_int) + (vec3<f32>(1.0) - vec3<f32>(spec_int)) * pow(1.0 - sat(dot(to_light, hv)), 5.0);
+    let spec_light = normalization * pow(ndh, gloss_nl) * fres * sun_i * ndl;
+    let diff_light = sun_i * ndl;
+
+    let diffuse = mix(water_col, diffuse_s.rgb, side.x);
+    let amb = ambient_light(nrm, night_f);
+    var v_out = ((amb + diff_light) * diffuse) + spec_light;
+
+    // ApplyDistanceFog + DayNightWithBlend (blend = 1 away from border textures).
+    let diffv = u.cam_pos.xyz - in.world;
+    let vfog = 1.0 - abs(normalize(diffv).y);
+    let sqd = dot(diffv, diffv);
+    let fog = sat(min((sqd - 1.0) / (150.0 * 150.0 - 1.0), 0.35)) * vfog;
+    v_out = mix(v_out, vec3<f32>(0.12, 0.28, 0.6), vec3<f32>(fog));
+    // DayNightWithBlend with the same border blend (0.2 away from borders).
+    v_out = mix(v_out, nightify(v_out, 0.2), vec3<f32>(night_f * 0.85));
+
+    // Symmetric cross-river feather (our 2-row ribbons carry v in {0,1}).
+    let cross_feather = smoothstep(0.0, 0.25, 0.5 - abs(in.uv.y - 0.5));
+    let alpha = sat(side.y * cross_feather * 0.92);
+    return vec4<f32>(tonemap_srgb(v_out), alpha);
 }
 "#;
 
