@@ -9,7 +9,9 @@
 use crate::screens::{GridEntrySpec, GuiBindings, Screen, TextureSink, Ui, UiViewState};
 use cw_world::diplomacy::VictoryPointMap;
 use cw_world::peace::PeaceConference;
-use cw_world::trade::{ResourceKind, TradeState, RESOURCES_PER_CIV_FACTORY};
+use cw_world::trade::{
+    ResourceKind, TradeState, MAX_CIV_FACTORIES_PER_TRADE, RESOURCES_PER_CIV_FACTORY,
+};
 use cw_world::{Country, World};
 use std::collections::HashMap;
 
@@ -292,6 +294,10 @@ pub fn build_trade_screen(
         if tag == player_tag {
             continue;
         }
+        // Enemies (and others we cannot legally trade with) are not offered.
+        if !TradeState::can_trade_with(world, player_tag, tag) {
+            continue;
+        }
         let avail = trade.available_for_export(world, tag, state_controllers)[res_idx];
         let active_deal = trade.deals.iter().find(|d| {
             d.importer == player_tag && d.exporter == *tag && d.resource == sel_res
@@ -347,7 +353,10 @@ pub fn build_trade_screen(
             );
             eb.texts
                 .insert("convoys".into(), row.convoys.to_string());
-            eb.click_ids.insert("Background".into(), add_id);
+            let at_cap = row.active_civ >= MAX_CIV_FACTORIES_PER_TRADE;
+            if !at_cap {
+                eb.click_ids.insert("Background".into(), add_id);
+            }
             eb.tooltips.insert(
                 "Background".into(),
                 (
@@ -355,7 +364,11 @@ pub fn build_trade_screen(
                     vec![
                         format!("Available: {:.0} units", row.available),
                         format!("Cost: 1 Civilian Factory per {} units", RESOURCES_PER_CIV_FACTORY),
-                        "Click row to add +1 factory (+8 units).".into(),
+                        if at_cap {
+                            format!("Contract cap reached ({MAX_CIV_FACTORIES_PER_TRADE} factories).")
+                        } else {
+                            "Click row to add +1 factory (+8 units).".into()
+                        },
                     ],
                 ),
             );

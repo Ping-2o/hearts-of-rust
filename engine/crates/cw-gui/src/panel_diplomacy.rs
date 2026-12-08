@@ -167,6 +167,10 @@ fn build_country_list_bindings(
         .get(player_tag)
         .map(country_ideology)
         .unwrap_or("neutrality");
+    let player_cs = world
+        .countries
+        .get(player_tag)
+        .and_then(|c| c.state.as_ref());
     if !player_tag.is_empty() {
         b.flags.insert(
             "opinion_flag1".into(),
@@ -203,7 +207,6 @@ fn build_country_list_bindings(
         at_war: bool,
         justifying: bool,
         capitulated: bool,
-        same_faction: bool,
     }
 
     let mut rows: Vec<Row> = Vec::new();
@@ -220,7 +223,6 @@ fn build_country_list_bindings(
         let at_war = diplo.are_at_war(player_tag, tag);
         let justifying = diplo.justification_for(player_tag, tag).is_some();
         let capitulated = diplo.capitulated.contains(tag);
-        let same_faction = shares_faction(world, player_tag, tag);
         rows.push(Row {
             tag: tag.clone(),
             display_name,
@@ -229,7 +231,6 @@ fn build_country_list_bindings(
             at_war,
             justifying,
             capitulated,
-            same_faction,
         });
     }
 
@@ -264,15 +265,21 @@ fn build_country_list_bindings(
             };
             eb.texts.insert("name".into(), label);
 
-            let opinion = if row.at_war {
-                "-100"
-            } else if row.same_faction {
-                "+25"
-            } else {
-                "0"
-            };
-            eb.texts.insert("our_opinion".into(), opinion.into());
-            eb.texts.insert("their_opinion".into(), opinion.into());
+            let our_opinion = player_cs
+                .and_then(|s| s.opinions.get(&row.tag))
+                .copied()
+                .unwrap_or(0.0);
+            let their_opinion = world
+                .countries
+                .get(&row.tag)
+                .and_then(|c| c.state.as_ref())
+                .and_then(|s| s.opinions.get(player_tag))
+                .copied()
+                .unwrap_or(0.0);
+            eb.texts
+                .insert("our_opinion".into(), format!("{our_opinion:+.0}"));
+            eb.texts
+                .insert("their_opinion".into(), format!("{their_opinion:+.0}"));
 
             eb.click_ids
                 .insert("Background".into(), format!("diplo_sel:{}", row.tag));
@@ -390,15 +397,21 @@ fn build_country_detail_bindings(
         resolve_leader_name(ui, world, target_cs),
     );
 
-    let opinion = if at_war {
-        "-100"
-    } else if same_fac {
-        "+25"
-    } else {
-        "0"
-    };
-    b.texts.insert("our_opinion_value".into(), opinion.into());
-    b.texts.insert("their_opinion_value".into(), opinion.into());
+    let our_opinion = world
+        .countries
+        .get(player_tag)
+        .and_then(|c| c.state.as_ref())
+        .and_then(|s| s.opinions.get(target))
+        .copied()
+        .unwrap_or(0.0);
+    let their_opinion = target_cs
+        .and_then(|s| s.opinions.get(player_tag))
+        .copied()
+        .unwrap_or(0.0);
+    b.texts
+        .insert("our_opinion_value".into(), format!("{our_opinion:+.0}"));
+    b.texts
+        .insert("their_opinion_value".into(), format!("{their_opinion:+.0}"));
 
     let stab = target_cs.and_then(|s| s.stability).unwrap_or(0.5) * 100.0;
     let ws = target_cs.and_then(|s| s.war_support).unwrap_or(0.5) * 100.0;
@@ -522,19 +535,32 @@ fn build_country_detail_bindings(
                 ));
             }
 
-            let allow_declare = has_ready_wg || player_ideol == "fascism";
-            if allow_declare {
-                let cost_tag = if has_ready_wg { "READY" } else { "NO CB" };
-                let tip = if has_ready_wg {
-                    format!("Declare war on {target_name} using our ready war goal.")
-                } else {
-                    format!("Declare war on {target_name} immediately.")
-                };
+            // War requires a completed (ready) war goal; no-CB declarations are
+            // not allowed from the UI.
+            if has_ready_wg {
                 actions.push(action_entry(
                     "Declare War",
-                    cost_tag,
+                    "READY",
                     &format!("diplo_war:{target}"),
-                    (format!("Declare War on {target_name}"), vec![tip]),
+                    (
+                        format!("Declare War on {target_name}"),
+                        vec![format!(
+                            "Declare war on {target_name} using our ready war goal."
+                        )],
+                    ),
+                ));
+            } else {
+                // Show a disabled entry so the player understands why it is unavailable.
+                let cid = format!("diplo_war:{target}");
+                disabled_ids.push(cid.clone());
+                actions.push(action_entry(
+                    "Declare War",
+                    "NO CB",
+                    &cid,
+                    (
+                        format!("Declare War on {target_name}"),
+                        vec!["A war goal is required. Justify one first.".into()],
+                    ),
                 ));
             }
         } else {

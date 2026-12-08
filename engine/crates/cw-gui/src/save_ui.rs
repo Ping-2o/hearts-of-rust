@@ -175,6 +175,16 @@ pub fn next_save_filename(dir: &Path, tag: &str, date_slug: &str) -> PathBuf {
     }
 }
 
+/// Ensure the parent directory of a save path exists before anything writes to
+/// it (the writer may live outside this module, e.g. `main.rs`/`cw-world`).
+fn ensure_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+}
+
 /// Route a widget click inside the Save / Load menu into a [`SaveMenuAction`].
 pub fn handle_save_menu_click(
     widget_name: &str,
@@ -211,6 +221,7 @@ pub fn handle_save_menu_click(
         }
         "save_quick" => {
             let path = next_save_filename(&menu.save_dir, tag, date_slug);
+            ensure_parent_dir(&path);
             SaveMenuAction::QuickSave(path)
         }
         "save_named" => {
@@ -219,6 +230,7 @@ pub fn handle_save_menu_click(
             } else {
                 next_save_filename(&menu.save_dir, tag, date_slug)
             };
+            ensure_parent_dir(&path);
             SaveMenuAction::SaveNamed(path)
         }
         "save_load_sel" => {

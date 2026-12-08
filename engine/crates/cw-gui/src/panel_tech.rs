@@ -66,7 +66,11 @@ pub enum TechPanelAction {
     PickSlot(usize),
     SelectFolder(String),
     StartResearch { slot: usize, tech: String },
-    CancelResearch(usize),
+    /// Cancel the research the player sees in `slot`. `tech` is the stable
+    /// identity captured when the row was drawn; the caller resolves it to the
+    /// current positional slot index so a completed/removed entry can never
+    /// make the cancel button hit a different technology.
+    CancelResearch { slot: usize, tech: String },
     Close,
 }
 
@@ -369,9 +373,17 @@ pub fn handle_tech_click(widget_name: &str, panel: &mut TechPanelState) -> TechP
         return TechPanelAction::Close;
     }
     if let Some(slot_s) = widget_name.strip_prefix("research_cancel:") {
-        if let Ok(slot) = slot_s.parse::<usize>() {
+        // `research_cancel:<index>` (legacy) or `research_cancel:<index>:<tech_id>`.
+        let (idx_s, tech) = match slot_s.split_once(':') {
+            Some((i, t)) => (i, Some(t.to_string())),
+            None => (slot_s, None),
+        };
+        if let Ok(slot) = idx_s.parse::<usize>() {
             panel.active_slot = Some(slot);
-            return TechPanelAction::CancelResearch(slot);
+            return TechPanelAction::CancelResearch {
+                slot,
+                tech: tech.filter(|t| !t.is_empty()).unwrap_or_default(),
+            };
         }
     }
     if let Some(slot_s) = widget_name.strip_prefix("research_slot:") {
@@ -954,9 +966,9 @@ fn build_tech_screen_synthetic(
             (sx, 106.0, 190.0, 68.0),
             None,
         ));
-        if slot.tech_id.is_some() {
+        if let Some(ref tech_id) = slot.tech_id {
             screen.widgets.push(mk_btn(
-                format!("research_cancel:{}", slot.index),
+                format!("research_cancel:{}:{tech_id}", slot.index),
                 (sx + 168.0, 110.0, 18.0, 18.0),
                 None,
             ));
@@ -1194,8 +1206,11 @@ mod tests {
 
         // Cancel slot 0 & Close
         assert_eq!(
-            handle_tech_click("research_cancel:0", &mut panel),
-            TechPanelAction::CancelResearch(0)
+            handle_tech_click("research_cancel:0:infantry_weapons1", &mut panel),
+            TechPanelAction::CancelResearch {
+                slot: 0,
+                tech: "infantry_weapons1".into()
+            }
         );
         assert_eq!(panel.active_slot, Some(0));
         assert_eq!(
@@ -1278,8 +1293,11 @@ mod tests {
         assert!(screen.widgets.iter().any(|w| w.name == "close_button" && w.is_button));
         assert!(screen.widgets.iter().any(|w| w.name == "research_slot:0" && w.is_button));
         assert!(screen.widgets.iter().any(|w| w.name == "research_slot:3" && w.is_button));
-        assert!(screen.widgets.iter().any(|w| w.name == "research_cancel:0" && w.is_button));
-        assert!(!screen.widgets.iter().any(|w| w.name == "research_cancel:1"));
+        assert!(screen
+            .widgets
+            .iter()
+            .any(|w| w.name == "research_cancel:0:infantry_weapons1" && w.is_button));
+        assert!(!screen.widgets.iter().any(|w| w.name.starts_with("research_cancel:1")));
         assert_eq!(
             screen
                 .widgets

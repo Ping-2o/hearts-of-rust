@@ -98,7 +98,10 @@ pub fn decision_rows(ui: &Ui, views: Vec<DecisionView>) -> Vec<DecisionRowData> 
                 name,
                 pp_cost: d.pp_cost,
                 can_take: d.can_take,
-                days_left: d.active_days_left.or(d.cooldown_days_left),
+                days_remove: d.days_remove,
+                active_days_left: d.active_days_left,
+                cooldown_days_left: d.cooldown_days_left,
+                reason: d.reason,
             }
         })
         .collect()
@@ -217,8 +220,20 @@ pub fn handle_active_panel_click(
                 }
                 PanelClickOutcome::Rebuild { rebuild_topbar: true }
             }
-            TechPanelAction::CancelResearch(slot) => {
-                if let Err(e) = view.apply_player_command(PlayerCommand::CancelResearch { slot }) {
+            TechPanelAction::CancelResearch { slot, tech } => {
+                // Resolve the stable tech identity to its current positional slot
+                // index (the world stores in-progress research in a BTreeMap keyed
+                // by tech id, so positions shift when a tech finishes).
+                let resolved = view
+                    .world
+                    .countries
+                    .get(&tag)
+                    .and_then(|c| c.state.as_ref())
+                    .and_then(|s| s.research_slots_in_progress.keys().position(|k| k == &tech))
+                    .unwrap_or(slot);
+                if let Err(e) =
+                    view.apply_player_command(PlayerCommand::CancelResearch { slot: resolved })
+                {
                     eprintln!("CancelResearch failed: {e}");
                 }
                 PanelClickOutcome::Rebuild { rebuild_topbar: true }
@@ -228,10 +243,33 @@ pub fn handle_active_panel_click(
         },
         "countryproductionlineview" => match handle_production_click(widget_name, panels.prod) {
             ProductionAction::ChangeFactories { line, delta } => {
-                if let Err(e) =
-                    view.apply_player_command(PlayerCommand::SetProductionFactories { line, delta })
-                {
-                    eprintln!("SetProductionFactories failed: {e}");
+                // Never request more factories than the country actually owns:
+                // the header must stay `used <= total` and rebalance otherwise
+                // silently starves lower lines.
+                let can_grow = if delta <= 0 {
+                    true
+                } else {
+                    let econ = compute_country_economy(&view.world, &tag);
+                    let requested: i64 = view
+                        .world
+                        .countries
+                        .get(&tag)
+                        .and_then(|c| c.state.as_ref())
+                        .map(|s| {
+                            s.production_lines
+                                .iter()
+                                .map(|l| l.requested_factories.max(0))
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    requested < econ.total_mil as i64
+                };
+                if can_grow {
+                    if let Err(e) = view.apply_player_command(
+                        PlayerCommand::SetProductionFactories { line, delta },
+                    ) {
+                        eprintln!("SetProductionFactories failed: {e}");
+                    }
                 }
                 PanelClickOutcome::Rebuild { rebuild_topbar: true }
             }
