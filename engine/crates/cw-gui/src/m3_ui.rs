@@ -8,7 +8,8 @@ use crate::models_3d::{instance_matrix, ModelInstance};
 use crate::panel_air::{build_air_screen, handle_air_click, AirPanelAction, AirPanelState};
 use crate::panel_army::{build_army_screen, handle_army_click, ArmyPanelAction, ArmyPanelState};
 use crate::panel_naval::{
-    build_navy_overview_screen, handle_naval_click, NavalPanelAction, NavalPanelState,
+    build_naval_combat_screen, build_navy_overview_screen, handle_naval_click, NavalPanelAction,
+    NavalPanelState,
 };
 use crate::panel_trade_peace::{
     build_peace_screen, build_trade_screen, handle_peace_click, handle_trade_click, PeaceAction,
@@ -131,16 +132,33 @@ pub fn build_m3_panel(
             ))
         }
         "countryarmyview" => match state.army_tab {
-            1 => Some(build_navy_overview_screen(
-                ui,
-                &view.world,
-                &view.war.naval,
-                tag,
-                state,
-                &m3.naval,
-                vp,
-                sink,
-            )),
+            1 => {
+                // A clicked battle badge ("naval_battle:<id>") opens the real
+                // shipped `navalcombatview` inspector for that battle.
+                if let Some(bid) = m3.naval.selected_battle_id {
+                    if let Some(battle) = view.war.naval.battles.iter().find(|b| b.id == bid) {
+                        return Some(build_naval_combat_screen(
+                            ui,
+                            &view.world,
+                            battle,
+                            state,
+                            &m3.naval,
+                            vp,
+                            sink,
+                        ));
+                    }
+                }
+                Some(build_navy_overview_screen(
+                    ui,
+                    &view.world,
+                    &view.war.naval,
+                    tag,
+                    state,
+                    &m3.naval,
+                    vp,
+                    sink,
+                ))
+            }
             2 => Some(build_air_screen(
                 ui,
                 &view.world,
@@ -218,40 +236,67 @@ pub fn handle_m3_panel_click(
             TradeAction::None => PanelClickOutcome::Unhandled,
         },
         "countryarmyview" => match army_tab {
-            1 => match handle_naval_click(widget_name, &mut m3.naval) {
-                NavalPanelAction::Close => PanelClickOutcome::ClosePanel,
-                NavalPanelAction::None => PanelClickOutcome::Unhandled,
-                NavalPanelAction::AssignMission { tf_id, mission } => {
-                    let cur_regions = view
-                        .war
-                        .naval
-                        .task_forces
-                        .iter()
-                        .find(|t| t.id == tf_id)
-                        .map(|t| t.assigned_regions.clone())
-                        .unwrap_or_default();
-                    view.war.naval.assign_mission(tf_id, mission, cur_regions);
-                    PanelClickOutcome::Rebuild { rebuild_topbar: false }
+            1 => {
+                // While the naval-combat inspector is open, its close button
+                // returns to the navy overview instead of closing the panel.
+                if m3.naval.selected_battle_id.is_some()
+                    && matches!(widget_name, "close" | "close_button" | "naval_close")
+                {
+                    m3.naval.selected_battle_id = None;
+                    return PanelClickOutcome::Rebuild { rebuild_topbar: false };
                 }
-                NavalPanelAction::DisengageBattle(bid) => {
-                    view.war.naval.disengage_battle(bid);
-                    PanelClickOutcome::Rebuild { rebuild_topbar: false }
+                match handle_naval_click(widget_name, &mut m3.naval) {
+                    NavalPanelAction::Close => PanelClickOutcome::ClosePanel,
+                    NavalPanelAction::None => PanelClickOutcome::Unhandled,
+                    NavalPanelAction::AssignMission { tf_id, mission } => {
+                        let cur_regions = view
+                            .war
+                            .naval
+                            .task_forces
+                            .iter()
+                            .find(|t| t.id == tf_id)
+                            .map(|t| t.assigned_regions.clone())
+                            .unwrap_or_default();
+                        view.war.naval.assign_mission(tf_id, mission, cur_regions);
+                        PanelClickOutcome::Rebuild { rebuild_topbar: false }
+                    }
+                    NavalPanelAction::DisengageBattle(bid) => {
+                        view.war.naval.disengage_battle(bid);
+                        if m3.naval.selected_battle_id == Some(bid) {
+                            m3.naval.selected_battle_id = None;
+                        }
+                        PanelClickOutcome::Rebuild { rebuild_topbar: false }
+                    }
+                    NavalPanelAction::SelectTaskForce(_)
+                    | NavalPanelAction::SelectBattle(_)
+                    | NavalPanelAction::FilterClass(_)
+                    | NavalPanelAction::SetSort(_) => {
+                        PanelClickOutcome::Rebuild { rebuild_topbar: false }
+                    }
                 }
-                NavalPanelAction::SelectTaskForce(_)
-                | NavalPanelAction::SelectBattle(_)
-                | NavalPanelAction::FilterClass(_)
-                | NavalPanelAction::SetSort(_) => {
-                    PanelClickOutcome::Rebuild { rebuild_topbar: false }
-                }
-            },
+            }
             2 => match handle_air_click(widget_name, &mut m3.air) {
                 AirPanelAction::Close => PanelClickOutcome::ClosePanel,
                 AirPanelAction::None => PanelClickOutcome::Unhandled,
                 AirPanelAction::SelectRegion(_) => {
                     PanelClickOutcome::Rebuild { rebuild_topbar: false }
                 }
+                AirPanelAction::SelectWing(_) | AirPanelAction::SetSort(_) => {
+                    PanelClickOutcome::Rebuild { rebuild_topbar: false }
+                }
                 AirPanelAction::AssignMission { wing_id, mission } => {
-                    let reg = m3.air.selected_region.unwrap_or(1);
+                    let reg = m3
+                        .air
+                        .selected_region
+                        .or_else(|| {
+                            view.war
+                                .air
+                                .wings_for_country(&tag)
+                                .iter()
+                                .find(|w| w.id == wing_id)
+                                .and_then(|w| w.target_region)
+                        })
+                        .unwrap_or(1);
                     let _ = view.war.air.assign_wing(wing_id, reg, mission);
                     PanelClickOutcome::Rebuild { rebuild_topbar: false }
                 }
@@ -313,6 +358,18 @@ pub fn handle_m3_panel_click(
     }
 }
 
+/// Apply every accepted demand of a finished conference to the live world and
+/// mark the map dirty. A finished conference is always finalized, never dropped.
+fn finalize_peace(conf: &mut PeaceConference, view: &mut MapView) {
+    let transferred = conf.finalize(
+        &mut view.world,
+        &mut view.war.units.province_controllers,
+    );
+    if !transferred.is_empty() {
+        view.war.map_dirty = true;
+    }
+}
+
 /// Handle a click inside the Peace Conference modal. Returns `true` if handled.
 pub fn handle_peace_modal_click(
     widget_name: &str,
@@ -362,19 +419,27 @@ pub fn handle_peace_modal_click(
             });
         }
         PeaceAction::SubmitDemands | PeaceAction::PassTurn => {
+            // End the player's turn, then let every AI winner bid before the
+            // next player action (real HOI4 turn order).
             let _ = conf.pass_turn(&tag);
+            let _ = conf.run_ai_turn(&view.world, &view.war.vps, Some(&tag));
+            if conf.finished {
+                finalize_peace(&mut conf, view);
+                keep_open = false;
+            }
         }
         PeaceAction::Done => {
-            let transferred =
-                conf.finalize(&mut view.world, &mut view.war.units.province_controllers);
-            if !transferred.is_empty() {
-                view.war.map_dirty = true;
-            }
+            finalize_peace(&mut conf, view);
             keep_open = false;
         }
     }
-    if keep_open && !conf.finished {
-        view.war.active_peace = Some(conf);
+    if keep_open {
+        if conf.finished {
+            // Never drop a finished conference: apply its demands.
+            finalize_peace(&mut conf, view);
+        } else {
+            view.war.active_peace = Some(conf);
+        }
     }
     true
 }

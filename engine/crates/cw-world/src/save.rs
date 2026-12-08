@@ -1152,8 +1152,15 @@ impl SandboxSnapshot {
         world.fixup_relations();
     }
 
-    /// Write this sandbox snapshot to `path`.
+    /// Write this sandbox snapshot to `path`, creating the save directory
+    /// (recursively) first so the very first save on a fresh profile works.
     pub fn save_sandbox(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+            }
+        }
         let bytes = self.to_bytes();
         std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
     }
@@ -1965,6 +1972,39 @@ mod sandbox_tests {
         assert_eq!(state64.buildings.get("industrial_complex"), Some(&14));
         assert_eq!(state64.buildings.get("arms_factory"), Some(&9));
         assert_eq!(state64.cores, vec!["GER"]);
+    }
+
+    #[test]
+    fn first_save_creates_save_dir_on_fresh_profile() {
+        // A brand-new profile has no save directory yet: the first save must
+        // create it (recursively) instead of failing with ENOENT.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let fresh_home = std::env::temp_dir().join(format!(
+            "cw_world_fresh_home_{}_{stamp}",
+            std::process::id()
+        ));
+        let save_path = fresh_home
+            .join(".local/share/rewritten-hoi4/saves")
+            .join("GER_1936.cwsav");
+        assert!(
+            !save_path.parent().unwrap().exists(),
+            "fresh profile must start without a save dir"
+        );
+
+        let mut w = World::default();
+        {
+            let runner = HistoryRunner::new(&mut w, &ExecConfig::default()).unwrap();
+            runner
+                .save_sandbox(&save_path)
+                .expect("first save creates its directory");
+        }
+        assert!(save_path.is_file(), "save file written");
+
+        SandboxSnapshot::load_sandbox(&save_path).expect("saved sandbox loads back");
+        let _ = std::fs::remove_dir_all(&fresh_home);
     }
 }
 

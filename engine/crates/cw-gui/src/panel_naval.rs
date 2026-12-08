@@ -682,8 +682,10 @@ pub fn build_navy_overview_screen(
         };
         eb.texts.insert("unit_name".into(), tf.name.clone());
         eb.texts.insert("region".into(), region_label);
-        eb.texts
-            .insert("unit_count".into(), tf.ships.len().to_string());
+        eb.texts.insert(
+            "unit_count".into(),
+            tf.ships.iter().filter(|s| s.is_alive()).count().to_string(),
+        );
 
         // Representative ship class icon (largest ship in the task force).
         let flagship_class = tf
