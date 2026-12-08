@@ -47,6 +47,7 @@ pub mod air;
 pub mod naval;
 pub mod trade;
 pub mod occupation;
+pub mod intel;
 pub mod peace;
 pub mod strategic_ai;
 
