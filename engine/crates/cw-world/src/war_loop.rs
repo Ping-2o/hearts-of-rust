@@ -17,7 +17,7 @@ use crate::recruit::{
 use crate::strategic_ai::{
     evaluate_strategic_ai, NeighborThreat, StrategicAiDecision, StrategicAiInput,
 };
-use crate::supply::SupplyNetwork;
+use crate::supply::{DivisionSupplyStatus, SupplyNetwork};
 use crate::trade::{ResourceKind, TradeState};
 use crate::units::{
     compute_template_stats, Division, UnitManager, MAP_SCALE_PIXEL_TO_KM,
@@ -68,8 +68,15 @@ pub struct WarRuntime {
     pub occupation: OccupationManager,
     pub active_peace: Option<PeaceConference>,
     pub day_counter: u64,
+    /// Latest per-division supply/fuel penalties from [`SupplyNetwork::step_supply_day`],
+    /// keyed by division id. Read by combat and movement modifiers so starvation,
+    /// encirclement, and fuel shortages actually degrade divisions.
+    pub supply_status: HashMap<u32, DivisionSupplyStatus>,
+    /// Unmodified template speed per division, so daily supply/fuel penalties can be
+    /// applied multiplicatively without accumulating drift.
+    pub speed_base: HashMap<u32, f32>,
     /// Set `true` whenever a province/state controller or owner changes so GUI
-    /// callers refresh the GPU owner LUT live.
+    /// callers refresh the GPU owner LUT and political colormap live.
     pub map_dirty: bool,
 }
 
@@ -112,8 +119,30 @@ impl WarRuntime {
             occupation,
             active_peace: None,
             day_counter: 0,
+            supply_status: HashMap::new(),
+            speed_base: HashMap::new(),
             map_dirty: false,
         }
+    }
+
+    /// Plan an amphibious invasion for `owner` from `origin_port` to a coastal
+    /// target, computing the sea route from the live map. Returns the invasion
+    /// plan id, or `None` if no sea route exists. Exposed for the naval panel.
+    pub fn plan_naval_invasion(
+        &mut self,
+        owner: &str,
+        origin_port: u32,
+        target_coastal_prov: u32,
+        div_ids: Vec<u32>,
+    ) -> Option<u32> {
+        self.naval.plan_invasion_to(
+            owner,
+            origin_port,
+            target_coastal_prov,
+            div_ids,
+            &self.adj,
+            &self.centroids,
+        )
     }
 
     /// Distance in km between two provinces using map centroids.
@@ -277,12 +306,81 @@ impl WarRuntime {
         };
         let att_mod = (cas_bonus + planning + lead_att + supply_pen).clamp(-0.6, 1.5);
         let def_mod = (air_def_pen + lead_def + supply_pen).clamp(-0.6, 1.5);
+        // Real starvation/encirclement/fuel penalties computed by the supply step
+        // (`step_supply_day`). Without this the values were discarded and encircled
+        // or out-of-fuel divisions fought at full strength.
+        let (starve_pen, fuel_pen) = self
+            .supply_status
+            .get(&div.id)
+            .map(|s| {
+                let fuel = -(1.0 - s.fuel_ratio.clamp(0.0, 1.0)) * 0.5;
+                (s.combat_penalty, fuel)
+            })
+            .unwrap_or((0.0, 0.0));
+        let att_mod = (att_mod + starve_pen + fuel_pen).clamp(-1.0, 1.5);
+        let def_mod = (def_mod + starve_pen + fuel_pen).clamp(-1.0, 1.5);
         UnitStatModifiers {
             soft_attack_factor: att_mod,
             hard_attack_factor: att_mod,
             defense_factor: def_mod,
             breakthrough_factor: att_mod,
             ..UnitStatModifiers::default()
+        }
+    }
+
+    /// Store the day's supply/fuel statuses and fold them into movement speed.
+    /// Combat reads the same map in [`Self::combat_modifiers_for`].
+    fn apply_supply_statuses(&mut self, statuses: &[DivisionSupplyStatus]) {
+        self.supply_status.clear();
+        for s in statuses {
+            self.supply_status.insert(s.div_id, s.clone());
+        }
+        // Take the maps out of `self` so the division slice can be borrowed mutably.
+        let status = self.supply_status.clone();
+        let mut base = std::mem::take(&mut self.speed_base);
+        for d in &mut self.units.divisions {
+            let base_speed = *base.entry(d.id).or_insert(d.speed_kmh.max(1.0));
+            if let Some(s) = status.get(&d.id) {
+                let fuel_factor = 0.25 + 0.75 * s.fuel_ratio.clamp(0.0, 1.0);
+                let supply_factor = (1.0 + s.combat_penalty).clamp(0.2, 1.0);
+                d.speed_kmh = (base_speed * fuel_factor * supply_factor).max(base_speed * 0.1);
+            } else {
+                d.speed_kmh = base_speed;
+            }
+        }
+        self.speed_base = base;
+    }
+
+    /// Refill each country's manpower pool from its owned states at the current
+    /// conscription rate, minus manpower already fielded. The pool is only ever
+    /// raised (never silently drained), so reinforcement and recruitment keep
+    /// working across a long war while still respecting the recruitable ceiling.
+    fn refresh_manpower_pools(&mut self, world: &World) {
+        let mut state_mp: HashMap<String, i64> = HashMap::new();
+        for st in world.states.values() {
+            if let Some(owner) = &st.owner {
+                *state_mp.entry(owner.clone()).or_insert(0) += st.manpower.max(0);
+            }
+        }
+        let mut fielded: HashMap<String, i64> = HashMap::new();
+        for d in &self.units.divisions {
+            *fielded.entry(d.owner.clone()).or_insert(0) += d.manpower as i64;
+        }
+        for (tag, total) in state_mp {
+            // Use the live modifier-derived conscription rate when available,
+            // falling back to the 2.5% baseline used when seeding pools.
+            let summary = crate::economy::compute_country_economy(world, &tag);
+            let rate = if summary.conscription_rate > 0.0 {
+                summary.conscription_rate as f64
+            } else {
+                0.025
+            };
+            let recruitable = (total as f64 * rate).floor() as i64;
+            let avail = (recruitable - fielded.get(&tag).copied().unwrap_or(0)).max(0);
+            let pool = self.manpower_pool.entry(tag).or_insert(0);
+            if avail > *pool {
+                *pool = avail;
+            }
         }
     }
 
@@ -530,9 +628,10 @@ impl WarRuntime {
                 country_oil.insert(tag.clone(), net_oil);
             }
         }
-        let _supply_statuses =
+        let supply_statuses =
             self.supply
                 .step_supply_day(world, &mut self.units.divisions, &country_oil);
+        self.apply_supply_statuses(&supply_statuses);
 
         // 3b. Daily frontlines & battleplan orders.
         let front_orders = {
@@ -544,6 +643,9 @@ impl WarRuntime {
                 |a, b| diplo.are_at_war(a, b),
             )
         };
+        // Manual control: the frontline rebalance must not shuffle the player's
+        // idle divisions when their army's battleplan is not executing.
+        let front_orders = self.filter_player_front_orders(player_tag, front_orders);
         for (div_id, target_prov) in front_orders {
             summary.ai_orders_issued += self.order_divisions_move(world, &[div_id], target_prov);
         }
@@ -563,6 +665,9 @@ impl WarRuntime {
         }
 
         // 3d. Daily reinforcement of damaged divisions.
+        // Feed the manpower pool back from owned states/conscription first so
+        // reinforcement and recruitment never starve permanently.
+        self.refresh_manpower_pools(world);
         let mut by_tag: HashMap<String, Vec<ReinforceTarget>> = HashMap::new();
         for d in &self.units.divisions {
             if d.strength < 0.999 || d.equipment_fill < 0.999 || d.manpower < d.max_manpower {
@@ -630,9 +735,22 @@ impl WarRuntime {
         }
 
         // 3f. Daily diplomacy, capitulation, and peace annexation.
-        let peace = self
-            .diplo
-            .tick_day(world, &self.vps, &mut self.units.province_controllers);
+        // First settle any peace deferred until the player's conference closed.
+        if self.active_peace.is_none() && !self.diplo.pending_peace.is_empty() {
+            let settled = self
+                .diplo
+                .resolve_pending_peace(world, &mut self.units.province_controllers);
+            if !settled.is_empty() {
+                self.map_dirty = true;
+                summary.peace_reports.extend(settled);
+            }
+        }
+        let peace = self.diplo.tick_day_deferring_player(
+            world,
+            &self.vps,
+            &mut self.units.province_controllers,
+            player_tag,
+        );
         if !peace.is_empty() {
             for rep in &peace {
                 if !rep.annexed_states.is_empty() {
@@ -664,10 +782,19 @@ impl WarRuntime {
                     }
                 }
                 // Disband defeated country's remaining divisions after annexation.
-                self.units.divisions.retain(|d| d.owner != rep.loser);
-                self.combat
-                    .battles
-                    .retain(|b| b.attacker_tag != rep.loser && b.defender_tag != rep.loser);
+                // A defeated player is spared until the game-over flow resolves.
+                let player_loss_deferred = player_tag == Some(rep.loser.as_str())
+                    && self
+                        .diplo
+                        .pending_peace
+                        .iter()
+                        .any(|p| p.loser == rep.loser && p.player_is_loser);
+                if !player_loss_deferred {
+                    self.units.divisions.retain(|d| d.owner != rep.loser);
+                    self.combat.battles.retain(|b| {
+                        b.attacker_tag != rep.loser && b.defender_tag != rep.loser
+                    });
+                }
             }
             summary.peace_reports = peace;
         }
@@ -715,6 +842,34 @@ impl WarRuntime {
 
         // 3h. Daily strategic AI for active AI nations (skipping player_tag).
         self.step_strategic_ai(world, player_tag, &warring_tags, &state_ctrls_u32, summary);
+    }
+
+    /// Drop frontline-rebalance orders for the player's divisions unless their
+    /// army's battleplan is explicitly executing (manual control / lock).
+    fn filter_player_front_orders(
+        &self,
+        player_tag: Option<&str>,
+        orders: Vec<(u32, u32)>,
+    ) -> Vec<(u32, u32)> {
+        let Some(ptag) = player_tag else {
+            return orders;
+        };
+        let mut auto_divs: HashSet<u32> = HashSet::new();
+        for army in self.fronts.armies_of(ptag) {
+            if army.frontline.as_ref().is_some_and(|f| f.executing) {
+                auto_divs.extend(army.divisions.iter().copied());
+            }
+        }
+        orders
+            .into_iter()
+            .filter(|(div_id, _)| {
+                let is_player_div = self
+                    .units
+                    .division(*div_id)
+                    .is_some_and(|d| d.owner == ptag);
+                !is_player_div || auto_divs.contains(div_id)
+            })
+            .collect()
     }
 
     fn step_strategic_ai(
@@ -1278,6 +1433,96 @@ mod tests {
             in_combat: None,
             retreating: false,
         }
+    }
+
+    #[test]
+    fn player_idle_army_is_not_rebalanced() {
+        use crate::fronts::{Army, BattleplanMode, Frontline};
+        let (world, adj, centroids, _vps) = make_two_nation_war_world();
+        let mut war = WarRuntime::init(&world, adj, centroids);
+        war.units.spawn_division(make_div("AAA", "Alpha Div", 2));
+        let div_id = war.units.divisions[0].id;
+        war.fronts.armies.push(Army {
+            id: 1,
+            owner: "AAA".into(),
+            name: "1st Army".into(),
+            color: [0, 0, 0],
+            general: None,
+            divisions: vec![div_id],
+            frontline: Some(Frontline {
+                id: 1,
+                army_id: 1,
+                target_tag: "BBB".into(),
+                friendly_provinces: vec![2],
+                enemy_border_provinces: vec![3],
+                offensive_targets: Vec::new(),
+                executing: false,
+                mode: BattleplanMode::default(),
+            }),
+            division_planning: HashMap::new(),
+        });
+        let orders = vec![(div_id, 3)];
+        // Player, non-executing army: rebalance order suppressed.
+        assert!(war
+            .filter_player_front_orders(Some("AAA"), orders.clone())
+            .is_empty());
+        // Executing army: order kept.
+        war.fronts.armies[0].frontline.as_mut().unwrap().executing = true;
+        assert_eq!(
+            war.filter_player_front_orders(Some("AAA"), orders.clone()),
+            orders
+        );
+        // AI country: unaffected.
+        assert_eq!(war.filter_player_front_orders(Some("BBB"), orders.clone()), orders);
+    }
+
+    #[test]
+    fn manpower_pool_regenerates_from_owned_states() {
+        let (world, adj, centroids, _vps) = make_two_nation_war_world();
+        let mut war = WarRuntime::init(&world, adj, centroids);
+        war.units.spawn_division(make_div("AAA", "Alpha Div", 2));
+        war.manpower_pool.insert("AAA".into(), 0);
+        war.refresh_manpower_pools(&world);
+        assert!(
+            war.manpower_pool["AAA"] > 0,
+            "pool must refill from owned state manpower"
+        );
+    }
+
+    #[test]
+    fn supply_and_fuel_penalties_reach_combat_and_movement() {
+        let (world, adj, centroids, _vps) = make_two_nation_war_world();
+        let mut war = WarRuntime::init(&world, adj, centroids);
+        war.units.spawn_division(make_div("AAA", "Alpha Div", 2));
+        let id = war.units.divisions[0].id;
+        let div = war.units.divisions[0].clone();
+
+        let baseline = war.combat_modifiers_for(&div, 3, true);
+        let base_speed = div.speed_kmh;
+        let status = DivisionSupplyStatus {
+            div_id: id,
+            supply_ratio: 0.0,
+            grace_hours: 0.0,
+            attrition_rate: 0.05,
+            org_cap: 10.0,
+            combat_penalty: crate::supply::LOW_SUPPLY_COMBAT_PENALTY,
+            fuel_ratio: 0.0,
+        };
+        war.apply_supply_statuses(&[status]);
+
+        let penalized = war.combat_modifiers_for(&div, 3, true);
+        assert!(
+            penalized.soft_attack_factor < baseline.soft_attack_factor,
+            "starved division must lose soft attack"
+        );
+        assert!(
+            penalized.defense_factor < baseline.defense_factor,
+            "starved division must lose defense"
+        );
+        assert!(
+            war.units.divisions[0].speed_kmh < base_speed,
+            "out-of-supply/fuel division must move slower"
+        );
     }
 
     #[test]
