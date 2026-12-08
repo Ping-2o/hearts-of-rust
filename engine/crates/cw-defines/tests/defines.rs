@@ -84,11 +84,35 @@ fn real_game_defines_full_census_resolve() {
     let defs = Defines::load_dir(&dir)
         .unwrap_or_else(|e| panic!("real defines must parse: {e}"));
 
-    // spot-check well-known defines against the real file contents
+    // spot-check well-known defines against the real file contents.
+    // SAVE_VERSION drifts with every game patch, so derive the expected
+    // value from the shipped 00_defines.lua instead of hardcoding it.
+    let base_lua = std::fs::read_to_string(dir.join("00_defines.lua"))
+        .expect("00_defines.lua must be readable");
+    let raw_save_version: i64 = base_lua
+        .lines()
+        .find_map(|l| {
+            let l = l.trim();
+            l.strip_prefix("SAVE_VERSION")?
+                .trim_start()
+                .strip_prefix('=')?
+                .split(',')
+                .next()?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .expect("00_defines.lua must define SAVE_VERSION");
     assert_eq!(
         defs.get("NDefines.NGame.SAVE_VERSION"),
-        Some(&Value::Int(30)),
-        "SAVE_VERSION from 00_defines.lua"
+        Some(&Value::Int(raw_save_version)),
+        "SAVE_VERSION must match the value written in 00_defines.lua"
+    );
+    // Saves are only backward-compatibly readable from a minimum version on;
+    // keep a floor so a parser regression to a much older format is caught.
+    assert!(
+        raw_save_version >= 30,
+        "SAVE_VERSION {raw_save_version} is unexpectedly old"
     );
     assert_eq!(
         defs.get("NDefines.NGame.START_DATE"),

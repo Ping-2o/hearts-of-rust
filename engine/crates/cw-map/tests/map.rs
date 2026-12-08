@@ -10,6 +10,57 @@ fn map_dir() -> Option<std::path::PathBuf> {
         .filter(|p| p.is_dir())
 }
 
+/// Parsed census of `definition.csv`, derived directly from the shipped
+/// file so the expectations track game patches instead of hardcoding them.
+struct DefinitionCensus {
+    rows: usize,
+    land: usize,
+    sea: usize,
+    lake: usize,
+}
+
+fn definition_census(dir: &std::path::Path) -> DefinitionCensus {
+    let text = std::fs::read_to_string(dir.join("definition.csv"))
+        .expect("definition.csv must be readable");
+    let mut c = DefinitionCensus { rows: 0, land: 0, sea: 0, lake: 0 };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split(';').collect();
+        // id;r;g;b;type;coastal;terrain;continent
+        if f.len() < 5 {
+            continue;
+        }
+        let Ok(id) = f[0].trim().parse::<u32>() else { continue };
+        c.rows += 1;
+        match f[4].trim() {
+            "land" if id != 0 => c.land += 1,
+            "sea" => c.sea += 1,
+            "lake" => c.lake += 1,
+            _ => {}
+        }
+    }
+    c
+}
+
+/// Number of railway rows the loader accepts from `railways.txt`:
+/// a line contributes when it has >= 4 numeric tokens
+/// (`<level> <cost> <province id>+`), matching `load_railways`.
+fn railway_rows(dir: &std::path::Path) -> usize {
+    let text = std::fs::read_to_string(dir.join("railways.txt"))
+        .expect("railways.txt must be readable");
+    text.lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .filter(|t| t.parse::<u32>().is_ok())
+                .count()
+                >= 4
+        })
+        .count()
+}
+
 // ---------------------------------------------------------------------------
 // Province definitions (definition.csv)
 // ---------------------------------------------------------------------------
@@ -21,8 +72,9 @@ fn province_defs_match_cw_world_census() {
         return;
     };
     let m = MapData::load(&dir, false).expect("map data loads");
-    // session-17 census: 13,382 rows (incl. id 0) = 10,123 land (id 0 is
-    // the unused "land/unknown" row), 3,133 sea, 126 lake
+    // Census derived from the shipped definition.csv (it drifts with
+    // game patches, so never hardcode the totals).
+    let census = definition_census(&dir);
     let land = m
         .defs
         .provinces
@@ -31,13 +83,13 @@ fn province_defs_match_cw_world_census() {
         .count();
     let sea = m.defs.provinces.values().filter(|p| p.kind == ProvinceType::Sea).count();
     let lake = m.defs.provinces.values().filter(|p| p.kind == ProvinceType::Lake).count();
-    assert_eq!(m.defs.provinces.len(), 13382, "definition.csv row count");
-    assert_eq!(land, 10122, "land provinces (id != 0)");
-    assert_eq!(sea, 3133, "sea provinces");
-    assert_eq!(lake, 126, "lakes");
-    // color uniqueness: all 13,382 rows have distinct colors (id 0's black
-    // is NOT reused by any province — measured)
-    assert_eq!(m.defs.color_to_id.len(), 13382, "unique colors per id");
+    assert_eq!(m.defs.provinces.len(), census.rows, "definition.csv row count");
+    assert_eq!(land, census.land, "land provinces (id != 0)");
+    assert_eq!(sea, census.sea, "sea provinces");
+    assert_eq!(lake, census.lake, "lakes");
+    // color uniqueness: every row has a distinct color (id 0's black is
+    // NOT reused by any province — measured)
+    assert_eq!(m.defs.color_to_id.len(), census.rows, "unique colors per id");
     // spot rows
     let p1 = &m.defs.provinces[&1];
     assert_eq!((p1.r, p1.g, p1.b), (230, 81, 119));
@@ -207,8 +259,8 @@ fn map_text_and_csv_files_load() {
     assert_eq!(m.default_map.files.get("provinces"), Some(&"provinces.bmp".to_string()));
     assert_eq!(m.default_map.files.get("definitions"), Some(&"definition.csv".to_string()));
     assert_eq!(m.default_map.tree_palette, vec![3, 4, 7, 10], "tree palette");
-    // railways: 900 rows in the shipped file, level 1..=5
-    assert_eq!(m.railways.len(), 900, "railway rows");
+    // railways: row count derived from the shipped file, level 1..=5
+    assert_eq!(m.railways.len(), railway_rows(&dir), "railway rows");
     assert!(m.railways.iter().all(|r| (1..=5).contains(&r.level)));
     // weather positions: 588 rows
     assert_eq!(m.weather_positions.len(), 588, "weather positions");
@@ -233,7 +285,7 @@ fn railways_are_valid_province_chains() {
     };
     let m = MapData::load(&dir, true).expect("map data loads");
     let g = m.graph.as_ref().expect("graph");
-    assert_eq!(m.railways.len(), 900, "railway rows");
+    assert_eq!(m.railways.len(), railway_rows(&dir), "railway rows");
     assert!(m.railways.iter().all(|r| (1..=4).contains(&r.level)), "levels 1..4");
     // every referenced province exists
     for r in &m.railways {

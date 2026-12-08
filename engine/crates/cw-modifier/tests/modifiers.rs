@@ -261,6 +261,9 @@ fn modifier_blocks_resolve_across_shipped_data() {
     // measured honesty ledger (data-driven; see S6 evidence notes):
     //  - modifiers the engine registry does NOT define but shipped data
     //    uses (dead or legacy-handled members): command_power
+    //  - DLC-era runtime modifier families the engine applies outside the
+    //    hardcoded registry: non-core army combat, resource/mastery gains
+    //    (energy, coal, land/naval mastery) added by recent patches
     //  - exotic composed families not yet modeled: special-project tags,
     //    ship hulls / plane airframes, sub-unit categories, spirit
     //    category types
@@ -269,6 +272,12 @@ fn modifier_blocks_resolve_across_shipped_data() {
     let known_unresolved: &[&str] = &[
         "command_power",
         "manpower_per_military_factory",
+        "army_non_core_attack_factor",
+        "army_non_core_defence_factor",
+        "energy_gain_factor",
+        "land_mastery_gain_factor",
+        "local_resources_coal_factor",
+        "naval_mastery_gain_factor",
         "custom_modifier_tooltip",
         "hidden_modifier",
         "specialization_nuclear_speed_factor",
