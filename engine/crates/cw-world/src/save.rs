@@ -67,6 +67,8 @@ pub struct SaveMeta {
     /// The trailing `checksum` member (the game's version checksum —
     /// metadata for the load screen, not validated by the reader).
     pub checksum: Option<String>,
+    /// The `gameplaysettings.ironman` flag.
+    pub ironman: bool,
     /// Events already fired this campaign (`fired_event_names`).
     pub fired_events: Vec<String>,
 }
@@ -81,6 +83,7 @@ impl Default for SaveMeta {
             save_version: 30,
             minor_save_version: 1,
             checksum: None,
+            ironman: false,
             fired_events: Vec::new(),
         }
     }
@@ -138,7 +141,7 @@ pub fn write_save(
     b.open(Some("gameplaysettings"));
     b.str(Some("difficulty"), &meta.difficulty);
     b.i32(Some("historical"), 1);
-    b.i32(Some("ironman"), 0);
+    b.i32(Some("ironman"), if meta.ironman { 1 } else { 0 });
     b.close();
     b.i32(Some("start_date"), counter(start_date.y, start_date.m, start_date.d) as i32);
     b.open(Some("fired_event_names"));
@@ -662,26 +665,226 @@ pub fn read_back_country(doc: &cw_parser::model::Doc, tag: &str) -> Option<Readb
     Some(out)
 }
 
-/// Convenience: parse raw save bytes into a `Doc` (SaveBinary).
-pub fn parse_save(bytes: Vec<u8>) -> Result<cw_parser::model::Doc, String> {
-    let out = cw_parser::binary::parse(&bytes, 7)?;
-    if out.end != bytes.len() {
-        return Err(format!(
-            "trailing bytes after 0x{:x} of 0x{:x}",
-            out.end,
-            bytes.len()
-        ));
+/// The save format named by the magic, or `None` when the bytes are
+/// not a HOI4 save.
+pub fn save_format(bytes: &[u8]) -> Option<Format> {
+    if bytes.starts_with(b"HOI4bin") {
+        Some(Format::SaveBinary)
+    } else if bytes.starts_with(b"HOI4txt") {
+        Some(Format::Text)
+    } else {
+        None
     }
-    Ok(cw_parser::model::Doc {
-        path: String::new(),
-        data: bytes,
-        nodes: out.nodes,
-        strkeys: Vec::new(),
-        binkeys: out.binkeys,
-        fmt: Format::SaveBinary,
-        start: 7,
-        tokens: Tokens::embedded(),
-    })
+}
+
+/// Convenience: parse raw save bytes (`HOI4bin` or `HOI4txt`) into a
+/// `Doc`. The format is sniffed from the magic, so both retail save
+/// flavours (ironman binary and plain-text) go through the same entry
+/// point.
+pub fn parse_save(bytes: Vec<u8>) -> Result<cw_parser::model::Doc, String> {
+    parse_save_with_tokens(bytes, Tokens::embedded())
+}
+
+/// Like [`parse_save`], but with an explicit token table. Retail saves
+/// from another game version use that version's token ids; pass its
+/// table (e.g. parsed from `hoi4_tokens.txt`) to resolve member names.
+/// Unknown ids still parse and render as `0xNNNN`.
+pub fn parse_save_with_tokens(
+    bytes: Vec<u8>,
+    tokens: Tokens,
+) -> Result<cw_parser::model::Doc, String> {
+    match save_format(&bytes) {
+        Some(Format::SaveBinary) => {
+            let out = cw_parser::binary::parse(&bytes, 7)?;
+            if out.end != bytes.len() {
+                return Err(format!(
+                    "trailing bytes after 0x{:x} of 0x{:x}",
+                    out.end,
+                    bytes.len()
+                ));
+            }
+            Ok(cw_parser::model::Doc {
+                path: String::new(),
+                data: bytes,
+                nodes: out.nodes,
+                strkeys: Vec::new(),
+                binkeys: out.binkeys,
+                fmt: Format::SaveBinary,
+                start: 7,
+                tokens,
+            })
+        }
+        Some(Format::Text) => {
+            let out = cw_parser::text::parse(&bytes, 7)?;
+            // the text parser stops before trailing whitespace
+            if !bytes[out.end..].iter().all(|b| b.is_ascii_whitespace()) {
+                return Err(format!(
+                    "trailing non-whitespace after 0x{:x} of 0x{:x}",
+                    out.end,
+                    bytes.len()
+                ));
+            }
+            Ok(cw_parser::model::Doc {
+                path: String::new(),
+                data: bytes,
+                nodes: out.nodes,
+                strkeys: out.strkeys,
+                binkeys: Vec::new(),
+                fmt: Format::Text,
+                start: 7,
+                tokens,
+            })
+        }
+        _ => Err("not a HOI4 save (expected HOI4bin or HOI4txt magic)".into()),
+    }
+}
+
+/// Read and parse a save file from disk.
+pub fn parse_save_file(path: &Path) -> Result<cw_parser::model::Doc, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_save(bytes)
+}
+
+/// Like [`parse_save_file`] with an explicit token table.
+pub fn parse_save_file_with_tokens(
+    path: &Path,
+    tokens: Tokens,
+) -> Result<cw_parser::model::Doc, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_save_with_tokens(bytes, tokens)
+}
+
+/// Read the save metadata back out of a parsed save (the inverse of the
+/// metadata members [`write_save`] emits).
+pub fn read_save_meta(doc: &cw_parser::model::Doc) -> SaveMeta {
+    use cw_parser::model::Val;
+    let mut meta = SaveMeta {
+        player: String::new(),
+        player_ideology: String::new(),
+        difficulty: String::new(),
+        version: String::new(),
+        fired_events: Vec::new(),
+        ..Default::default()
+    };
+    for m in doc.members(doc.root()) {
+        let Some(k) = m.key.as_deref() else { continue };
+        match k {
+            "player" => {
+                if let Val::Str(s) = &m.val {
+                    meta.player = s.clone();
+                }
+            }
+            "ideology" => {
+                if let Val::Str(s) = &m.val {
+                    meta.player_ideology = s.clone();
+                }
+            }
+            "difficulty" => {
+                if let Val::Str(s) = &m.val {
+                    meta.difficulty = s.clone();
+                }
+            }
+            "version" => {
+                if let Val::Str(s) = &m.val {
+                    meta.version = s.clone();
+                }
+            }
+            "save_version" => {
+                if let Val::I32(v) = m.val {
+                    meta.save_version = v;
+                }
+            }
+            "minor_save_version" => {
+                if let Val::I32(v) = m.val {
+                    meta.minor_save_version = v;
+                }
+            }
+            "checksum" => {
+                if let Val::Str(s) = &m.val {
+                    meta.checksum = Some(s.clone());
+                }
+            }
+            "gameplaysettings" => {
+                for g in doc.members(m.idx) {
+                    if g.key.as_deref() == Some("ironman") {
+                        meta.ironman = doc.val_bool(g.idx).unwrap_or(false)
+                            || matches!(g.val, Val::I32(v) if v != 0);
+                    }
+                }
+            }
+            "fired_event_names" => {
+                for e in doc.members(m.idx) {
+                    if let Val::Str(s) = &e.val {
+                        meta.fired_events.push(s.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    meta
+}
+
+/// Canonical, re-parseable text rendering of a parsed save (or any
+/// document). Used to prove parse → dump → parse is structurally the
+/// identity for real saves, and to diff sections between saves.
+pub fn canonical_dump(doc: &cw_parser::model::Doc) -> String {
+    let mut out = String::new();
+    dump_members(doc, doc.root(), &mut out, 0);
+    out
+}
+
+fn dump_members(doc: &cw_parser::model::Doc, idx: u32, out: &mut String, depth: usize) {
+    use cw_parser::model::Val;
+    let indent = "  ".repeat(depth);
+    for m in doc.members(idx) {
+        let key = doc.key_display(&doc.nodes[m.idx as usize]);
+        match &key {
+            Some(k) => {
+                out.push_str(&indent);
+                push_key(out, k);
+                out.push_str(" = ");
+            }
+            None => {
+                out.push_str(&indent);
+            }
+        }
+        match &m.val {
+            Val::Container(_) => {
+                out.push_str("{\n");
+                dump_members(doc, m.idx, out, depth + 1);
+                out.push_str(&indent);
+                out.push_str("}\n");
+            }
+            _ => {
+                let v = doc.plain(m.idx);
+                push_value(out, &v);
+                out.push('\n');
+            }
+        }
+    }
+}
+
+fn push_key(out: &mut String, s: &str) {
+    if needs_quote(s) {
+        push_quoted(out, s);
+    } else {
+        out.push_str(s);
+    }
+}
+
+fn push_value(out: &mut String, s: &str) {
+    if needs_quote(s) || s.is_empty() {
+        push_quoted(out, s);
+    } else {
+        out.push_str(s);
+    }
+}
+
+fn needs_quote(s: &str) -> bool {
+    s.is_empty()
+        || s.chars()
+            .any(|c| c.is_whitespace() || "={}()<>#!;,\"\\".contains(c))
 }
 
 // ---------------------------------------------------------------------------
@@ -1762,5 +1965,208 @@ mod sandbox_tests {
         assert_eq!(state64.buildings.get("industrial_complex"), Some(&14));
         assert_eq!(state64.buildings.get("arms_factory"), Some(&9));
         assert_eq!(state64.cores, vec!["GER"]);
+    }
+}
+
+#[cfg(test)]
+mod save_io_tests {
+    use super::*;
+    use cw_parser::model::Format;
+
+    fn text_save(body: &str) -> Vec<u8> {
+        format!("HOI4txt\n{body}").into_bytes()
+    }
+
+    #[test]
+    fn parse_save_sniffs_both_formats() {
+        let txt = text_save("player=\"GER\"\ndate=42\n");
+        assert_eq!(save_format(&txt), Some(Format::Text));
+        let doc = parse_save(txt).expect("text save parses");
+        assert_eq!(doc.fmt, Format::Text);
+        assert_eq!(doc.start, 7);
+
+        let world = crate::World::default();
+        let bin = write_save(
+            &world,
+            GameDate { y: 1936, m: 1, d: 1 },
+            GameDate { y: 1936, m: 1, d: 1 },
+            &SaveMeta::default(),
+        );
+        assert_eq!(save_format(&bin), Some(Format::SaveBinary));
+        assert_eq!(parse_save(bin).unwrap().fmt, Format::SaveBinary);
+
+        assert_eq!(save_format(b"# not a save"), None);
+        assert!(parse_save(b"hello".to_vec()).is_err());
+    }
+
+    #[test]
+    fn save_meta_roundtrip_including_ironman() {
+        let world = crate::World::default();
+        let meta = SaveMeta {
+            player: "USA".into(),
+            player_ideology: "democratic".into(),
+            difficulty: "hard".into(),
+            version: "Test v1 (abcd)".into(),
+            ironman: true,
+            checksum: Some("0123456789abcdef0123456789abcdef".into()),
+            fired_events: vec!["usa.1".into(), "usa.2".into()],
+            ..Default::default()
+        };
+        let bytes = write_save(
+            &world,
+            GameDate { y: 1941, m: 6, d: 22 },
+            GameDate { y: 1936, m: 1, d: 1 },
+            &meta,
+        );
+        let doc = parse_save(bytes).unwrap();
+        let back = read_save_meta(&doc);
+        assert_eq!(back.player, "USA");
+        assert_eq!(back.player_ideology, "democratic");
+        assert_eq!(back.difficulty, "hard");
+        assert_eq!(back.version, "Test v1 (abcd)");
+        assert!(back.ironman);
+        assert_eq!(back.checksum.as_deref(), meta.checksum.as_deref());
+        assert_eq!(back.fired_events, vec!["usa.1", "usa.2"]);
+        assert_eq!(back.save_version, meta.save_version);
+    }
+
+    #[test]
+    fn canonical_dump_roundtrips_text() {
+        let doc = parse_save(text_save(
+            "player=\"GER\"\ndate=42\ncountries={\n GER={ capital=64 stability=0.500 }\n}\n",
+        ))
+        .unwrap();
+        let dump = canonical_dump(&doc);
+        let doc2 = parse_save(text_save(&dump)).expect("dump re-parses");
+        assert_eq!(canonical_dump(&doc2), dump);
+    }
+
+    /// All `*.hoi4` files in the default save folder (read-only).
+    fn real_saves() -> Vec<std::path::PathBuf> {
+        let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
+        let dir = std::path::PathBuf::from(home)
+            .join("Documents/Paradox Interactive/Hearts of Iron IV/save games");
+        let mut saves: Vec<_> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().map(|x| x == "hoi4").unwrap_or(false))
+                    .collect()
+            })
+            .unwrap_or_default();
+        saves.sort();
+        saves
+    }
+
+    fn magic_of(path: &std::path::Path) -> Option<[u8; 7]> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut b = [0u8; 7];
+        f.read_exact(&mut b).ok()?;
+        Some(b)
+    }
+
+    /// First real save whose magic is `magic` (b"HOI4bin" / b"HOI4txt").
+    fn real_save_with_magic(magic: &[u8; 7]) -> Option<std::path::PathBuf> {
+        real_saves()
+            .into_iter()
+            .find(|p| magic_of(p).as_ref() == Some(magic))
+    }
+
+    /// Dump one container's children, re-parse the dump as text, and
+    /// assert the canonical dumps are identical.
+    fn assert_dump_roundtrip(doc: &cw_parser::model::Doc, idx: u32) {
+        let mut dump = String::new();
+        dump_members(doc, idx, &mut dump, 0);
+        let re = parse_save(text_save(&dump)).expect("section dump re-parses");
+        assert_eq!(canonical_dump(&re), dump);
+    }
+
+    /// Token table for real saves: `$HOI4_TOKENS`, else the one the
+    /// launcher/user data dir carries, else the build's embedded table.
+    fn save_tokens() -> Tokens {
+        if let Ok(p) = std::env::var("HOI4_TOKENS") {
+            if let Ok(s) = std::fs::read_to_string(p) {
+                return Tokens::parse(&s);
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let p = std::path::PathBuf::from(home)
+                .join("Documents/Paradox Interactive/Hearts of Iron IV/hoi4_tokens.txt");
+            if let Ok(s) = std::fs::read_to_string(p) {
+                return Tokens::parse(&s);
+            }
+        }
+        Tokens::embedded()
+    }
+
+    /// Parse one real save, check every section decodes, and
+    /// structurally round-trip each section (bounded for 50 MB saves).
+    fn check_real_save(path: &std::path::Path) {
+        let doc = parse_save_file_with_tokens(path, save_tokens()).expect("real save parses");
+        let root = doc.root();
+
+        let mut sections = 0usize;
+        for m in doc.members(root) {
+            let _ = doc.plain(m.idx);
+            sections += 1;
+        }
+        assert!(sections > 0, "{}: no top-level members", path.display());
+
+        // when the token table matches this save's version, check the
+        // canonical section names
+        let named: Vec<String> = doc.members(root).filter_map(|m| m.key).collect();
+        if named.iter().any(|s| s == "countries") {
+            for want in ["date", "player", "countries", "variables"] {
+                assert!(
+                    named.iter().any(|s| s == want),
+                    "{want} missing from {} ({named:?})",
+                    path.display()
+                );
+            }
+        }
+
+        // structural round-trip: every scalar section, and the first
+        // child of every container section
+        let mut sampled = 0usize;
+        for m in doc.members(root) {
+            if doc.is_container(m.idx) {
+                if let Some(first) = doc.members(m.idx).next() {
+                    assert_dump_roundtrip(&doc, first.idx);
+                    sampled += 1;
+                }
+            } else {
+                assert_dump_roundtrip(&doc, m.idx);
+                sampled += 1;
+            }
+        }
+        assert!(sampled > 0);
+        eprintln!(
+            "real save {} ({:?}): {} sections, {sampled} sampled",
+            path.display(),
+            doc.fmt,
+            sections
+        );
+    }
+
+    /// Real retail save, binary (`HOI4bin`, ironman).
+    #[test]
+    fn real_binary_save_parses_and_sections_roundtrip() {
+        let Some(path) = real_save_with_magic(b"HOI4bin") else {
+            eprintln!("no real binary save found: skipping");
+            return;
+        };
+        check_real_save(&path);
+    }
+
+    /// Real retail save, text (`HOI4txt`).
+    #[test]
+    fn real_text_save_parses_and_sections_roundtrip() {
+        let Some(path) = real_save_with_magic(b"HOI4txt") else {
+            eprintln!("no real text save found: skipping");
+            return;
+        };
+        assert_eq!(save_format(&std::fs::read(&path).unwrap()), Some(Format::Text));
+        check_real_save(&path);
     }
 }

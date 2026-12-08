@@ -21,10 +21,16 @@
 //! Items keep their arena node and are traversed through
 //! `cw_parser::reader` (the GetToken-shaped API).
 
+pub mod mods;
+pub mod vfs;
+
+pub use mods::{ModDescriptor, ModError};
+pub use vfs::GameVfs;
+
 use cw_parser::model::{Doc, Format, NONE, OPEN};
 use cw_parser::reader::Members;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub struct Error(pub String);
@@ -96,18 +102,52 @@ impl Database {
             })
             .collect();
         files.sort();
-
-        let mut db = Database {
-            wrapper: dir
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            shape,
-            ..Default::default()
-        };
-        for path in &files {
-            let data = std::fs::read(path)
+        let wrapper = dir
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut src = Vec::with_capacity(files.len());
+        for path in files {
+            let data = std::fs::read(&path)
                 .map_err(|e| Error(format!("read {}: {e}", path.display())))?;
+            src.push((path, data));
+        }
+        Database::load_from_files(wrapper, shape, src)
+    }
+
+    /// Load a database directory through a [`GameVfs`] overlay (base
+    /// game + mods). `rel_dir` is game-root-relative, e.g.
+    /// `common/technologies`; the wrapper name is its last component.
+    pub fn load_vfs(vfs: &GameVfs, rel_dir: &str) -> Result<Database, Error> {
+        Database::load_vfs_shaped(vfs, rel_dir, Shape::Auto)
+    }
+
+    pub fn load_vfs_shaped(
+        vfs: &GameVfs,
+        rel_dir: &str,
+        shape: Shape,
+    ) -> Result<Database, Error> {
+        let wrapper = rel_dir
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let mut src = Vec::new();
+        for (_, path) in vfs.files_in(rel_dir, "txt") {
+            let data = std::fs::read(&path)
+                .map_err(|e| Error(format!("read {}: {e}", path.display())))?;
+            src.push((path, data));
+        }
+        Database::load_from_files(wrapper, shape, src)
+    }
+
+    fn load_from_files(
+        wrapper: String,
+        shape: Shape,
+        files: Vec<(PathBuf, Vec<u8>)>,
+    ) -> Result<Database, Error> {
+        let mut db = Database { wrapper, shape, ..Default::default() };
+        for (path, data) in files {
             let parsed = cw_parser::text::parse(&data, 0)
                 .map_err(|e| Error(format!("{}: {e}", path.display())))?;
             let fi = db.files.len();
@@ -235,6 +275,11 @@ impl Database {
     /// Effective item by name (last definition wins).
     pub fn get(&self, name: &str) -> Option<ItemRef> {
         self.by_name.get(name).copied()
+    }
+
+    /// The shape this database was loaded with.
+    pub fn shape(&self) -> Shape {
+        self.shape
     }
 
     /// Number of distinct item names.
