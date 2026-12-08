@@ -80,6 +80,79 @@ impl LobbyState {
             .get(self.bookmark_idx)
             .or_else(|| self.bookmarks.first())
     }
+
+    /// The selected major country inside the current bookmark, if any.
+    pub fn selected_country(&self) -> Option<&BookmarkCountry> {
+        let tag = &self.selected_tag;
+        self.current_bookmark()?
+            .majors
+            .iter()
+            .find(|c| c.tag.eq_ignore_ascii_case(tag))
+    }
+
+    /// Everything the game needs to start a campaign from the current lobby
+    /// selection: the player tag, the bookmark's historical date and the full
+    /// scenario definition (majors, their history file, ideas and focuses).
+    ///
+    /// `main.rs` currently consumes only `tag`/`date`; to start from the
+    /// bookmark's historical world state it must also apply `bookmark`'s
+    /// majors to the world and reset the persistent history runner's clock
+    /// (see `MapView::runner_mut`) before the first hourly tick.
+    pub fn start_request(&self) -> LobbyStart {
+        let tag = if self.selected_tag.is_empty() {
+            self.current_bookmark()
+                .and_then(|bm| bm.majors.first().map(|c| c.tag.clone()))
+                .unwrap_or_else(|| "GER".to_string())
+        } else {
+            self.selected_tag.clone()
+        };
+        let bookmark = self.current_bookmark().cloned();
+        let date = bookmark
+            .as_ref()
+            .map(|bm| bm.date.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "1936.1.1.12".to_string());
+        let country = bookmark.as_ref().and_then(|bm| {
+            bm.majors
+                .iter()
+                .find(|c| c.tag.eq_ignore_ascii_case(&tag))
+                .cloned()
+        });
+        LobbyStart {
+            tag,
+            date,
+            bookmark,
+            country,
+        }
+    }
+
+    /// Keep the selected country valid after switching to bookmark `idx`:
+    /// if the current tag is absent from the new bookmark, select its first major.
+    fn select_bookmark(&mut self, idx: usize) {
+        if idx >= self.bookmarks.len() {
+            return;
+        }
+        self.bookmark_idx = idx;
+        let bm = &self.bookmarks[idx];
+        let valid = bm
+            .majors
+            .iter()
+            .any(|c| c.tag.eq_ignore_ascii_case(&self.selected_tag));
+        if !valid {
+            if let Some(first) = bm.majors.first() {
+                self.selected_tag = first.tag.clone();
+            }
+        }
+    }
+}
+
+/// Snapshot of the lobby's current start selection (see [`LobbyState::start_request`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LobbyStart {
+    pub tag: String,
+    pub date: String,
+    pub bookmark: Option<BookmarkDef>,
+    pub country: Option<BookmarkCountry>,
 }
 
 /// Action produced by clicking a widget in the lobby overlay.
@@ -351,12 +424,7 @@ pub fn handle_lobby_click(widget_name: &str, lobby: &mut LobbyState) -> LobbyAct
     if let Some(idx_str) = widget_name.strip_prefix("lobby_bm:") {
         if let Ok(idx) = idx_str.parse::<usize>() {
             if idx < lobby.bookmarks.len() {
-                lobby.bookmark_idx = idx;
-                if lobby.selected_tag.is_empty() {
-                    if let Some(first) = lobby.bookmarks[idx].majors.first() {
-                        lobby.selected_tag = first.tag.clone();
-                    }
-                }
+                lobby.select_bookmark(idx);
                 return LobbyAction::SelectBookmark(idx);
             }
         }
@@ -378,12 +446,7 @@ pub fn handle_lobby_click(widget_name: &str, lobby: &mut LobbyState) -> LobbyAct
                 return LobbyAction::None;
             }
             let next = (lobby.bookmark_idx + 1) % lobby.bookmarks.len();
-            lobby.bookmark_idx = next;
-            if lobby.selected_tag.is_empty() {
-                if let Some(first) = lobby.bookmarks[next].majors.first() {
-                    lobby.selected_tag = first.tag.clone();
-                }
-            }
+            lobby.select_bookmark(next);
             LobbyAction::SelectBookmark(next)
         }
         "lobby_toggle_countries" => {
@@ -391,21 +454,12 @@ pub fn handle_lobby_click(widget_name: &str, lobby: &mut LobbyState) -> LobbyAct
             LobbyAction::SelectCountry(lobby.selected_tag.clone())
         }
         "lobby_play" => {
-            let tag = if lobby.selected_tag.is_empty() {
-                lobby
-                    .current_bookmark()
-                    .and_then(|bm| bm.majors.first().map(|c| c.tag.clone()))
-                    .unwrap_or_else(|| "GER".to_string())
-            } else {
-                lobby.selected_tag.clone()
-            };
-            let date = lobby
-                .current_bookmark()
-                .map(|bm| bm.date.clone())
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| "1936.1.1.12".to_string());
+            let start = lobby.start_request();
             lobby.active = false;
-            LobbyAction::StartGame { tag, date }
+            LobbyAction::StartGame {
+                tag: start.tag,
+                date: start.date,
+            }
         }
         "lobby_close" | "close_button" => {
             lobby.active = false;
@@ -1900,6 +1954,42 @@ mod tests {
         assert_eq!(bms[0].date, "1936.1.1.12");
         assert_eq!(bms[1].date, "1939.8.14.12");
         assert_eq!(bms[0].majors.len(), 7);
+    }
+
+    #[test]
+    fn start_request_carries_bookmark_world_state_and_validates_country() {
+        let bm = |id: &str, date: &str, tags: &[&str]| BookmarkDef {
+            id: id.into(),
+            name: id.into(),
+            desc: String::new(),
+            date: date.into(),
+            picture: String::new(),
+            majors: tags
+                .iter()
+                .map(|t| BookmarkCountry {
+                    tag: (*t).into(),
+                    history: format!("{t}_HIST"),
+                    ideology: "neutrality".into(),
+                    ideas: Vec::new(),
+                    focuses: Vec::new(),
+                })
+                .collect(),
+        };
+        let mut lobby = LobbyState::new(vec![
+            bm("a", "1936.1.1.12", &["GER", "FRA"]),
+            bm("b", "1939.8.14.12", &["SOV", "ENG"]),
+        ]);
+        lobby.selected_tag = "FRA".into();
+        let start = lobby.start_request();
+        assert_eq!(start.tag, "FRA");
+        assert_eq!(start.date, "1936.1.1.12");
+        assert_eq!(start.bookmark.as_ref().map(|b| b.id.as_str()), Some("a"));
+        assert_eq!(start.country.as_ref().map(|c| c.history.as_str()), Some("FRA_HIST"));
+
+        // Switching to a bookmark without FRA re-selects its first major.
+        lobby.select_bookmark(1);
+        assert_eq!(lobby.selected_tag, "SOV");
+        assert_eq!(lobby.start_request().date, "1939.8.14.12");
     }
 
     #[test]

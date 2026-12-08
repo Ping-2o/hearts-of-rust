@@ -18,12 +18,23 @@ pub const AIR_DAMAGE_ENTRY_TEMPLATE: &str = "air_combat_damage_received";
 pub const AIR_SELECTION_WINDOW: &str = "air_selection_view";
 pub const AIR_WING_ENTRY_TEMPLATE: &str = "airwing_selection_item";
 
+/// Sort order for the `air_selection_view` wing list (`air_sort_*` buttons).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AirSortMode {
+    #[default]
+    Name,
+    Type,
+    Region,
+    Base,
+}
+
 /// Transient UI state for the interactive Air Warfare panel.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AirPanelState {
     pub selected_region: Option<u32>,
     pub selected_wing: Option<WingId>,
     pub show_details: bool,
+    pub sort_mode: AirSortMode,
     pub scroll_y: f32,
 }
 
@@ -32,6 +43,8 @@ pub struct AirPanelState {
 pub enum AirPanelAction {
     None,
     SelectRegion(u32),
+    SelectWing(u32),
+    SetSort(AirSortMode),
     AssignMission { wing_id: u32, mission: AirMission },
     Close,
 }
@@ -74,6 +87,9 @@ pub fn handle_air_click(widget_name: &str, panel: &mut AirPanelState) -> AirPane
     if let Some(rest) = widget_name.strip_prefix("air_wing_sel:") {
         if let Ok(wing_id) = rest.parse::<u32>() {
             panel.selected_wing = Some(wing_id);
+            // Selecting a wing must rebuild the panel so the mission buttons
+            // target the newly selected wing.
+            return AirPanelAction::SelectWing(wing_id);
         }
         return AirPanelAction::None;
     }
@@ -93,6 +109,26 @@ pub fn handle_air_click(widget_name: &str, panel: &mut AirPanelState) -> AirPane
     if widget_name == "details_open" {
         panel.show_details = !panel.show_details;
         return AirPanelAction::None;
+    }
+
+    match widget_name {
+        "air_sort_name" => {
+            panel.sort_mode = AirSortMode::Name;
+            return AirPanelAction::SetSort(AirSortMode::Name);
+        }
+        "air_sort_type" => {
+            panel.sort_mode = AirSortMode::Type;
+            return AirPanelAction::SetSort(AirSortMode::Type);
+        }
+        "air_sort_region" => {
+            panel.sort_mode = AirSortMode::Region;
+            return AirPanelAction::SetSort(AirSortMode::Region);
+        }
+        "air_sort_base" => {
+            panel.sort_mode = AirSortMode::Base;
+            return AirPanelAction::SetSort(AirSortMode::Base);
+        }
+        _ => {}
     }
 
     if let Some(wing_id) = panel.selected_wing {
@@ -140,7 +176,18 @@ pub fn build_air_screen(
     viewport: (f32, f32, f32, f32),
     sink: &mut impl TextureSink,
 ) -> Screen {
-    let player_wings = air.wings_for_country(player_tag);
+    let mut player_wings = air.wings_for_country(player_tag);
+    player_wings.sort_by(|a, b| match panel.sort_mode {
+        AirSortMode::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+        AirSortMode::Type => format!("{:?}", a.role)
+            .cmp(&format!("{:?}", b.role))
+            .then_with(|| a.name.cmp(&b.name)),
+        AirSortMode::Region => a
+            .target_region
+            .unwrap_or(0)
+            .cmp(&b.target_region.unwrap_or(0)),
+        AirSortMode::Base => a.base_state_id.cmp(&b.base_state_id),
+    });
     let candidate_regions = collect_candidate_regions(world, air, &player_wings);
     let active_region_id = panel
         .selected_region
@@ -299,6 +346,7 @@ fn build_strategic_air_bindings(
     ] {
         b.hidden.insert(hide_name.into());
     }
+    b.click_ids.insert("details_open".into(), "details_open".into());
     if !panel.show_details {
         b.hidden.insert("details_wnd".into());
     }
@@ -574,7 +622,7 @@ mod tests {
 
         assert_eq!(
             handle_air_click("air_wing_sel:12", &mut panel),
-            AirPanelAction::None
+            AirPanelAction::SelectWing(12)
         );
         assert_eq!(panel.selected_wing, Some(12));
 
@@ -644,6 +692,7 @@ mod tests {
             selected_region: Some(6),
             selected_wing: Some(1),
             show_details: false,
+            sort_mode: AirSortMode::Name,
             scroll_y: 0.0,
         };
         let mut sink = DummySink(0);
