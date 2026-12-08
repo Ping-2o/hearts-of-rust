@@ -6,7 +6,10 @@ use crate::m1_ui::PanelClickOutcome;
 use crate::mapview::MapView;
 use crate::models_3d::{instance_matrix, ModelInstance};
 use crate::panel_air::{build_air_screen, handle_air_click, AirPanelAction, AirPanelState};
-use crate::panel_army::{build_army_screen, handle_army_click, ArmyPanelAction, ArmyPanelState};
+use crate::panel_army::{
+    apply_pending_army_command, build_army_screen, handle_army_click, ArmyPanelAction,
+    ArmyPanelState,
+};
 use crate::panel_naval::{
     build_naval_combat_screen, build_navy_overview_screen, handle_naval_click, NavalPanelAction,
     NavalPanelState,
@@ -301,58 +304,71 @@ pub fn handle_m3_panel_click(
                     PanelClickOutcome::Rebuild { rebuild_topbar: false }
                 }
             },
-            _ => match handle_army_click(widget_name, &mut m3.army) {
-                ArmyPanelAction::Close => PanelClickOutcome::ClosePanel,
-                ArmyPanelAction::None => PanelClickOutcome::Unhandled,
-                ArmyPanelAction::SelectArmy(_) => {
-                    PanelClickOutcome::Rebuild { rebuild_topbar: false }
-                }
-                ArmyPanelAction::ToggleExecute(army_id) => {
-                    let cur = view
-                        .war
-                        .fronts
-                        .army_by_id(army_id)
-                        .and_then(|a| a.frontline.as_ref())
-                        .map(|f| f.executing)
-                        .unwrap_or(false);
-                    view.war.fronts.toggle_execute(army_id, !cur);
-                    PanelClickOutcome::Rebuild { rebuild_topbar: false }
-                }
-                ArmyPanelAction::CycleMode(army_id) => {
-                    if let Some(next_mode) = view
-                        .war
-                        .fronts
-                        .army_by_id(army_id)
-                        .and_then(|a| a.frontline.as_ref())
-                        .map(|f| f.mode.next())
-                    {
-                        view.war.fronts.set_mode(army_id, next_mode);
+            _ => {
+                let outcome = match handle_army_click(widget_name, &mut m3.army) {
+                    ArmyPanelAction::Close => PanelClickOutcome::ClosePanel,
+                    ArmyPanelAction::None => PanelClickOutcome::Unhandled,
+                    ArmyPanelAction::SelectArmy(_) => {
+                        PanelClickOutcome::Rebuild { rebuild_topbar: false }
                     }
-                    PanelClickOutcome::Rebuild { rebuild_topbar: false }
-                }
-                ArmyPanelAction::CreateFrontline(army_id) => {
-                    let target = view
-                        .war
-                        .diplo
-                        .enemies_of(&tag)
-                        .into_iter()
-                        .next()
-                        .or_else(|| {
-                            view.selected_owner()
-                                .filter(|o| *o != tag.as_str())
-                                .map(str::to_string)
-                        });
-                    if let Some(t) = target {
-                        let _ = view.war.fronts.create_frontline(
-                            army_id,
-                            &t,
-                            &view.war.adj,
-                            &view.war.units.province_controllers,
-                        );
+                    ArmyPanelAction::ToggleExecute(army_id) => {
+                        let cur = view
+                            .war
+                            .fronts
+                            .army_by_id(army_id)
+                            .and_then(|a| a.frontline.as_ref())
+                            .map(|f| f.executing)
+                            .unwrap_or(false);
+                        view.war.fronts.toggle_execute(army_id, !cur);
+                        PanelClickOutcome::Rebuild { rebuild_topbar: false }
                     }
-                    PanelClickOutcome::Rebuild { rebuild_topbar: false }
+                    ArmyPanelAction::CycleMode(army_id) => {
+                        if let Some(next_mode) = view
+                            .war
+                            .fronts
+                            .army_by_id(army_id)
+                            .and_then(|a| a.frontline.as_ref())
+                            .map(|f| f.mode.next())
+                        {
+                            view.war.fronts.set_mode(army_id, next_mode);
+                        }
+                        PanelClickOutcome::Rebuild { rebuild_topbar: false }
+                    }
+                    ArmyPanelAction::CreateFrontline(army_id) => {
+                        let target = view
+                            .war
+                            .diplo
+                            .enemies_of(&tag)
+                            .into_iter()
+                            .next()
+                            .or_else(|| {
+                                view.selected_owner()
+                                    .filter(|o| *o != tag.as_str())
+                                    .map(str::to_string)
+                            });
+                        if let Some(t) = target {
+                            let _ = view.war.fronts.create_frontline(
+                                army_id,
+                                &t,
+                                &view.war.adj,
+                                &view.war.units.province_controllers,
+                            );
+                        }
+                        PanelClickOutcome::Rebuild { rebuild_topbar: false }
+                    }
+                };
+                // Execute any mutating command queued by the management widgets.
+                if apply_pending_army_command(
+                    &mut m3.army,
+                    &mut view.war.fronts,
+                    &mut view.war.units,
+                    &view.world,
+                ) {
+                    PanelClickOutcome::Rebuild { rebuild_topbar: true }
+                } else {
+                    outcome
                 }
-            },
+            }
         },
         _ => PanelClickOutcome::Unhandled,
     }

@@ -969,21 +969,22 @@ impl App {
                 | panel_lobby::LobbyAction::SelectCountry(_) => {
                     self.rebuild_lobby_screen();
                 }
-                panel_lobby::LobbyAction::StartGame { tag, date } => {
-                    self.view.set_player_tag(tag);
+                panel_lobby::LobbyAction::StartGame { .. } => {
+                    // Pull the full selection (tag, date, bookmark, country)
+                    // so the campaign starts from the bookmark's historical
+                    // world state, not just the tag/date.
+                    let start = self.lobby.start_request();
+                    self.view.set_player_tag(start.tag);
                     self.unit_sel.selected_ids.clear();
                     self.selected_battle = None;
-                    if let Some((d, h)) = m1_ui::parse_bookmark_date(&date) {
-                        // Make sure a persistent runner exists, then move BOTH
-                        // the view clock and the runner clock to the bookmark
-                        // date: otherwise the next tick_hour overwrites the
+                    if let Some((d, h)) = m1_ui::parse_bookmark_date(&start.date) {
+                        // Re-execute the start state at the bookmark date and
+                        // reset BOTH the view clock and the persistent runner
+                        // clock; otherwise the next tick_hour overwrites the
                         // view date with the runner's old one.
-                        let has_runner = self.view.runner_mut().is_some();
-                        if !has_runner {
-                            self.view.tick_days(0); // ensure_runner, no time advances
+                        if let Err(e) = self.view.start_campaign_at(d, h) {
+                            eprintln!("lobby start failed: {e}");
                         }
-                        self.view.date = d;
-                        self.view.hour = h;
                         self.hour_offset = h as i64;
                         if let Some(r) = self.view.runner_mut() {
                             r.date = d;
@@ -993,6 +994,7 @@ impl App {
                     self.clock.set_paused(true);
                     self.clock.reset_accumulator();
                     self.lobby_screen = None;
+                    self.map_units_dirty = true;
                     self.rebuild_all_screens();
                 }
                 panel_lobby::LobbyAction::Close => {

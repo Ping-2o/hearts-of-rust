@@ -460,6 +460,32 @@ impl MapView {
         Ok(())
     }
 
+    /// Restart the campaign at a lobby bookmark: re-execute the world start
+    /// state at `date` (the bookmark's historical setup, which applies each
+    /// major's ideology/ideas/focuses from its history file), rebuild the war
+    /// runtime, and reset the persistent runner so the first hourly tick
+    /// continues from the bookmark clock instead of the old one.
+    pub fn start_campaign_at(&mut self, date: GameDate, hour: u8) -> Result<(), String> {
+        for c in self.world.countries.values_mut() {
+            c.state = None;
+        }
+        let cfg = ExecConfig {
+            start_date: date,
+            ..ExecConfig::default()
+        };
+        self.world
+            .execute_start_state(&cfg)
+            .map_err(|e| e.to_string())?;
+        let adj = std::mem::take(&mut self.war.adj);
+        let centroids = std::mem::take(&mut self.war.centroids);
+        self.war = WarRuntime::init(&self.world, adj, centroids);
+        self.date = date;
+        self.hour = hour;
+        self.runner = None;
+        self.setup_done = false;
+        Ok(())
+    }
+
     /// Active player country tag (default `"GER"`).
     pub fn player_tag(&self) -> &str {
         &self.player_tag
@@ -1084,7 +1110,6 @@ impl MapView {
 
     /// Whether `div` should be drawn for the player under fog of war. Own and
     /// allied divisions are always visible; others only in visible provinces.
-    #[allow(dead_code)] // wired by the map/units rendering agent
     pub fn is_division_visible_to_player(&self, div: &cw_world::units::Division) -> bool {
         let player = self.player_tag.as_str();
         if div.owner == player

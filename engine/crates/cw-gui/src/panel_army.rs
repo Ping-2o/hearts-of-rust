@@ -49,6 +49,7 @@ pub enum ArmyPanelAction {
 /// [`ArmyPanelState::pending`] and [`apply_pending_army_command`] executes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArmyCommand {
+    #[allow(dead_code)]
     None,
     CreateArmy(u32),
     SplitArmy(u32),

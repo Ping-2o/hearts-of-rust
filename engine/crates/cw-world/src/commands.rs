@@ -26,6 +26,7 @@ pub enum PlayerCommand {
     SetProductionFactories { line: usize, delta: i32 },
     RemoveProductionLine(usize),
     QueueConstruction { state_id: u32, kind: String },
+    CancelConstruction { index: usize },
     TakeDecision(String),
     ChooseEventOption { event_idx: usize, option_idx: usize },
     SetLawOrAdvisor { slot: String, idea: String },
@@ -350,6 +351,17 @@ pub(crate) fn execute_command(
                 instant_build: false,
             });
             Ok(())
+        }
+        PlayerCommand::CancelConstruction { index } => {
+            let mut st = world.countries.get_mut(tag).unwrap().state.take().unwrap();
+            let res = if index < st.construction_lines.len() {
+                st.construction_lines.remove(index);
+                Ok(())
+            } else {
+                Err(format!("construction line {index} out of range"))
+            };
+            world.countries.get_mut(tag).unwrap().state = Some(st);
+            res
         }
         PlayerCommand::TakeDecision(decision_id) => {
             let mut st = world.countries.get_mut(tag).unwrap().state.take().unwrap();

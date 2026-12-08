@@ -82,6 +82,7 @@ impl LobbyState {
     }
 
     /// The selected major country inside the current bookmark, if any.
+    #[allow(dead_code)]
     pub fn selected_country(&self) -> Option<&BookmarkCountry> {
         let tag = &self.selected_tag;
         self.current_bookmark()?

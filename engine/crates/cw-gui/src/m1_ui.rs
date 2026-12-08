@@ -6,7 +6,8 @@ use crate::m3_ui::{self, M3PanelStates};
 use crate::mapview::MapView;
 use crate::panel_combat::build_combat_inspector_screen;
 use crate::panel_deployment::{
-    build_deployment_screen, handle_deployment_click, DeploymentAction, DeploymentPanelState,
+    apply_deployment_command, build_deployment_screen, handle_deployment_click,
+    handle_deployment_command_click, DeploymentAction, DeploymentCommand, DeploymentPanelState,
 };
 use crate::panel_diplomacy::{
     build_diplomacy_screen, handle_diplomacy_click, DiplomacyAction, DiplomacyPanelState,
@@ -299,10 +300,10 @@ pub fn handle_active_panel_click(
                 PanelClickOutcome::Rebuild { rebuild_topbar: false }
             }
             ConstructionAction::CancelProject(idx) => {
-                if let Some(st) = view.world.countries.get_mut(&tag).and_then(|c| c.state.as_mut()) {
-                    if idx < st.construction_lines.len() {
-                        st.construction_lines.remove(idx);
-                    }
+                if let Err(e) =
+                    view.apply_player_command(PlayerCommand::CancelConstruction { index: idx })
+                {
+                    eprintln!("CancelConstruction failed: {e}");
                 }
                 PanelClickOutcome::Rebuild { rebuild_topbar: true }
             }
@@ -335,14 +336,25 @@ pub fn handle_active_panel_click(
             DecisionsAction::Close => PanelClickOutcome::ClosePanel,
             DecisionsAction::None => PanelClickOutcome::Unhandled,
         },
-        "countrydeploymentview" => match handle_deployment_click(widget_name, panels.deploy) {
-            DeploymentAction::Close => PanelClickOutcome::ClosePanel,
-            DeploymentAction::None => PanelClickOutcome::Unhandled,
-            act => {
-                m2_ui::apply_deployment_action(act, view, &tag);
-                PanelClickOutcome::Rebuild { rebuild_topbar: true }
+        "countrydeploymentview" => {
+            // Template-editor widgets (select/edit/rename/delete) route through
+            // the command path; queue widgets fall through to the action path.
+            let cmd = handle_deployment_command_click(widget_name, panels.deploy);
+            if cmd != DeploymentCommand::None {
+                let changed = apply_deployment_command(cmd, panels.deploy, &mut view.world);
+                return PanelClickOutcome::Rebuild {
+                    rebuild_topbar: changed,
+                };
             }
-        },
+            match handle_deployment_click(widget_name, panels.deploy) {
+                DeploymentAction::Close => PanelClickOutcome::ClosePanel,
+                DeploymentAction::None => PanelClickOutcome::Unhandled,
+                act => {
+                    m2_ui::apply_deployment_action(act, view, &tag);
+                    PanelClickOutcome::Rebuild { rebuild_topbar: true }
+                }
+            }
+        }
         "countrydiplomacyview" => match handle_diplomacy_click(widget_name, panels.diplo) {
             DiplomacyAction::Close => PanelClickOutcome::ClosePanel,
             DiplomacyAction::None => PanelClickOutcome::Unhandled,

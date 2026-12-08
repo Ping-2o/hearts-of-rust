@@ -44,6 +44,9 @@ pub fn build_map_displays(
     let player = view.player_tag();
     let mut divs = Vec::with_capacity(view.war.units.divisions.len());
     for d in &view.war.units.divisions {
+        if !view.is_division_visible_to_player(d) {
+            continue;
+        }
         let Some(world_pos) = province_world_pos(terr, d.province) else {
             continue;
         };

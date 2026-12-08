@@ -1458,8 +1458,10 @@ mod tests {
                 offensive_targets: Vec::new(),
                 executing: false,
                 mode: BattleplanMode::default(),
+                order_tool: Default::default(),
             }),
             division_planning: HashMap::new(),
+            reinforce_priority: 0,
         });
         let orders = vec![(div_id, 3)];
         // Player, non-executing army: rebalance order suppressed.
