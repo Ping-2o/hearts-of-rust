@@ -3,3 +3,7 @@ name = "cw-combat"
 version = "0.1.0"
 edition = "2021"
 description = "Land combat: the decompiled hourly round (CCombat::Update/Round, CCombatant stat+damage passes, the per-hit dice law, tactic weighting) — evidence: analysis/decomp/combat/LAND_COMBAT_ROUND.md"
+
+[dependencies]
+cw-parser = { path = "../cw-parser" }
+cw-tokens = { path = "../cw-tokens" }

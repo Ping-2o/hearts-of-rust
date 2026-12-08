@@ -159,6 +159,7 @@ pub fn dice_faces(
 ///   (`+0xa0` hardness, the /10 stat pair)
 ///
 /// Returns the hit count (whole + Bernoulli remainder).
+#[allow(clippy::too_many_arguments)]
 pub fn compute_hits(
     rng: &mut CombatRng,
     attack_stat: i64,
