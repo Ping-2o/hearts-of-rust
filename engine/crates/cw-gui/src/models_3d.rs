@@ -8,6 +8,9 @@
 //!    (`0..index_count`, `0..instance_count`) — zero uniform-buffer clobbering
 //!    and zero per-frame GPU buffer allocations once capacity settles.
 
+// Animation/LOD helpers are public API consumed by tests and future wiring.
+#![allow(dead_code)]
+
 use cw_ui::pdxasset::{MeshAsset, SubMesh};
 use std::path::Path;
 use wgpu::util::DeviceExt;
@@ -782,6 +785,243 @@ pub fn build_fallback_box(size: [f32; 3]) -> (Vec<ModelVertex>, Vec<u32>) {
     (verts, indices)
 }
 
+// ---------------------------------------------------------------------------
+// Per-instance procedural animation & distance LOD
+// ---------------------------------------------------------------------------
+
+/// Unit class driving procedural animation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitKind {
+    /// Marching infantry: brisk leg/arm sway plus a vertical step bob.
+    Infantry,
+    /// Tank: low-frequency engine bob with a slow track sway.
+    Tank,
+    /// Ship: gentle ocean roll and a longer heave.
+    Ship,
+}
+
+impl UnitKind {
+    /// Yaw sway amplitude in radians.
+    pub fn sway_amplitude(self) -> f32 {
+        match self {
+            UnitKind::Infantry => 0.10,
+            UnitKind::Tank => 0.03,
+            UnitKind::Ship => 0.06,
+        }
+    }
+
+    /// Vertical bob amplitude in model units.
+    pub fn bob_amplitude(self) -> f32 {
+        match self {
+            UnitKind::Infantry => 0.05,
+            UnitKind::Tank => 0.015,
+            UnitKind::Ship => 0.08,
+        }
+    }
+
+    /// Base oscillation frequency in Hz.
+    pub fn frequency(self) -> f32 {
+        match self {
+            UnitKind::Infantry => 2.0,
+            UnitKind::Tank => 0.8,
+            UnitKind::Ship => 0.35,
+        }
+    }
+}
+
+/// One sampled animation pose for a unit instance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnimSample {
+    /// Added to the instance yaw (radians).
+    pub yaw_offset: f32,
+    /// Vertical offset applied to the instance origin.
+    pub bob_y: f32,
+    /// Multiplicative breathing scale (near 1.0).
+    pub scale: f32,
+}
+
+/// Sample the procedural pose for `kind` at `time` seconds.
+///
+/// `speed` scales the oscillation rate (e.g. from unit velocity) and `phase`
+/// offsets each instance so a formation does not march in lockstep.
+pub fn sample_animation(kind: UnitKind, time: f32, speed: f32, phase: f32) -> AnimSample {
+    let t = time * speed.max(0.0) * kind.frequency() * std::f32::consts::TAU + phase;
+    if !t.is_finite() {
+        return AnimSample {
+            yaw_offset: 0.0,
+            bob_y: 0.0,
+            scale: 1.0,
+        };
+    }
+    AnimSample {
+        yaw_offset: kind.sway_amplitude() * t.sin(),
+        // abs(sin) gives a two-step-per-cycle gait instead of a floaty sine.
+        bob_y: kind.bob_amplitude() * t.sin().abs(),
+        scale: 1.0 + 0.01 * (2.0 * t).sin(),
+    }
+}
+
+/// Linearly interpolate two instance transforms (smooth keyframe blending).
+pub fn lerp_instance(a: &ModelInstance, b: &ModelInstance, t: f32) -> ModelInstance {
+    let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
+    let mix4 = |x: [f32; 4], y: [f32; 4]| {
+        [
+            x[0] + (y[0] - x[0]) * t,
+            x[1] + (y[1] - x[1]) * t,
+            x[2] + (y[2] - x[2]) * t,
+            x[3] + (y[3] - x[3]) * t,
+        ]
+    };
+    ModelInstance {
+        world_col0: mix4(a.world_col0, b.world_col0),
+        world_col1: mix4(a.world_col1, b.world_col1),
+        world_col2: mix4(a.world_col2, b.world_col2),
+        world_col3: mix4(a.world_col3, b.world_col3),
+        tint: mix4(a.tint, b.tint),
+    }
+}
+
+/// Animated instance transform for one unit at `time`.
+pub fn animated_instance(
+    pos: [f32; 3],
+    yaw_rad: f32,
+    scale: f32,
+    tint: [f32; 4],
+    kind: UnitKind,
+    time: f32,
+    speed: f32,
+    phase: f32,
+) -> ModelInstance {
+    let s = sample_animation(kind, time, speed, phase);
+    instance_matrix(
+        [pos[0], pos[1] + s.bob_y, pos[2]],
+        yaw_rad + s.yaw_offset,
+        (scale * s.scale).max(0.0),
+        tint,
+    )
+}
+
+/// One CPU-side unit instance fed to [`build_animated_instances`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnimatedUnit {
+    pub position: [f32; 3],
+    pub yaw: f32,
+    pub scale: f32,
+    pub tint: [f32; 4],
+    pub kind: UnitKind,
+    /// Animation rate multiplier (e.g. movement speed).
+    pub speed: f32,
+    /// Per-instance phase offset in radians.
+    pub phase: f32,
+}
+
+impl AnimatedUnit {
+    /// Construct with sane defaults (scale 1, white tint, walking speed 1).
+    pub fn new(position: [f32; 3], yaw: f32, kind: UnitKind) -> Self {
+        Self {
+            position,
+            yaw,
+            scale: 1.0,
+            tint: [1.0; 4],
+            kind,
+            speed: 1.0,
+            phase: 0.0,
+        }
+    }
+}
+
+/// Discrete level of detail chosen from camera distance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LodLevel {
+    /// Full detail: animated instance drawn.
+    Full,
+    /// Reduced detail: drawn but frozen (no per-frame animation cost).
+    Reduced,
+    /// Hidden: too small on screen, skipped entirely.
+    Hidden,
+}
+
+/// Distance thresholds for LOD selection (world units).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LodConfig {
+    /// Within this distance instances get full animation.
+    pub full_distance: f32,
+    /// Beyond this distance instances are culled.
+    pub hidden_distance: f32,
+}
+
+impl Default for LodConfig {
+    fn default() -> Self {
+        Self {
+            full_distance: 120.0,
+            hidden_distance: 480.0,
+        }
+    }
+}
+
+impl LodConfig {
+    /// Pick a level for `distance` (negative/NaN distances are treated as near).
+    pub fn select(&self, distance: f32) -> LodLevel {
+        let d = if distance.is_finite() { distance.max(0.0) } else { 0.0 };
+        if d <= self.full_distance {
+            LodLevel::Full
+        } else if d <= self.hidden_distance {
+            LodLevel::Reduced
+        } else {
+            LodLevel::Hidden
+        }
+    }
+
+    /// Continuous fade factor in `0.0..=1.0` between full and hidden distance,
+    /// useful for shrinking far instances instead of popping.
+    pub fn fade_scale(&self, distance: f32) -> f32 {
+        let d = if distance.is_finite() { distance.max(0.0) } else { 0.0 };
+        if d <= self.full_distance {
+            1.0
+        } else if d >= self.hidden_distance {
+            0.0
+        } else {
+            let span = (self.hidden_distance - self.full_distance).max(1e-4);
+            1.0 - (d - self.full_distance) / span
+        }
+    }
+}
+
+fn distance3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Build animated, LOD-filtered instance transforms for a batch of units.
+///
+/// Keeps the hardware-instancing contract: the caller still uploads the
+/// returned flat slice to one instance buffer and issues a single
+/// `draw_indexed`. Hidden instances are simply omitted; reduced-LOD instances
+/// are frozen at `time = 0` to save sampling work.
+pub fn build_animated_instances(
+    units: &[AnimatedUnit],
+    time: f32,
+    camera_pos: [f32; 3],
+    lod: LodConfig,
+) -> Vec<ModelInstance> {
+    let mut out = Vec::with_capacity(units.len());
+    for u in units {
+        let d = distance3(u.position, camera_pos);
+        match lod.select(d) {
+            LodLevel::Hidden => continue,
+            LodLevel::Reduced => out.push(animated_instance(
+                u.position, u.yaw, u.scale, u.tint, u.kind, 0.0, u.speed, u.phase,
+            )),
+            LodLevel::Full => out.push(animated_instance(
+                u.position, u.yaw, u.scale, u.tint, u.kind, time, u.speed, u.phase,
+            )),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,6 +1238,122 @@ mod tests {
             assert!(real.land.index_count() > 100);
             assert!(real.naval.index_count() > 100);
         }
+    }
+
+    #[test]
+    fn animation_sampling_is_deterministic_bounded_and_smooth() {
+        for kind in [UnitKind::Infantry, UnitKind::Tank, UnitKind::Ship] {
+            let a = sample_animation(kind, 1.25, 1.0, 0.0);
+            let b = sample_animation(kind, 1.25, 1.0, 0.0);
+            assert_eq!(a, b, "sampling must be deterministic");
+
+            let amp = kind.sway_amplitude();
+            let bob = kind.bob_amplitude();
+            for i in 0..400 {
+                let t = i as f32 * 0.017;
+                let s = sample_animation(kind, t, 1.0, 0.3);
+                assert!(s.yaw_offset.abs() <= amp + 1e-5);
+                assert!(s.bob_y >= -1e-5 && s.bob_y <= bob + 1e-5);
+                assert!((s.scale - 1.0).abs() <= 0.011);
+            }
+
+            // Smooth: a tiny time step moves the pose only a little.
+            let t0 = 0.4;
+            let eps = 1e-3;
+            let s0 = sample_animation(kind, t0, 1.0, 0.0);
+            let s1 = sample_animation(kind, t0 + eps, 1.0, 0.0);
+            assert!((s0.yaw_offset - s1.yaw_offset).abs() < 5e-3);
+            assert!((s0.bob_y - s1.bob_y).abs() < 5e-3);
+        }
+
+        // Non-finite time degrades to the rest pose, never NaN.
+        let bad = sample_animation(UnitKind::Infantry, f32::NAN, 1.0, 0.0);
+        assert_eq!(bad.yaw_offset, 0.0);
+        assert_eq!(bad.bob_y, 0.0);
+        assert_eq!(bad.scale, 1.0);
+
+        // Phase offsets decorrelate neighbouring instances.
+        let p0 = sample_animation(UnitKind::Infantry, 0.2, 1.0, 0.0);
+        let p1 = sample_animation(UnitKind::Infantry, 0.2, 1.0, std::f32::consts::PI);
+        assert!((p0.yaw_offset - p1.yaw_offset).abs() > 1e-3);
+    }
+
+    #[test]
+    fn animated_instance_preserves_ground_positions_and_bobs() {
+        let base = animated_instance(
+            [4.0, 0.0, -2.0],
+            0.0,
+            2.0,
+            [1.0, 1.0, 1.0, 1.0],
+            UnitKind::Infantry,
+            0.0,
+            1.0,
+            0.0,
+        );
+        // At t=0 sin(0)=0: no sway, no bob, scale 1 -> exact base matrix.
+        let expect = instance_matrix([4.0, 0.0, -2.0], 0.0, 2.0, [1.0; 4]);
+        assert_eq!(base, expect);
+
+        let posed = animated_instance(
+            [4.0, 0.0, -2.0],
+            0.0,
+            2.0,
+            [1.0; 4],
+            UnitKind::Infantry,
+            0.13,
+            1.0,
+            0.0,
+        );
+        // X/Z stay put; Y gains only the (non-negative) step bob.
+        assert!((posed.world_col3[0] - 4.0).abs() < 1e-5);
+        assert!((posed.world_col3[2] - -2.0).abs() < 1e-5);
+        assert!(posed.world_col3[1] >= 0.0);
+        assert!(posed.world_col3[1] <= UnitKind::Infantry.bob_amplitude() + 1e-5);
+    }
+
+    #[test]
+    fn lod_selects_full_reduced_hidden_and_fades() {
+        let cfg = LodConfig {
+            full_distance: 100.0,
+            hidden_distance: 300.0,
+        };
+        assert_eq!(cfg.select(0.0), LodLevel::Full);
+        assert_eq!(cfg.select(100.0), LodLevel::Full);
+        assert_eq!(cfg.select(100.1), LodLevel::Reduced);
+        assert_eq!(cfg.select(300.0), LodLevel::Reduced);
+        assert_eq!(cfg.select(300.1), LodLevel::Hidden);
+        assert_eq!(cfg.select(f32::NAN), LodLevel::Full);
+
+        assert_eq!(cfg.fade_scale(50.0), 1.0);
+        assert_eq!(cfg.fade_scale(400.0), 0.0);
+        assert!((cfg.fade_scale(200.0) - 0.5).abs() < 1e-5);
+
+        let units = vec![
+            AnimatedUnit::new([0.0, 0.0, 0.0], 0.0, UnitKind::Infantry),
+            AnimatedUnit::new([200.0, 0.0, 0.0], 0.0, UnitKind::Tank),
+            AnimatedUnit::new([1000.0, 0.0, 0.0], 0.0, UnitKind::Ship),
+        ];
+        let built = build_animated_instances(&units, 3.0, [0.0; 3], cfg);
+        // The far ship is culled; the near two survive.
+        assert_eq!(built.len(), 2);
+    }
+
+    #[test]
+    fn instance_lerp_interpolates_all_columns_and_clamps() {
+        let a = instance_matrix([0.0, 0.0, 0.0], 0.0, 1.0, [0.0, 0.0, 0.0, 1.0]);
+        let b = instance_matrix([10.0, 2.0, -4.0], 1.0, 2.0, [1.0, 0.5, 0.25, 0.0]);
+        let mid = lerp_instance(&a, &b, 0.5);
+        let expect_pos = [5.0, 1.0, -2.0];
+        for i in 0..3 {
+            assert!((mid.world_col3[i] - expect_pos[i]).abs() < 1e-5);
+        }
+        assert!((mid.tint[0] - 0.5).abs() < 1e-6);
+        assert_eq!(lerp_instance(&a, &b, -1.0), a);
+        let end = lerp_instance(&a, &b, 2.0);
+        for i in 0..4 {
+            assert!((end.world_col3[i] - b.world_col3[i]).abs() < 1e-5);
+        }
+        assert_eq!(lerp_instance(&a, &b, f32::NAN), a);
     }
 }
 
