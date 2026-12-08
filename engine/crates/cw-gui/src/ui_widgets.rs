@@ -115,8 +115,180 @@ impl ScrollState {
     }
 }
 
-/// Slot layout calculator for Clausewitz `gridBoxType` containers.
+/// Value/geometry model for a Clausewitz `scrollbarType`.
 ///
+/// The `.gui` members map directly: `minValue`, `maxValue`, `startValue`,
+/// `stepSize`, `horizontal`, `priority`, plus the `sliderSize` / `buttonsize`
+/// of the thumb. This is a pure model (no drawing) so scrollbar behaviour can
+/// be unit-tested without a GPU; [`DynamicListBuilder::push_scrollbar`] and the
+/// `.gui` screen walk consume it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarGeom {
+    pub min: f32,
+    pub max: f32,
+    pub value: f32,
+    /// Snap increment for drag/wheel (`0` = continuous).
+    pub step: f32,
+    pub horizontal: bool,
+    pub priority: i32,
+    /// Thumb length along the track axis (from `sliderSize`, else 16px).
+    pub thumb_len: f32,
+}
+
+impl ScrollbarGeom {
+    pub fn new(min: f32, max: f32, value: f32) -> Self {
+        let mut g = Self {
+            min,
+            max,
+            value,
+            step: 0.0,
+            horizontal: false,
+            priority: 0,
+            thumb_len: 16.0,
+        };
+        g.clamp();
+        g
+    }
+
+    /// Construct from a parsed `.gui` `scrollbarType` [`Widget`].
+    pub fn from_widget(widget: &Widget, value: f32) -> Self {
+        let slider = widget.slider_size();
+        Self {
+            min: widget.scroll_min_value(),
+            max: widget.scroll_max_value(),
+            value,
+            step: widget.scroll_step_size().max(0.0),
+            horizontal: widget.scroll_horizontal(),
+            priority: widget.scroll_priority(),
+            thumb_len: if slider.1 > 0.0 {
+                if widget.scroll_horizontal() { slider.0 } else { slider.1 }
+            } else if slider.0 > 0.0 {
+                slider.0
+            } else {
+                16.0
+            },
+        }
+    }
+
+    #[inline]
+    pub fn span(&self) -> f32 {
+        (self.max - self.min).max(0.0)
+    }
+
+    /// Clamp into `min..=max` (swapped bounds tolerated) and snap to `step`.
+    pub fn clamp(&mut self) {
+        let (lo, hi) = if self.min <= self.max {
+            (self.min, self.max)
+        } else {
+            (self.max, self.min)
+        };
+        let mut v = self.value.clamp(lo, hi);
+        if self.step > 0.0 {
+            let base = self.min;
+            v = base + ((v - base) / self.step).round() * self.step;
+            v = v.clamp(lo, hi);
+        }
+        self.value = v;
+    }
+
+    /// Normalized thumb position in `0..=1`.
+    #[inline]
+    pub fn normalized(&self) -> f32 {
+        if self.span() <= 0.0 {
+            0.0
+        } else {
+            ((self.value - self.min) / self.span()).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Set the value (clamped/snapped).
+    pub fn set_value(&mut self, v: f32) {
+        if v.is_finite() {
+            self.value = v;
+            self.clamp();
+        }
+    }
+
+    /// Move by `delta` in value units (clamped/snapped).
+    pub fn scroll_by(&mut self, delta: f32) {
+        self.set_value(self.value + delta);
+    }
+
+    /// One wheel notch: `step` when declared, else 10% of the span.
+    pub fn wheel_step(&self) -> f32 {
+        if self.step > 0.0 {
+            self.step
+        } else {
+            (self.span() * 0.1).max(1.0)
+        }
+    }
+
+    /// One page (click in the track beside the thumb): a full viewport, i.e.
+    /// the span minus the thumb's own fraction.
+    pub fn page_step(&self) -> f32 {
+        (self.span() * 0.9).max(self.wheel_step())
+    }
+
+    /// Thumb rectangle inside `track = (x, y, w, h)` along the scroll axis.
+    pub fn thumb_rect(&self, track: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+        let (tx, ty, tw, th) = track;
+        if self.horizontal {
+            let usable = (tw - self.thumb_len).max(0.0);
+            (tx + self.normalized() * usable, ty, self.thumb_len.min(tw), th)
+        } else {
+            let usable = (th - self.thumb_len).max(0.0);
+            (tx, ty + self.normalized() * usable, tw, self.thumb_len.min(th))
+        }
+    }
+
+    /// The value represented by a click at `px` (along the track axis) inside
+    /// `track`: the thumb centres on the click, clamped to the track.
+    pub fn value_at(&self, track: (f32, f32, f32, f32), px: f32) -> f32 {
+        let (tx, ty, tw, th) = track;
+        let (origin, len) = if self.horizontal {
+            (tx, tw)
+        } else {
+            (ty, th)
+        };
+        let usable = (len - self.thumb_len).max(1.0);
+        let rel = (px - origin - self.thumb_len * 0.5).clamp(0.0, usable);
+        self.min + (rel / usable) * self.span()
+    }
+
+    /// Click-in-track jump: if `px` is outside the thumb, page towards it
+    /// (returns the new value); clicking the thumb itself is a no-op.
+    pub fn click(&mut self, track: (f32, f32, f32, f32), px: f32) -> bool {
+        let thumb = self.thumb_rect(track);
+        let (t0, t1) = if self.horizontal {
+            (thumb.0, thumb.0 + thumb.2)
+        } else {
+            (thumb.1, thumb.1 + thumb.3)
+        };
+        if px >= t0 && px <= t1 {
+            return false;
+        }
+        let target = self.value_at(track, px);
+        let dir = if target > self.value { 1.0 } else { -1.0 };
+        let page = self.page_step();
+        // Jump at least a page, but never past the click target.
+        let next = if dir > 0.0 {
+            (self.value + page).min(target.max(self.value + self.step.max(1e-3)))
+        } else {
+            (self.value - page).max(target.min(self.value - self.step.max(1e-3)))
+        };
+        self.set_value(next);
+        true
+    }
+
+    /// Drag the thumb so its centre follows `px` along the track.
+    pub fn drag_to(&mut self, track: (f32, f32, f32, f32), px: f32) {
+        self.set_value(self.value_at(track, px));
+    }
+}
+
+
+///
+/// Slot layout calculator for Clausewitz `gridBoxType` containers.
 /// Matches `CGridBoxType` (`sub_1026b3c80`, `sub_1026b3f30`):
 /// when `add_horizontal` is `true` (default), items fill left-to-right in rows of
 /// `cols` slots; when `false`, items fill top-to-bottom in columns of `cols` slots.
@@ -644,6 +816,59 @@ impl<'a> DynamicListBuilder<'a> {
             sink,
             None,
         );
+    }
+
+    /// Draw a value-driven scrollbar (track + thumb) for `geom` inside `track`
+    /// and record the thumb as a draggable button widget named `name`.
+    pub fn push_scrollbar_geom(
+        &mut self,
+        name: &str,
+        geom: &ScrollbarGeom,
+        track: (f32, f32, f32, f32),
+        sink: &mut impl TextureSink,
+    ) {
+        let (tx, ty, tw, th) = track;
+        if tw <= 0.0 || th <= 0.0 {
+            return;
+        }
+        // Track.
+        push_solid_rect(
+            self.quads,
+            (tx, ty),
+            (tw, th),
+            [0.06, 0.07, 0.09, 0.78],
+            self.scissor,
+            sink,
+            None,
+        );
+        // Thumb.
+        let thumb = geom.thumb_rect(track);
+        let mut thumb_quads = Vec::new();
+        push_solid_rect(
+            self.quads,
+            (thumb.0 + 1.0, thumb.1 + 1.0),
+            ((thumb.2 - 2.0).max(2.0), (thumb.3 - 2.0).max(2.0)),
+            [0.52, 0.49, 0.40, 0.92],
+            self.scissor,
+            sink,
+            Some(&mut thumb_quads),
+        );
+        self.widgets.push(ScreenWidget {
+            name: name.to_string(),
+            kind: "scrollbarType",
+            rect: thumb,
+            quads: thumb_quads,
+            frames: 1,
+            frame: 0,
+            frame_dir_y: false,
+            state: 0,
+            is_button: true,
+            always_transparent: false,
+            no_down_effect: true,
+            only_disable: false,
+            click_id: None,
+            tooltip: None,
+        });
     }
 }
 
@@ -1368,6 +1593,45 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::path::PathBuf;
+
+    #[test]
+    fn scrollbar_geom_clamps_steps_and_thumb() {
+        let mut g = ScrollbarGeom::new(0.0, 1.0, 0.5);
+        g.step = 0.25;
+        assert_eq!(g.normalized(), 0.5);
+        g.set_value(0.6);
+        assert_eq!(g.value, 0.5); // snapped to the 0.25 grid
+        g.set_value(2.0);
+        assert_eq!(g.value, 1.0); // clamped to max
+        g.scroll_by(-5.0);
+        assert_eq!(g.value, 0.0);
+
+        // Vertical thumb: 16px thumb in a 0..100 track.
+        g.horizontal = false;
+        g.thumb_len = 16.0;
+        g.set_value(0.5);
+        let (_, ty, _, th) = g.thumb_rect((0.0, 0.0, 10.0, 100.0));
+        assert!((ty - 42.0).abs() < 1e-3);
+        assert_eq!(th, 16.0);
+
+        // Horizontal thumb mirrors the axis.
+        g.horizontal = true;
+        let (tx, _, tw, _) = g.thumb_rect((0.0, 0.0, 100.0, 10.0));
+        assert!((tx - 42.0).abs() < 1e-3);
+        assert_eq!(tw, 16.0);
+
+        // Clicking past the thumb jumps forward, clicking on it is a no-op.
+        g.set_value(0.0);
+        assert!(g.click((0.0, 0.0, 100.0, 10.0), 90.0));
+        assert!(g.value > 0.0);
+        let thumb = g.thumb_rect((0.0, 0.0, 100.0, 10.0));
+        assert!(!g.click((0.0, 0.0, 100.0, 10.0), thumb.0 + thumb.2 * 0.5));
+
+        // Degenerate span never divides by zero.
+        let z = ScrollbarGeom::new(5.0, 5.0, 5.0);
+        assert_eq!(z.normalized(), 0.0);
+        assert_eq!(z.thumb_rect((0.0, 0.0, 20.0, 20.0)), (0.0, 0.0, 20.0, 16.0));
+    }
 
     struct DummySink {
         map: HashMap<TexKey, (TexId, u32, u32)>,

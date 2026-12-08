@@ -184,6 +184,83 @@ impl SpriteDef {
         self.scalar_ci("effectFile")
     }
 
+    /// `animation_rate_fps = N` for `frameAnimatedSpriteType` (frames per
+    /// second). Defaults to 30 when absent, matching the engine's nominal
+    /// animation tick.
+    pub fn animation_rate_fps(&self) -> f32 {
+        self.scalar_ci("animation_rate_fps")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(30.0)
+    }
+
+    /// `animation_time = N` (seconds per frame) when the sprite declares it
+    /// instead of `animation_rate_fps`.
+    pub fn animation_time(&self) -> Option<f32> {
+        self.scalar_ci("animation_time")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// Seconds each animation frame is shown: `animation_time` wins, else
+    /// `1 / animation_rate_fps`.
+    pub fn frame_duration(&self) -> f32 {
+        self.animation_time()
+            .unwrap_or_else(|| 1.0 / self.animation_rate_fps())
+    }
+
+    /// `looping = yes|no` for `frameAnimatedSpriteType` (default `true`).
+    pub fn looping(&self) -> bool {
+        self.scalar_ci("looping")
+            .map(|v| !v.eq_ignore_ascii_case("no") && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    }
+
+    /// `play_on_show = yes|no` for `frameAnimatedSpriteType`.
+    pub fn play_on_show(&self) -> bool {
+        self.scalar_ci("play_on_show")
+            .map(|v| v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    /// `pause_on_loop = N` seconds to hold on the last frame before looping.
+    pub fn pause_on_loop(&self) -> f32 {
+        self.scalar_ci("pause_on_loop")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0)
+    }
+
+    /// The mask texture of a `maskedSpriteType` / `maskingTextureType`
+    /// (`maskingTexture`, `maskTexture`, or the second texture file).
+    pub fn masking_texture(&self) -> Option<&str> {
+        self.scalar_ci("maskingTexture")
+            .or_else(|| self.scalar_ci("maskTexture"))
+            .or_else(|| self.texture_file2())
+    }
+
+    /// Numeric series carried by a `lineChartType` (`data = { … }`,
+    /// `elements = { … }`, or bare keyed members like `0=0.25`), in document
+    /// order. Empty when the sprite declares no numbers.
+    pub fn numeric_series(&self) -> Vec<f32> {
+        let mut out = Vec::new();
+        for key in ["data", "elements"] {
+            let Some(Prop::List(l)) = self.prop_ci(key) else {
+                continue;
+            };
+            for e in l {
+                let v = e.split_once('=').map(|(_, v)| v).unwrap_or(e.as_str());
+                if let Ok(n) = v.trim().parse::<f32>() {
+                    out.push(n);
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+        out
+    }
+
     /// Progress bar orientation: defaults to `true` (horizontal) unless
     /// `horizontal = no`.
     pub fn horizontal(&self) -> bool {
@@ -545,5 +622,55 @@ mod tests {
         let pie = db.sprites.get("GFX_pie").expect("pie");
         assert_eq!(pie.pie_radius(), Some(27.0));
         assert_eq!(pie.declared_size(), Some((54.0, 54.0)));
+    }
+
+    #[test]
+    fn animation_mask_and_series_accessors() {
+        let db = parse_snippet(
+            r#"
+            spriteTypes = {
+                frameAnimatedSpriteType = {
+                    name = "GFX_anim"
+                    texturefile = "gfx/anim.dds"
+                    noOfFrames = 8
+                    animation_rate_fps = 12
+                    looping = no
+                    play_on_show = yes
+                    pause_on_loop = 0.5
+                }
+                frameAnimatedSpriteType = {
+                    name = "GFX_anim_time"
+                    noOfFrames = 3
+                    animation_time = 0.25
+                }
+                maskedSpriteType = {
+                    name = "GFX_masked"
+                    texturefile = "gfx/base.dds"
+                    maskingTexture = "gfx/mask.dds"
+                }
+                lineChartType = {
+                    name = "GFX_line"
+                    data = { 0.0 0.5 1.0 0.25 }
+                }
+            }
+            "#,
+        );
+        let a = db.sprites.get("GFX_anim").expect("anim");
+        assert_eq!(a.no_of_frames(), 8);
+        assert_eq!(a.animation_rate_fps(), 12.0);
+        assert!((a.frame_duration() - 1.0 / 12.0).abs() < 1e-6);
+        assert!(!a.looping());
+        assert!(a.play_on_show());
+        assert_eq!(a.pause_on_loop(), 0.5);
+
+        let t = db.sprites.get("GFX_anim_time").expect("anim_time");
+        assert_eq!(t.animation_time(), Some(0.25));
+        assert_eq!(t.frame_duration(), 0.25);
+
+        let m = db.sprites.get("GFX_masked").expect("masked");
+        assert_eq!(m.masking_texture(), Some("gfx/mask.dds"));
+
+        let l = db.sprites.get("GFX_line").expect("line");
+        assert_eq!(l.numeric_series(), vec![0.0, 0.5, 1.0, 0.25]);
     }
 }
