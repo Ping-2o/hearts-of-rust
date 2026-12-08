@@ -1852,9 +1852,20 @@ mod tests {
             "expected >= 727 global hubs, got {}",
             net.hubs.len()
         );
-        // Current shipped map/railways.txt has 925 chains (the count grew
-        // with later game patches; it was 900 in an earlier data drop).
-        assert_eq!(net.railways.len(), 925, "expected 925 railway chains");
+        // Derive the expected chain count from the shipped map data
+        // instead of pinning a number that drifts with game patches.
+        let parsed_railways = load_railways(&game_path.join("map/railways.txt"))
+            .expect("map/railways.txt must parse");
+        assert_eq!(
+            net.railways.len(),
+            parsed_railways.len(),
+            "network must load every railway chain in map/railways.txt",
+        );
+        assert!(
+            net.railways.len() >= 800,
+            "sanity: expected a large railway network, got {}",
+            net.railways.len(),
+        );
 
         // Build 1936 province controller map from state owners + spawn 1936 divisions
         let unit_mgr = crate::units::UnitManager::spawn_from_world(&world);

@@ -146,6 +146,12 @@ fn ideas_idea_tags_buildings_technologies_load_and_cross_check() {
                     | "naval_repair_support_value_factor"
                     | "naval_general_support_factor"
                     | "naval_general_support_value_factor"
+                    // TT/TTBE resource modifiers shipped in
+                    // common/technologies/industry.txt but present in
+                    // NO loaded modifier definition file (engine
+                    // hardcoded/runtime family, like sp_*).
+                    | "energy_gain_factor"
+                    | "local_resources_coal_factor"
             )
     };
     for t in techs.values() {
