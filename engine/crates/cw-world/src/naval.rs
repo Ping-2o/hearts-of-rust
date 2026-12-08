@@ -865,6 +865,33 @@ impl NavalManager {
         id
     }
 
+    /// GUI/entry-point wrapper around [`Self::plan_naval_invasion`] that computes
+    /// the sea route itself from the origin port to the target coastal province.
+    /// Returns `None` when no sea route exists (landlocked/inland target) or no
+    /// divisions were assigned. This is what a naval panel needs to launch an
+    /// overseas invasion without knowing the internal sea-path representation.
+    pub fn plan_invasion_to(
+        &mut self,
+        owner: &str,
+        origin_port: u32,
+        target_coastal_prov: u32,
+        div_ids: Vec<u32>,
+        adj: &Adjacency,
+        centroids: &[(f32, f32)],
+    ) -> Option<u32> {
+        if div_ids.is_empty() {
+            return None;
+        }
+        let sea_path = find_sea_path(adj, centroids, origin_port, target_coastal_prov)?;
+        Some(self.plan_naval_invasion(
+            owner,
+            origin_port,
+            target_coastal_prov,
+            sea_path,
+            div_ids,
+        ))
+    }
+
     /// Remove an active battle on manual disengage.
     pub fn disengage_battle(&mut self, battle_id: u32) -> bool {
         let before = self.battles.len();
@@ -1784,6 +1811,43 @@ mod tests {
 
         // Landlocked province has no sea route.
         assert!(find_sea_path(&adj, &centroids, 1, 60).is_none());
+    }
+
+    #[test]
+    fn plan_invasion_to_computes_sea_route_and_rejects_inland_target() {
+        let mut adj = Adjacency::new();
+        adj.set_province_kind(1, ProvinceType::Land);
+        adj.set_province_kind(2, ProvinceType::Land);
+        adj.set_province_kind(60, ProvinceType::Land);
+        adj.set_province_kind(10, ProvinceType::Sea);
+        adj.set_province_kind(11, ProvinceType::Sea);
+        adj.add_edge(1, 10, EdgeKind::Land);
+        adj.add_edge(10, 11, EdgeKind::Land);
+        adj.add_edge(11, 2, EdgeKind::Land);
+        adj.add_edge(50, 60, EdgeKind::Land);
+        let mut centroids = vec![(0.0, 0.0); 100];
+        centroids[1] = (0.0, 0.0);
+        centroids[2] = (10.0, 0.0);
+        centroids[10] = (3.0, 10.0);
+        centroids[11] = (7.0, 10.0);
+
+        let mut mgr = NavalManager::new(7);
+        let inv = mgr
+            .plan_invasion_to("ITA", 1, 2, vec![11, 12], &adj, &centroids)
+            .expect("coastal target must be plannable");
+        assert_eq!(inv, 1);
+        assert_eq!(mgr.invasions[0].sea_path, vec![1, 10, 11, 2]);
+        assert_eq!(mgr.invasions[0].div_ids, vec![11, 12]);
+
+        // Inland target: no sea route -> no plan queued.
+        assert!(mgr
+            .plan_invasion_to("ITA", 1, 60, vec![11], &adj, &centroids)
+            .is_none());
+        // Empty division list is rejected.
+        assert!(mgr
+            .plan_invasion_to("ITA", 1, 2, vec![], &adj, &centroids)
+            .is_none());
+        assert_eq!(mgr.invasions.len(), 1);
     }
 
     #[test]

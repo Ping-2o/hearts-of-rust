@@ -18,6 +18,17 @@ pub const LAKE: [u8; 3] = [72, 112, 152];
 pub const UNOWNED: [u8; 3] = [118, 116, 104];
 pub const BORDER: [u8; 3] = [12, 12, 12];
 
+/// One rectangular update to the political colormap texture produced when a
+/// province changes hands during war.
+#[derive(Clone, Debug, Default)]
+pub struct CmapPatch {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<u8>,
+}
+
 /// Live per-country metrics extracted from `World` for UI data binding
 /// (`topbar`, `countrypoliticsview`, etc.) without coupling to `screens.rs`.
 #[allow(dead_code)]
@@ -97,6 +108,14 @@ pub struct MapView {
     /// owner index → tag (1-based against owner_idx_lut).
     #[allow(dead_code)]
     pub owner_tags: Vec<String>,
+    /// Per-province political fill color (indexed by province id), kept after
+    /// upload so captured provinces can be repainted without the 46 MB buffer.
+    pub prov_rgb: Vec<[u8; 3]>,
+    /// Per-province texel bounding box `(min_x, min_y, max_x, max_y)` inclusive
+    /// in the political colormap; `max_x < min_x` means the province has no texels.
+    pub prov_bbox: Vec<(u32, u32, u32, u32)>,
+    /// Colormap patches waiting for the next GPU upload.
+    pub pending_cmap_patches: Vec<CmapPatch>,
     /// state id → a stable display color (states map mode).
     pub state_colors: Vec<[u8; 4]>,
     /// The currently selected province id (click).
@@ -348,6 +367,24 @@ impl MapView {
             })
             .collect();
 
+        // Per-province texel bounding boxes (used to repaint captured provinces
+        // cheaply without retaining the full RGBA colormap).
+        let mut prov_bbox = vec![(u32::MAX, u32::MAX, 0u32, 0u32); lut_len];
+        for y in 0..hu {
+            let row = y * wu;
+            for x in 0..wu {
+                let p = pid_buf[row + x];
+                if p == 0 {
+                    continue;
+                }
+                let b = &mut prov_bbox[p as usize];
+                b.0 = b.0.min(x as u32);
+                b.1 = b.1.min(y as u32);
+                b.2 = b.2.max(x as u32);
+                b.3 = b.3.max(y as u32);
+            }
+        }
+
         let adj = build_adjacency_from_pid_buf(
             &pid_buf,
             w,
@@ -382,6 +419,9 @@ impl MapView {
             owner_idx_lut,
             state_id_lut,
             owner_tags,
+            prov_rgb,
+            prov_bbox,
+            pending_cmap_patches: Vec::new(),
             state_colors,
             selected_pid: 0,
             player_tag,
@@ -431,6 +471,20 @@ impl MapView {
         if let Some(r) = &mut self.runner {
             r.player_tag = Some(self.player_tag.clone());
         }
+    }
+
+    /// GUI entry point for the naval panel: plan an invasion from a port to a
+    /// coastal province using the live sea graph. Returns the plan id.
+    #[allow(dead_code)] // wired by the naval panel agent
+    pub fn plan_naval_invasion(
+        &mut self,
+        origin_port: u32,
+        target_coastal_prov: u32,
+        div_ids: Vec<u32>,
+    ) -> Option<u32> {
+        let owner = self.player_tag.clone();
+        self.war
+            .plan_naval_invasion(&owner, origin_port, target_coastal_prov, div_ids)
     }
 
     /// Extract live country metrics from `self.world` for `tag`.
@@ -905,14 +959,32 @@ impl MapView {
         }
     }
 
-    /// Refresh `province_owner` and `owner_idx_lut` from live `war.units.province_controllers`
-    /// whenever `war.map_dirty` is set. Returns `true` if the GPU LUT should be re-uploaded.
+    /// Refresh `province_owner`, `owner_idx_lut`, and the political colormap
+    /// patches from live `war.units.province_controllers` whenever
+    /// `war.map_dirty` is set. Returns `true` if the GPU textures should be
+    /// re-uploaded (owner LUT + any captured-province fill patches).
     pub fn refresh_owner_lut_from_war(&mut self) -> bool {
         if !self.war.map_dirty {
             return false;
         }
         self.war.map_dirty = false;
-        self.province_owner = self.war.units.province_controllers.clone();
+
+        let new_owner = self.war.units.province_controllers.clone();
+        let mut changed: Vec<u32> = Vec::new();
+        for (&pid, owner) in &new_owner {
+            if self.province_owner.get(&pid) != Some(owner) {
+                changed.push(pid);
+            }
+        }
+        for &pid in self.province_owner.keys() {
+            if !new_owner.contains_key(&pid) {
+                changed.push(pid);
+            }
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        self.province_owner = new_owner;
+
         let mut owner_index: HashMap<String, u32> = HashMap::new();
         self.owner_tags.clear();
         self.owner_idx_lut.fill(0);
@@ -930,7 +1002,124 @@ impl MapView {
                 self.owner_idx_lut[pid as usize] = idx;
             }
         }
+
+        // Repaint the political fill for every province that changed hands.
+        // Update all colors first so overlapping bounding boxes stay consistent.
+        for &pid in &changed {
+            let color = self
+                .province_owner
+                .get(&pid)
+                .and_then(|t| self.tag_colors.get(t))
+                .copied()
+                .unwrap_or(UNOWNED);
+            if let Some(slot) = self.prov_rgb.get_mut(pid as usize) {
+                *slot = color;
+            }
+        }
+        self.pending_cmap_patches.clear();
+        for &pid in &changed {
+            if let Some(patch) = self.build_cmap_patch(pid) {
+                self.pending_cmap_patches.push(patch);
+            }
+        }
         true
+    }
+
+    /// Provinces currently visible to the player: friendly-controlled
+    /// provinces, everything adjacent to them, and provinces holding a player
+    /// division. Simple adjacency-based fog of war (no full intel model yet).
+    #[allow(dead_code)] // wired by the map/units rendering agent
+    pub fn player_visible_provinces(&self) -> HashSet<u32> {
+        let player = self.player_tag.as_str();
+        let allies: HashSet<String> = self.war.diplo.allies_in_war(player).into_iter().collect();
+        let friendly = |tag: &str| tag == player || allies.contains(tag);
+
+        let mut visible: HashSet<u32> = HashSet::new();
+        for (&pid, ctrl) in &self.war.units.province_controllers {
+            if friendly(ctrl) {
+                visible.insert(pid);
+            }
+        }
+        for d in &self.war.units.divisions {
+            if d.owner == player {
+                visible.insert(d.province);
+            }
+        }
+        let frontier: Vec<u32> = visible.iter().copied().collect();
+        for pid in frontier {
+            for (n, kind) in self.war.adj.neighbors_of(pid) {
+                if !matches!(kind, EdgeKind::Impassable) {
+                    visible.insert(*n);
+                }
+            }
+        }
+        visible
+    }
+
+    /// Whether `prov` is visible to the player: friendly-controlled, adjacent
+    /// to a friendly-controlled province, or holding a player division.
+    #[allow(dead_code)] // wired by the map/units rendering agent
+    pub fn is_province_visible_to_player(&self, prov: u32) -> bool {
+        let player = self.player_tag.as_str();
+        let allies: HashSet<String> = self.war.diplo.allies_in_war(player).into_iter().collect();
+        let friendly = |tag: &str| tag == player || allies.contains(tag);
+
+        if self.war.units.controller_of(prov).is_some_and(friendly) {
+            return true;
+        }
+        if self
+            .war
+            .units
+            .divisions
+            .iter()
+            .any(|d| d.owner == player && d.province == prov)
+        {
+            return true;
+        }
+        self.war.adj.neighbors_of(prov).iter().any(|(n, kind)| {
+            !matches!(kind, EdgeKind::Impassable)
+                && self.war.units.controller_of(*n).is_some_and(friendly)
+        })
+    }
+
+    /// Whether `div` should be drawn for the player under fog of war. Own and
+    /// allied divisions are always visible; others only in visible provinces.
+    #[allow(dead_code)] // wired by the map/units rendering agent
+    pub fn is_division_visible_to_player(&self, div: &cw_world::units::Division) -> bool {
+        let player = self.player_tag.as_str();
+        if div.owner == player
+            || self.war.diplo.allies_in_war(player).iter().any(|a| a == &div.owner)
+        {
+            return true;
+        }
+        self.is_province_visible_to_player(div.province)
+    }
+
+    /// Build one rectangular colormap patch covering province `pid`'s texels,
+    /// using the cached per-province colors for surrounding provinces.
+    fn build_cmap_patch(&self, pid: u32) -> Option<CmapPatch> {
+        let &(min_x, min_y, max_x, max_y) = self.prov_bbox.get(pid as usize)?;
+        if max_x < min_x || max_y < min_y {
+            return None;
+        }
+        let w = max_x - min_x + 1;
+        let h = max_y - min_y + 1;
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for y in min_y..=max_y {
+            let row = (y * self.width) as usize;
+            for x in min_x..=max_x {
+                let p = self.pid_buf.get(row + x as usize).copied().unwrap_or(0);
+                let c = self.prov_rgb.get(p as usize).copied().unwrap_or(UNOWNED);
+                data.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        Some(CmapPatch {
+            x: min_x,
+            y: min_y,
+            w,
+            h,
+            data,
+        })
     }
 
     pub fn tick_days(&mut self, days: i64) {
@@ -1239,6 +1428,9 @@ mod tests {
             owner_idx_lut: vec![0; 6522],
             state_id_lut: vec![0; 6522],
             owner_tags: vec!["GER".into()],
+            prov_rgb: vec![[0, 0, 0]; 6522],
+            prov_bbox: vec![(u32::MAX, u32::MAX, 0, 0); 6522],
+            pending_cmap_patches: Vec::new(),
             state_colors: Vec::new(),
             selected_pid: 0,
             player_tag: "GER".into(),
@@ -1249,6 +1441,99 @@ mod tests {
             war,
             last_report: String::new(),
         }
+    }
+
+    #[test]
+    fn naval_panel_entry_point_plans_overseas_invasion() {
+        let mut mv = synthetic_map_view();
+        mv.war.adj.set_province_kind(1, ProvinceType::Land);
+        mv.war.adj.set_province_kind(2, ProvinceType::Land);
+        mv.war.adj.set_province_kind(10, ProvinceType::Sea);
+        mv.war.adj.add_edge(1, 10, EdgeKind::Land);
+        mv.war.adj.add_edge(10, 2, EdgeKind::Land);
+        mv.war.centroids = vec![(0.0, 0.0); 20];
+        mv.war.centroids[1] = (0.0, 0.0);
+        mv.war.centroids[2] = (10.0, 0.0);
+        mv.war.centroids[10] = (5.0, 5.0);
+
+        let id = mv.plan_naval_invasion(1, 2, vec![7, 8]);
+        assert_eq!(id, Some(1));
+        assert_eq!(mv.war.naval.invasions[0].owner, "GER");
+        assert_eq!(mv.war.naval.invasions[0].sea_path, vec![1, 10, 2]);
+    }
+
+    #[test]
+    fn fog_of_war_hides_enemy_divisions_beyond_adjacency() {
+        use cw_world::units::Division;
+        let mut mv = synthetic_map_view();
+        mv.war.adj.add_edge(100, 101, EdgeKind::Land);
+        mv.war.adj.add_edge(101, 102, EdgeKind::Land);
+        mv.war.units.province_controllers.insert(100, "GER".into());
+
+        let visible = mv.player_visible_provinces();
+        assert!(visible.contains(&100), "friendly province visible");
+        assert!(visible.contains(&101), "adjacent province visible");
+        assert!(!visible.contains(&103), "far province hidden");
+
+        let mut div = Division {
+            id: 7,
+            owner: "SOV".into(),
+            name: "Enemy".into(),
+            template: "Infantry".into(),
+            province: 103,
+            org: 60.0,
+            max_org: 60.0,
+            strength: 1.0,
+            manpower: 9000,
+            max_manpower: 9000,
+            equipment_fill: 1.0,
+            speed_kmh: 4.0,
+            experience: 0.0,
+            path: Vec::new(),
+            move_progress_hours: 0.0,
+            move_required_hours: 0.0,
+            in_combat: None,
+            retreating: false,
+        };
+        assert!(!mv.is_division_visible_to_player(&div), "far enemy division hidden");
+        div.province = 101;
+        assert!(mv.is_division_visible_to_player(&div), "adjacent enemy division visible");
+        div.owner = "GER".into();
+        div.province = 103;
+        assert!(mv.is_division_visible_to_player(&div), "own division always visible");
+    }
+
+    #[test]
+    fn captured_province_repaints_political_colormap_patch() {
+        let mut mv = synthetic_map_view();
+        mv.width = 2;
+        mv.height = 2;
+        mv.pid_buf = vec![6521, 6521, 0, 0];
+        mv.prov_bbox[6521] = (0, 0, 1, 1);
+        mv.prov_rgb[0] = UNOWNED;
+        mv.prov_rgb[6521] = [10, 20, 30];
+        mv.tag_colors.insert("GER".into(), [10, 20, 30]);
+        mv.tag_colors.insert("ITA".into(), [200, 10, 10]);
+        mv.province_owner.insert(6521, "GER".into());
+        mv.owner_idx_lut[6521] = 1;
+
+        // Italy captures the province.
+        mv.war.units.province_controllers.insert(6521, "ITA".into());
+        mv.war.map_dirty = true;
+        assert!(mv.refresh_owner_lut_from_war());
+
+        assert_eq!(mv.prov_rgb[6521], [200, 10, 10], "fill must follow controller");
+        let patch = mv
+            .pending_cmap_patches
+            .first()
+            .expect("capture must produce a colormap patch");
+        assert_eq!((patch.x, patch.y, patch.w, patch.h), (0, 0, 2, 2));
+        assert_eq!(&patch.data[0..4], &[200, 10, 10, 255]);
+        assert_eq!(&patch.data[4..8], &[200, 10, 10, 255]);
+        assert_eq!(&patch.data[8..12], &[UNOWNED[0], UNOWNED[1], UNOWNED[2], 255]);
+
+        // No dirty flag -> no work.
+        assert!(!mv.refresh_owner_lut_from_war());
     }
 
     #[test]

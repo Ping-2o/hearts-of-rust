@@ -140,6 +140,9 @@ pub struct Gpu {
     pub owner_lut_tex: wgpu::Texture,
     #[allow(dead_code)]
     pub owner_lut_h: u32,
+    /// Political fill colormap texture, re-uploaded in patches when provinces
+    /// are captured so the map shows the new owner's color immediately.
+    pub cmap_tex: wgpu::Texture,
 }
 
 fn mk_tex_2d(
@@ -1456,6 +1459,7 @@ pub fn init_gpu(
         ui_pipeline,
         owner_lut_tex,
         owner_lut_h,
+        cmap_tex,
     };
 
     Ok((gpu, tex_cache))
@@ -1496,6 +1500,34 @@ impl Gpu {
                 depth_or_array_layers: 1,
             },
         );
+
+        // Repaint captured provinces in the political fill (cheap: one small
+        // rectangle per province that changed controller this frame).
+        for patch in &view.pending_cmap_patches {
+            self.queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: &self.cmap_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: patch.x,
+                        y: patch.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &patch.data,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(patch.w * 4),
+                    rows_per_image: Some(patch.h),
+                },
+                wgpu::Extent3d {
+                    width: patch.w,
+                    height: patch.h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     /// Copy `tex` back to CPU memory and write a 24-bit BMP to `path`,

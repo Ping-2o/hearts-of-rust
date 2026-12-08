@@ -186,6 +186,19 @@ pub struct PeaceReport {
     pub annexed_states: Vec<u32>,
 }
 
+/// A settlement whose annexation is deferred until the player's peace
+/// conference closes (so the loser is not annexed out from under the UI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPeace {
+    pub war_id: WarId,
+    pub winner: String,
+    pub loser: String,
+    /// States the loser owned when the war resolved (the conference's menu).
+    pub state_ids: Vec<u32>,
+    /// Whether the player was the loser (never auto-annex without a game-over).
+    pub player_is_loser: bool,
+}
+
 /// World-level diplomatic state: wars, justifications, capitulations, and world tension (0..=100).
 #[derive(Clone, Debug, Default)]
 pub struct DiplomacyState {
@@ -194,6 +207,11 @@ pub struct DiplomacyState {
     pub capitulated: HashSet<String>,
     pub next_war_id: WarId,
     pub world_tension: f32,
+    /// Settlements waiting on the peace conference before states transfer.
+    pub pending_peace: Vec<PendingPeace>,
+    /// Set when the player lost a war: the GUI must show game over before
+    /// any annexation is applied.
+    pub pending_player_game_over: Option<String>,
 }
 
 impl DiplomacyState {
@@ -208,6 +226,8 @@ impl DiplomacyState {
             capitulated: HashSet::new(),
             next_war_id: 1,
             world_tension: 0.0,
+            pending_peace: Vec::new(),
+            pending_player_game_over: None,
         };
 
         // 1. Seed wars already evaluated into CountryState::wars_with.
@@ -704,6 +724,21 @@ impl DiplomacyState {
         vps: &VictoryPointMap,
         province_controllers: &mut HashMap<u32, String>,
     ) -> Vec<PeaceReport> {
+        self.check_capitulations_and_peace_deferring(world, vps, province_controllers, None)
+    }
+
+    /// Like [`Self::check_capitulations_and_peace`], but when `defer_tag` (the
+    /// player) is a belligerent, the loser's states are queued in
+    /// [`Self::pending_peace`] instead of being annexed immediately. The peace
+    /// conference UI then transfers what it chooses, and the remainder is
+    /// settled by [`Self::resolve_pending_peace`].
+    pub fn check_capitulations_and_peace_deferring(
+        &mut self,
+        world: &mut World,
+        vps: &VictoryPointMap,
+        province_controllers: &mut HashMap<u32, String>,
+        defer_tag: Option<&str>,
+    ) -> Vec<PeaceReport> {
         let mut belligerents: BTreeSet<String> = BTreeSet::new();
         for w in self.wars.iter().filter(|w| w.active) {
             for t in &w.attackers {
@@ -748,13 +783,77 @@ impl DiplomacyState {
             self.wars[idx].active = false;
             for loser in losers {
                 self.capitulated.insert(loser.clone());
-                let report =
-                    annex_loser_states(world, province_controllers, war_id, &winner, &loser);
-                reports.push(report);
+                let defer = defer_tag.is_some_and(|pt| pt == winner || pt == loser);
+                if defer {
+                    let mut state_ids: Vec<u32> = world
+                        .states
+                        .values()
+                        .filter(|st| st.owner.as_deref() == Some(loser.as_str()))
+                        .filter(|st| st.id > 0)
+                        .map(|st| st.id as u32)
+                        .collect();
+                    state_ids.sort_unstable();
+                    let player_is_loser = defer_tag == Some(loser.as_str());
+                    self.pending_peace.push(PendingPeace {
+                        war_id,
+                        winner: winner.clone(),
+                        loser: loser.clone(),
+                        state_ids: state_ids.clone(),
+                        player_is_loser,
+                    });
+                    // Report the contested states without transferring ownership yet.
+                    reports.push(PeaceReport {
+                        war_id,
+                        winner: winner.clone(),
+                        loser: loser.clone(),
+                        annexed_states: state_ids,
+                    });
+                } else {
+                    let report =
+                        annex_loser_states(world, province_controllers, war_id, &winner, &loser);
+                    reports.push(report);
+                }
             }
             self.sync_world_war_sets(world);
         }
 
+        reports
+    }
+
+    /// Settle deferred peaces after the player's peace conference has closed.
+    /// States already transferred by the conference are skipped because
+    /// [`annex_loser_states`] only takes what the loser still owns. A defeated
+    /// player is never annexed here: it is flagged for a game-over screen instead.
+    pub fn resolve_pending_peace(
+        &mut self,
+        world: &mut World,
+        province_controllers: &mut HashMap<u32, String>,
+    ) -> Vec<PeaceReport> {
+        let pending = std::mem::take(&mut self.pending_peace);
+        let mut reports = Vec::new();
+        for p in pending {
+            if p.player_is_loser {
+                self.pending_player_game_over = Some(p.loser);
+                continue;
+            }
+            // A conference that puppeted the loser must not have its states annexed.
+            let puppeted = world
+                .countries
+                .get(&p.loser)
+                .and_then(|c| c.state.as_ref())
+                .and_then(|s| s.overlord.as_ref())
+                .is_some();
+            if puppeted {
+                continue;
+            }
+            reports.push(annex_loser_states(
+                world,
+                province_controllers,
+                p.war_id,
+                &p.winner,
+                &p.loser,
+            ));
+        }
         reports
     }
 
@@ -809,6 +908,18 @@ impl DiplomacyState {
         vps: &VictoryPointMap,
         province_controllers: &mut HashMap<u32, String>,
     ) -> Vec<PeaceReport> {
+        self.tick_day_deferring_player(world, vps, province_controllers, None)
+    }
+
+    /// Advance one day, deferring annexation while `player_tag` is a belligerent
+    /// so the peace conference can run before states change hands.
+    pub fn tick_day_deferring_player(
+        &mut self,
+        world: &mut World,
+        vps: &VictoryPointMap,
+        province_controllers: &mut HashMap<u32, String>,
+        player_tag: Option<&str>,
+    ) -> Vec<PeaceReport> {
         for j in &mut self.justifications {
             if !j.ready {
                 j.days_elapsed = j.days_elapsed.saturating_add(1);
@@ -817,7 +928,7 @@ impl DiplomacyState {
                 }
             }
         }
-        self.check_capitulations_and_peace(world, vps, province_controllers)
+        self.check_capitulations_and_peace_deferring(world, vps, province_controllers, player_tag)
     }
 
     fn sync_world_war_sets(&self, world: &mut World) {
@@ -1247,6 +1358,59 @@ mod tests {
         assert_eq!(world.states[&10].owner.as_deref(), Some("GER"));
         assert_eq!(world.states[&87].owner.as_deref(), Some("GER"));
         assert_eq!(controllers.get(&9509).map(String::as_str), Some("GER"));
+    }
+
+    #[test]
+    fn player_peace_is_deferred_until_conference_resolves() {
+        let (mut world, vps, mut controllers) = synthetic_world();
+        let mut diplo = DiplomacyState::from_world(&world);
+        diplo.declare_war(&mut world, "GER", "POL").unwrap();
+        world
+            .countries
+            .get_mut("POL")
+            .unwrap()
+            .state
+            .as_mut()
+            .unwrap()
+            .war_support = Some(0.0);
+        controllers.insert(3544, "GER".into());
+
+        let reports =
+            diplo.tick_day_deferring_player(&mut world, &vps, &mut controllers, Some("GER"));
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].loser, "POL");
+        assert!(!reports[0].annexed_states.is_empty());
+        // Ownership must NOT move before the conference.
+        assert_eq!(world.states[&10].owner.as_deref(), Some("POL"));
+        assert_eq!(diplo.pending_peace.len(), 1);
+
+        let settled = diplo.resolve_pending_peace(&mut world, &mut controllers);
+        assert_eq!(settled.len(), 1);
+        assert_eq!(world.states[&10].owner.as_deref(), Some("GER"));
+        assert!(diplo.pending_peace.is_empty());
+    }
+
+    #[test]
+    fn defeated_player_is_not_annexed_without_game_over() {
+        let (mut world, vps, mut controllers) = synthetic_world();
+        let mut diplo = DiplomacyState::from_world(&world);
+        diplo.declare_war(&mut world, "GER", "POL").unwrap();
+        world
+            .countries
+            .get_mut("POL")
+            .unwrap()
+            .state
+            .as_mut()
+            .unwrap()
+            .war_support = Some(0.0);
+        controllers.insert(3544, "GER".into());
+
+        let _ = diplo.tick_day_deferring_player(&mut world, &vps, &mut controllers, Some("POL"));
+        assert_eq!(world.states[&10].owner.as_deref(), Some("POL"));
+        let settled = diplo.resolve_pending_peace(&mut world, &mut controllers);
+        assert!(settled.is_empty());
+        assert_eq!(world.states[&10].owner.as_deref(), Some("POL"), "player never auto-annexed");
+        assert_eq!(diplo.pending_player_game_over.as_deref(), Some("POL"));
     }
 
     #[test]
