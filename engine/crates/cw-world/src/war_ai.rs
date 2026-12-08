@@ -125,6 +125,20 @@ pub struct WarAiConfig {
     /// Minimum divisions reserved on a threatened capital / top-VP tile when
     /// enemies are within 2 hops.
     pub garrison_capital_min: usize,
+    /// Minimum divisions reserved on a threatened high-VP `(vp > 0)` tile.
+    pub garrison_vp_min: usize,
+    /// Minimum divisions reserved on a threatened port province.
+    pub garrison_port_min: usize,
+    /// Hard cap on divisions committed to a single enemy target tile.
+    pub max_attackers_per_target: usize,
+    /// Combat width consumed by one division when checking a province's capacity.
+    pub width_per_division: f32,
+    /// Pull a division off a front tile when its supply level is below this and
+    /// a better-supplied safe neighbor exists.
+    pub low_supply_retreat: f32,
+    /// Fraction of committed divisions kept in reserve behind the line
+    /// (`NAI::RESERVE_TO_COMMITTED_BALANCE`).
+    pub reserve_ratio: f32,
 }
 
 impl Default for WarAiConfig {
@@ -134,8 +148,73 @@ impl Default for WarAiConfig {
             low_org_retreat: 0.15,
             attack_strength_ratio: 1.25,
             garrison_capital_min: 1,
+            garrison_vp_min: 1,
+            garrison_port_min: 1,
+            max_attackers_per_target: 3,
+            width_per_division: 20.0,
+            low_supply_retreat: 0.35,
+            reserve_ratio: 0.3,
         }
     }
+}
+
+/// Terrain class of a province, used to weight attack feasibility and combat width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TerrainClass {
+    #[default]
+    Open,
+    Forest,
+    Hills,
+    Mountain,
+    Marsh,
+    Urban,
+}
+
+impl TerrainClass {
+    /// Attack effectiveness multiplier (`1.0` = no penalty). Anchored to
+    /// `NAI::FRONT_TERRAIN_ATTACK_FACTOR` (5.0) as the weight terrain gets in a
+    /// front's attack score; the values below are the relative hardness of each
+    /// class.
+    pub fn attack_effectiveness(self) -> f32 {
+        match self {
+            TerrainClass::Open => 1.0,
+            TerrainClass::Forest => 0.85,
+            TerrainClass::Hills => 0.75,
+            TerrainClass::Mountain => 0.6,
+            TerrainClass::Marsh => 0.65,
+            TerrainClass::Urban => 0.7,
+        }
+    }
+
+    /// Relative combat-width cost of a division fighting in this terrain
+    /// (`NAI::PLAN_STEP_COST_LIMIT` treats hard terrain as more expensive).
+    pub fn width_cost(self) -> f32 {
+        match self {
+            TerrainClass::Open => 1.0,
+            TerrainClass::Forest => 1.1,
+            TerrainClass::Hills => 1.2,
+            TerrainClass::Mountain => 1.4,
+            TerrainClass::Marsh => 1.3,
+            TerrainClass::Urban => 1.25,
+        }
+    }
+}
+
+/// Optional theater context that cannot be derived from [`AiTheaterSnapshot`]
+/// alone (ports, terrain, supply, width capacity). The base
+/// [`compute_war_ai_orders`] uses [`WarAiContext::default`], which leaves the
+/// classic behavior unchanged; callers with richer state use
+/// [`compute_war_ai_orders_with_context`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WarAiContext {
+    /// Key port provinces (coastal supply hubs) that deserve a garrison.
+    pub ports: BTreeSet<u32>,
+    /// Terrain class per province (absent = [`TerrainClass::Open`]).
+    pub terrain: BTreeMap<u32, TerrainClass>,
+    /// Supply level per province in `0.0..=1.0` (absent = fully supplied).
+    pub supply: BTreeMap<u32, f32>,
+    /// Combat width capacity per province (absent = unlimited).
+    pub combat_width_capacity: BTreeMap<u32, f32>,
 }
 
 /// Compute the deterministic shortest path (excluding `from`, ending at `to`)
@@ -404,11 +483,40 @@ pub fn compute_war_ai_orders(
     snap: &AiTheaterSnapshot,
     cfg: &WarAiConfig,
 ) -> Vec<WarAiOrder> {
+    compute_war_ai_orders_with_context(snap, cfg, &WarAiContext::default())
+}
+
+/// Context-aware variant of [`compute_war_ai_orders`]: adds port/VP garrisons,
+/// terrain- and width-aware attacks, supply avoidance, and reserve keeping on
+/// top of the six base passes. Deterministic and order-invariant exactly like
+/// the base function.
+pub fn compute_war_ai_orders_with_context(
+    snap: &AiTheaterSnapshot,
+    cfg: &WarAiConfig,
+    ctx: &WarAiContext,
+) -> Vec<WarAiOrder> {
     if snap.enemies.is_empty() {
         return Vec::new();
     }
 
     let idx = TheaterIndex::build(snap);
+    let supply_at = |pid: u32| -> f32 {
+        ctx.supply
+            .get(&pid)
+            .copied()
+            .filter(|s| s.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0)
+    };
+    let terrain_at = |pid: u32| -> TerrainClass {
+        ctx.terrain.get(&pid).copied().unwrap_or_default()
+    };
+    let width_cap_at = |pid: u32| -> Option<f32> {
+        ctx.combat_width_capacity
+            .get(&pid)
+            .copied()
+            .filter(|c| c.is_finite() && *c > 0.0)
+    };
     let mut orders: Vec<WarAiOrder> = Vec::new();
     let mut assigned: BTreeSet<u32> = BTreeSet::new();
     let mut retreating_from: BTreeMap<u32, usize> = BTreeMap::new();
@@ -473,7 +581,10 @@ pub fn compute_war_ai_orders(
         if !d.is_idle() || !front_friendly.contains_key(&d.province) {
             continue;
         }
-        if d.sanitized_org() >= cfg.low_org_retreat {
+        let low_org = d.sanitized_org() < cfg.low_org_retreat;
+        let here_supply = supply_at(d.province);
+        let low_supply = here_supply < cfg.low_supply_retreat;
+        if !low_org && !low_supply {
             continue;
         }
         let best_safe = idx
@@ -481,11 +592,14 @@ pub fn compute_war_ai_orders(
             .iter()
             .copied()
             .filter(|n| idx.friendly_land.contains(n) && !front_friendly.contains_key(n))
+            // Supply-driven pulls only move uphill in supply.
+            .filter(|&n| !low_supply || low_org || supply_at(n) > here_supply)
             .min_by_key(|&n| {
                 let not_own = if idx.own_land.contains(&n) { 0u8 } else { 1u8 };
                 let load = stationary_friendly_count(n, &retreating_from)
                     + retreat_dest_load.get(&n).copied().unwrap_or(0);
-                (not_own, load, n)
+                let supply_rank = -((supply_at(n) * 1000.0) as i32);
+                (not_own, load, supply_rank, n)
             });
         if let Some(safe_province) = best_safe {
             orders.push(WarAiOrder::RetreatUnit {
@@ -582,6 +696,71 @@ pub fn compute_war_ai_orders(
     }
 
     // ------------------------------------------------------------------
+    // Step 3b — VP & Port Garrisons
+    // ------------------------------------------------------------------
+    // `NAI::AREA_DEFENSE_*` weights home/capital VP and coast defence above
+    // other provinces, so threatened high-VP tiles and ports get a garrison
+    // before any rear division is sent to the front.
+    let mut key_garrison_targets: BTreeSet<u32> = BTreeSet::new();
+    for &pid in &ctx.ports {
+        if idx.own_land.contains(&pid) {
+            key_garrison_targets.insert(pid);
+        }
+    }
+    for &pid in &idx.own_land {
+        if idx.provinces[&pid].vp > 0 {
+            key_garrison_targets.insert(pid);
+        }
+    }
+    if let Some(cap) = key_home_tile {
+        key_garrison_targets.remove(&cap);
+    }
+
+    for target in key_garrison_targets {
+        let is_port = ctx.ports.contains(&target);
+        let min_need = if is_port {
+            cfg.garrison_port_min
+        } else {
+            cfg.garrison_vp_min
+        };
+        if min_need == 0 || !idx.enemy_within_hops(target, 2) {
+            continue;
+        }
+        let holding = stationary_friendly_count(target, &retreating_from);
+        let deficit = min_need.saturating_sub(holding);
+        if deficit == 0 {
+            continue;
+        }
+        let dist = idx.friendly_bfs_distances(target);
+        let mut candidates: Vec<(u32, &AiDivisionView)> = idx
+            .own_divs
+            .iter()
+            .copied()
+            .filter(|d| {
+                d.is_idle()
+                    && !assigned.contains(&d.id)
+                    && d.province != target
+                    && !front_friendly.contains_key(&d.province)
+                    && d.sanitized_org() >= cfg.low_org_retreat
+                    && supply_at(d.province) >= cfg.low_supply_retreat
+            })
+            .filter_map(|d| dist.get(&d.province).map(|&hop| (hop, d)))
+            .collect();
+        candidates.sort_by(|(da, a), (db, b)| {
+            da.cmp(db)
+                .then_with(|| b.effective_power().total_cmp(&a.effective_power()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for (_, d) in candidates.into_iter().take(deficit) {
+            orders.push(WarAiOrder::MoveUnit {
+                div_id: d.id,
+                target_province: target,
+            });
+            assigned.insert(d.id);
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Step 4 — Frontline Assignment (BFS from rear to border)
     // ------------------------------------------------------------------
     let mut front_assigned_count: BTreeMap<u32, usize> = BTreeMap::new();
@@ -619,9 +798,30 @@ pub fn compute_war_ai_orders(
                 .then_with(|| a.id.cmp(&b.id))
         });
 
+        // Reserve keeping (`NAI::RESERVE_TO_COMMITTED_BALANCE`): hold back a
+        // fraction of committed strength, but never at the cost of an
+        // ungarrisoned front. Farthest/lowest-priority rear divisions are the
+        // ones kept, which is exactly the tail of the sorted list.
+        let committed_estimate = idx
+            .own_divs
+            .iter()
+            .filter(|d| !d.is_idle() || front_friendly.contains_key(&d.province))
+            .count();
+        let reserve_keep = ((committed_estimate as f32 * cfg.reserve_ratio).ceil() as usize)
+            .min(rear_idle.len().saturating_sub(front_friendly.len()));
+        let assignable_rear = rear_idle.len().saturating_sub(reserve_keep);
+
+        let front_cap = |f: u32| -> usize {
+            width_cap_at(f)
+                .map(|cap| {
+                    ((cap / cfg.width_per_division.max(1.0)).floor() as usize).max(1)
+                })
+                .unwrap_or(usize::MAX)
+        };
+
         // Cache exact friendly-land BFS distances per unique rear source province.
         let mut rear_dist_cache: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
-        for (_, d) in rear_idle {
+        for (_, d) in rear_idle.into_iter().take(assignable_rear) {
             let Some(&cid) = friendly_comp.get(&d.province) else {
                 continue;
             };
@@ -639,6 +839,9 @@ pub fn compute_war_ai_orders(
                 };
                 let threat = front_friendly[&f];
                 let count = front_assigned_count.get(&f).copied().unwrap_or(0);
+                if count >= front_cap(f) {
+                    continue;
+                }
                 let base_need = (threat + 10.0) / (count as f32 + 1.0);
                 let score = base_need / (1.0 + 0.15 * hop_dist as f32);
 
@@ -694,6 +897,14 @@ pub fn compute_war_ai_orders(
     };
 
     for (target, _val, enemy_pwr) in sorted_targets {
+        // Terrain hardness raises the power needed to win; width capacity and
+        // the configured cap limit how many divisions can pile onto one tile.
+        let terrain_eff = terrain_at(target).attack_effectiveness().max(0.1);
+        let width_limit = width_cap_at(target)
+            .map(|cap| ((cap / cfg.width_per_division.max(1.0)).floor() as usize).max(1))
+            .unwrap_or(usize::MAX);
+        let target_commit_cap = cfg.max_attackers_per_target.min(width_limit).max(1);
+
         // Gather adjacent friendly front tiles with available ready attackers.
         let mut candidates: Vec<(u32, Vec<&AiDivisionView>, f32, bool)> = Vec::new();
         for &p in idx.neighbors(target) {
@@ -764,7 +975,12 @@ pub fn compute_war_ai_orders(
                     .then_with(|| a.0.cmp(&b.0))
             });
             let (p, ready, _, hold_surplus) = &candidates[0];
-            let commit_n = if *hold_surplus { 1 } else { ready.len() };
+            let commit_n = if *hold_surplus {
+                1
+            } else {
+                ready.len()
+            }
+            .min(target_commit_cap);
             for d in ready.iter().take(commit_n) {
                 orders.push(WarAiOrder::MoveUnit {
                     div_id: d.id,
@@ -775,7 +991,7 @@ pub fn compute_war_ai_orders(
             }
             claimed_targets.insert(target);
         } else {
-            let required_pwr = enemy_pwr * attack_ratio;
+            let required_pwr = enemy_pwr * attack_ratio / terrain_eff;
             // Prefer a single friendly tile that can win on its own before coordinating.
             let single_best = candidates
                 .iter()
@@ -787,7 +1003,11 @@ pub fn compute_war_ai_orders(
             if let Some(best_idx) = single_best {
                 let (p, ready, _, has_other) = &candidates[best_idx];
                 let mut committed_pwr = 0.0f32;
+                let mut committed_count = 0usize;
                 for d in ready {
+                    if committed_count >= target_commit_cap {
+                        break;
+                    }
                     orders.push(WarAiOrder::MoveUnit {
                         div_id: d.id,
                         target_province: target,
@@ -795,6 +1015,7 @@ pub fn compute_war_ai_orders(
                     assigned.insert(d.id);
                     *attacked_from.entry(*p).or_insert(0) += 1;
                     committed_pwr += d.effective_power();
+                    committed_count += 1;
                     if *has_other && committed_pwr >= required_pwr {
                         break;
                     }
@@ -805,14 +1026,19 @@ pub fn compute_war_ai_orders(
                 let total_pwr: f32 = candidates.iter().map(|(_, _, pwr, _)| *pwr).sum();
                 if total_pwr >= required_pwr {
                     candidates.sort_by_key(|(p, _, _, _)| *p);
-                    for (p, ready, _, _) in &candidates {
+                    let mut committed_count = 0usize;
+                    'coordinated: for (p, ready, _, _) in &candidates {
                         for d in ready {
+                            if committed_count >= target_commit_cap {
+                                break 'coordinated;
+                            }
                             orders.push(WarAiOrder::MoveUnit {
                                 div_id: d.id,
                                 target_province: target,
                             });
                             assigned.insert(d.id);
                             *attacked_from.entry(*p).or_insert(0) += 1;
+                            committed_count += 1;
                         }
                     }
                     claimed_targets.insert(target);
@@ -843,6 +1069,12 @@ pub fn compute_war_ai_orders(
         equipment: "support_equipment".to_string(),
         desired_factories: sup_factories,
     });
+    if under_strength {
+        orders.push(WarAiOrder::PrioritizeEquipment {
+            equipment: "artillery_equipment".to_string(),
+            desired_factories: (own_count / 8).clamp(1, 4),
+        });
+    }
 
     orders
 }
@@ -1378,5 +1610,285 @@ mod tests {
             provinces[&6].controller, "ITA",
             "Italian War AI should advance across the border and capture Addis Ababa"
         );
+    }
+
+    fn ctx_with(ports: &[u32], terrain: &[(u32, TerrainClass)], supply: &[(u32, f32)], width: &[(u32, f32)]) -> WarAiContext {
+        WarAiContext {
+            ports: ports.iter().copied().collect(),
+            terrain: terrain.iter().copied().collect(),
+            supply: supply.iter().copied().collect(),
+            combat_width_capacity: width.iter().copied().collect(),
+        }
+    }
+
+    #[test]
+    fn terrain_and_width_gate_attacks() {
+        // 1 (GER front with 2x70 pwr) borders 2 (POL, 100 pwr).
+        let snap = snap_from(
+            "GER",
+            &["POL"],
+            &[],
+            vec![prov(1, "GER", 0, false, &[2]), prov(2, "POL", 10, false, &[1])],
+            vec![
+                div(1, "GER", 1, 0.9, 70.0),
+                div(2, "GER", 1, 0.9, 70.0),
+                div(10, "POL", 2, 0.9, 100.0),
+            ],
+        );
+        let cfg = WarAiConfig::default();
+        let attacks = |ctx: &WarAiContext| -> usize {
+            compute_war_ai_orders_with_context(&snap, &cfg, ctx)
+                .iter()
+                .filter(|o| matches!(o, WarAiOrder::MoveUnit { target_province: 2, .. }))
+                .count()
+        };
+
+        // Open terrain: 140 combined >= 100 * 1.25 = 125 -> coordinated assault.
+        assert_eq!(attacks(&WarAiContext::default()), 2);
+
+        // Mountain: need 100 * 1.25 / 0.6 = 208 -> hold.
+        let mountain = ctx_with(&[], &[(2, TerrainClass::Mountain)], &[], &[]);
+        assert_eq!(attacks(&mountain), 0);
+
+        // Width 20 / 20 per division -> only one division fits.
+        let narrow = ctx_with(&[], &[], &[], &[(2, 20.0)]);
+        assert_eq!(attacks(&narrow), 1);
+    }
+
+    #[test]
+    fn threatened_port_is_garrisoned_before_the_front() {
+        // 3 (GER rear) -- 5 (GER port) -- 2 (GER front) -- 4 (POL enemy).
+        // Enemy is within 2 hops of port 5, so a rear division must hold it.
+        let snap = snap_from(
+            "GER",
+            &["POL"],
+            &[],
+            vec![
+                prov(3, "GER", 0, false, &[5]),
+                prov(5, "GER", 0, false, &[3, 2]),
+                prov(2, "GER", 0, false, &[5, 4]),
+                prov(4, "POL", 5, false, &[2]),
+            ],
+            vec![div(20, "GER", 3, 0.9, 50.0), div(30, "POL", 4, 0.9, 30.0)],
+        );
+        let cfg = WarAiConfig {
+            garrison_capital_min: 0,
+            ..Default::default()
+        };
+        let port_ctx = ctx_with(&[5], &[], &[], &[]);
+        let orders = compute_war_ai_orders_with_context(&snap, &cfg, &port_ctx);
+        assert!(
+            orders.contains(&WarAiOrder::MoveUnit {
+                div_id: 20,
+                target_province: 5,
+            }),
+            "rear division should garrison threatened port 5; got {orders:?}"
+        );
+        // Without a port context the same division goes to the front instead.
+        let plain = compute_war_ai_orders_with_context(&snap, &cfg, &WarAiContext::default());
+        assert!(!plain.iter().any(|o| matches!(
+            o,
+            WarAiOrder::MoveUnit { target_province: 5, .. }
+        )));
+    }
+
+    #[test]
+    fn low_supply_front_division_falls_back_only_if_rear_is_better() {
+        // 1 (rear) -- 2 (front) -- 3 (enemy).
+        let snap = snap_from(
+            "GER",
+            &["POL"],
+            &[],
+            vec![
+                prov(1, "GER", 0, false, &[2]),
+                prov(2, "GER", 0, false, &[1, 3]),
+                prov(3, "POL", 0, false, &[2]),
+            ],
+            vec![div(7, "GER", 2, 0.9, 50.0), div(9, "POL", 3, 0.9, 20.0)],
+        );
+        let cfg = WarAiConfig::default();
+        let low_supply = ctx_with(&[], &[], &[(1, 0.9), (2, 0.1)], &[]);
+        assert!(compute_war_ai_orders_with_context(&snap, &cfg, &low_supply).contains(
+            &WarAiOrder::RetreatUnit {
+                div_id: 7,
+                safe_province: 1,
+            }
+        ));
+        // If the rear is just as starved, stay put rather than oscillate.
+        let all_low = ctx_with(&[], &[], &[(1, 0.05), (2, 0.1)], &[]);
+        assert!(!compute_war_ai_orders_with_context(&snap, &cfg, &all_low)
+            .iter()
+            .any(|o| matches!(o, WarAiOrder::RetreatUnit { .. })));
+        // With no supply data at all, nothing changes.
+        assert!(!compute_war_ai_orders_with_context(&snap, &cfg, &WarAiContext::default())
+            .iter()
+            .any(|o| matches!(o, WarAiOrder::RetreatUnit { .. })));
+    }
+
+    #[test]
+    fn reserve_ratio_keeps_a_tail_of_rear_divisions_uncommitted() {
+        // 2 is the only front; five idle divisions hold it, ten idle reserves sit at 1.
+        let mut provs = vec![prov(1, "GER", 0, false, &[2]), prov(2, "GER", 0, false, &[1, 3]), prov(3, "POL", 0, false, &[2])];
+        let mut divs = vec![div(99, "POL", 3, 0.9, 1000.0)];
+        for id in 1..=5 {
+            divs.push(div(id, "GER", 2, 0.9, 10.0));
+        }
+        for id in 100..110 {
+            divs.push(div(id, "GER", 1, 0.9, 10.0));
+        }
+        let snap = snap_from("GER", &["POL"], &[], std::mem::take(&mut provs), divs);
+        let cfg = WarAiConfig::default();
+        let moves = compute_war_ai_orders_with_context(&snap, &cfg, &WarAiContext::default())
+            .into_iter()
+            .filter(|o| matches!(o, WarAiOrder::MoveUnit { target_province: 2, .. }))
+            .count();
+        // committed estimate 5 -> reserve = ceil(1.5) = 2 -> 8 of 10 rear divisions move.
+        assert_eq!(moves, 8);
+    }
+
+    #[test]
+    fn context_aware_orders_are_deterministic() {
+        let snap = snap_from(
+            "GER",
+            &["POL"],
+            &[],
+            vec![
+                prov(1, "GER", 3, false, &[2, 4]),
+                prov(2, "GER", 0, false, &[1, 3]),
+                prov(3, "POL", 5, false, &[2]),
+                prov(4, "GER", 0, false, &[1]),
+            ],
+            vec![
+                div(1, "GER", 1, 0.9, 60.0),
+                div(2, "GER", 4, 0.9, 40.0),
+                div(10, "POL", 3, 0.9, 50.0),
+            ],
+        );
+        let cfg = WarAiConfig::default();
+        let ctx_a = ctx_with(
+            &[4],
+            &[(3, TerrainClass::Forest)],
+            &[(1, 0.8), (2, 0.6)],
+            &[(3, 60.0)],
+        );
+        let mut ctx_b = ctx_a.clone();
+        // Re-insert in reverse; BTreeMap/BTreeSet canonicalize anyway.
+        ctx_b.ports = ctx_a.ports.iter().rev().copied().collect();
+        ctx_b.terrain = ctx_a.terrain.iter().rev().map(|(k, v)| (*k, *v)).collect();
+        ctx_b.supply = ctx_a.supply.iter().rev().map(|(k, v)| (*k, *v)).collect();
+        ctx_b.combat_width_capacity =
+            ctx_a.combat_width_capacity.iter().rev().map(|(k, v)| (*k, *v)).collect();
+
+        let first = compute_war_ai_orders_with_context(&snap, &cfg, &ctx_a);
+        for _ in 0..8 {
+            assert_eq!(compute_war_ai_orders_with_context(&snap, &cfg, &ctx_a), first);
+            assert_eq!(compute_war_ai_orders_with_context(&snap, &cfg, &ctx_b), first);
+        }
+    }
+
+    #[test]
+    fn multi_turn_germany_poland_advances_without_deadlock() {
+        // 1 Berlin (GER cap) -- 2 Pomerania -- 4 Danzig -- 6 Warsaw (POL cap)
+        //                   \-- 3 Silesia  -- 5 Krakow --/
+        let mut provinces: HashMap<u32, AiProvinceView> = vec![
+            prov(1, "GER", 10, true, &[2, 3]),
+            prov(2, "GER", 3, false, &[1, 4]),
+            prov(3, "GER", 3, false, &[1, 5]),
+            prov(4, "POL", 5, false, &[2, 5, 6]),
+            prov(5, "POL", 5, false, &[3, 4, 6]),
+            prov(6, "POL", 20, true, &[4, 5]),
+        ]
+        .into_iter()
+        .map(|p| (p.id, p))
+        .collect();
+
+        let mut divisions = vec![
+            div(1, "GER", 1, 0.95, 60.0),
+            div(2, "GER", 1, 0.95, 60.0),
+            div(3, "GER", 1, 0.95, 60.0),
+            div(4, "GER", 2, 0.95, 60.0),
+            div(5, "GER", 2, 0.95, 60.0),
+            div(6, "GER", 3, 0.95, 60.0),
+            div(7, "GER", 3, 0.95, 60.0),
+            div(101, "POL", 4, 0.9, 30.0),
+            div(102, "POL", 5, 0.9, 30.0),
+            div(103, "POL", 6, 0.9, 40.0),
+        ];
+
+        let cfg = WarAiConfig::default();
+        let mut stagnant_turns = 0;
+        let mut captured = false;
+
+        for _turn in 0..40 {
+            if provinces[&6].controller == "GER" {
+                captured = true;
+                break;
+            }
+            let snap = AiTheaterSnapshot {
+                tag: "GER".to_string(),
+                enemies: HashSet::from(["POL".to_string()]),
+                allies: HashSet::new(),
+                divisions: divisions.clone(),
+                provinces: provinces.clone(),
+            };
+            let orders = compute_war_ai_orders(&snap, &cfg);
+            let mut action = false;
+            let mut attacks: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+
+            for order in &orders {
+                match *order {
+                    WarAiOrder::MoveUnit { div_id, target_province } => {
+                        action = true;
+                        let cur = divisions.iter().find(|d| d.id == div_id).unwrap().province;
+                        if provinces[&target_province].controller == "GER" {
+                            if let Some(path) = shortest_friendly_path(&snap, cur, target_province) {
+                                if let Some(&hop) = path.first() {
+                                    divisions.iter_mut().find(|d| d.id == div_id).unwrap().province = hop;
+                                }
+                            }
+                        } else {
+                            attacks.entry(target_province).or_default().push(div_id);
+                        }
+                    }
+                    WarAiOrder::RetreatUnit { div_id, safe_province } => {
+                        action = true;
+                        divisions.iter_mut().find(|d| d.id == div_id).unwrap().province = safe_province;
+                    }
+                    WarAiOrder::PrioritizeEquipment { .. } => {}
+                }
+            }
+
+            for (target, atk_ids) in attacks {
+                let atk: f32 = atk_ids.iter().filter_map(|id| divisions.iter().find(|d| d.id == *id)).map(|d| d.effective_power()).sum();
+                let def: f32 = divisions.iter().filter(|d| d.owner == "POL" && d.province == target).map(|d| d.effective_power()).sum();
+                if def == 0.0 || atk >= def * cfg.attack_strength_ratio {
+                    for d in divisions.iter_mut().filter(|d| d.owner == "POL" && d.province == target) {
+                        d.org_ratio = (d.org_ratio - 0.4).max(0.0);
+                    }
+                    let broken = divisions.iter().filter(|d| d.owner == "POL" && d.province == target).all(|d| d.org_ratio < cfg.low_org_retreat);
+                    if broken {
+                        let retreat = provinces[&target].neighbors.iter().copied().find(|n| provinces[n].controller == "POL");
+                        for d in divisions.iter_mut().filter(|d| d.owner == "POL" && d.province == target) {
+                            if let Some(rt) = retreat { d.province = rt; } else { d.strength_ratio = 0.0; d.retreating = true; }
+                        }
+                        provinces.get_mut(&target).unwrap().controller = "GER".to_string();
+                        for id in atk_ids {
+                            divisions.iter_mut().find(|d| d.id == id).unwrap().province = target;
+                        }
+                    }
+                }
+            }
+
+            for d in &mut divisions {
+                if !d.retreating {
+                    d.org_ratio = (d.org_ratio + 0.1).min(1.0);
+                }
+            }
+
+            if action { stagnant_turns = 0; } else { stagnant_turns += 1; }
+            assert!(stagnant_turns < 3, "War AI deadlocked: no orders for 3 turns");
+        }
+
+        assert!(captured, "Germany should capture Warsaw within 40 turns");
     }
 }

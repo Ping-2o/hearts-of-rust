@@ -35,6 +35,25 @@
 //! * `NDiplomacy::PEACE_SCORE_SCALE_FACTOR = 1.35` (`0x102ea603d`) and
 //!   `NCountry::VICTORY_POINTS_IMPORTANCE_FACTOR = 5.0` — peace conference
 //!   state bid prioritization.
+//!
+//! # Pass Map (`CStrategicAI::UpdateStrategy = sub_100c815d0`, BN `view_3`)
+//! * `sub_100c87610` — `tech_strategies` (research desire) → [`pass_research`]
+//! * `sub_100c88460` — `scripted_strategies`
+//! * `sub_100c88ed0` — `update_leader_strats`
+//! * `sub_100c89080` — `alternate_build_strats` (construction) → [`pass_construction`]
+//! * `sub_100c8a320`, `sub_100c8ac10`, `sub_100c8af00`, `sub_100c8b710`,
+//!   `sub_100c825f0` — remaining desire-recompute passes (equipment, roles,
+//!   templates, force concentration, operative AI data)
+//! * `sub_100c82c40`, `sub_100c82ea0`, `sub_100c83690`, `sub_100c83820`,
+//!   `sub_100c84270`, `sub_100c844b0`, `sub_100c84b60`, `sub_100c85130`,
+//!   `sub_100c855d0`, `sub_100c857b0`, `sub_100c85a80` — post passes
+//!   (industry/IC bookkeeping, army/navy/air desire application)
+//! * `sub_100c81920` — `UpdateFocusWeights` (focus `ai_will_do` weights)
+//!
+//! The Rust passes below mirror the observable decisions of that pipeline:
+//! laws, construction, trade/production, research, diplomacy, factions,
+//! fronts/battleplans, reserves/cohesion, air/naval, invasions, deployment,
+//! lend-lease and peace bids.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,6 +97,81 @@ const PEACE_ADJACENT_BONUS: f32 = 40.0;
 /// Multiplier for adjacent states in peace-conference scoring.
 const PEACE_ADJACENT_MULT: f32 = 1.5;
 
+// ---------------------------------------------------------------------------
+// `NAI` define anchors loaded from the shipped `common/defines/00_defines.lua`
+// (the `NAI = { … }` block, lines 2348-4441 of the retail file). Values are
+// reproduced here so the pure evaluator has no file dependency.
+// ---------------------------------------------------------------------------
+
+/// `NAI::MANPOWER_RATIO_REQUIRED_TO_PRIO_MOBILIZATION_LAW` (`00_defines.lua:2358`).
+const MANPOWER_RATIO_REQUIRED_TO_PRIO_MOBILIZATION_LAW: f32 = 0.4;
+/// `NAI::CALL_ALLY_BASE_DESIRE` (`00_defines.lua:205`).
+const CALL_ALLY_BASE_DESIRE: f32 = 20.0;
+/// `NAI::CALL_ALLY_RELATIVE_ARMY_STRENGTH_THRESHOLD` (`00_defines.lua:208`).
+const CALL_ALLY_RELATIVE_ARMY_STRENGTH_THRESHOLD: f32 = 1.5;
+/// `NAI::CALL_ALLY_RELATIVE_ARMY_STRENGTH_MAX` (`00_defines.lua:210`).
+const CALL_ALLY_RELATIVE_ARMY_STRENGTH_MAX: f32 = 100.0;
+/// `NAI::DIPLOMACY_CREATE_FACTION_FACTOR` (`00_defines.lua:21`).
+const DIPLOMACY_CREATE_FACTION_FACTOR: f32 = 0.75;
+/// `NAI::DIPLOMACY_FACTION_WRONG_IDEOLOGY_PENALTY` (`00_defines.lua:22`).
+const DIPLOMACY_FACTION_WRONG_IDEOLOGY_PENALTY: f32 = 60.0;
+/// `NAI::DIPLOMACY_FACTION_NEUTRALITY_PENALTY` (`00_defines.lua:23`).
+const DIPLOMACY_FACTION_NEUTRALITY_PENALTY: f32 = 50.0;
+/// `NAI::DIPLOMACY_FACTION_GLOBAL_TENSION_FACTOR` (`00_defines.lua:24`).
+const DIPLOMACY_FACTION_GLOBAL_TENSION_FACTOR: f32 = 0.2;
+/// `NAI::DIPLOMATIC_ACTION_PROPOSE_SCORE` (`00_defines.lua:12`).
+const DIPLOMATIC_ACTION_PROPOSE_SCORE: f32 = 50.0;
+/// `NAI::TENSION_MIN_FOR_GUARANTEE_VS_MINOR` (`00_defines.lua:404`).
+const TENSION_MIN_FOR_GUARANTEE_VS_MINOR: f32 = 10.0;
+/// `NAI::LENDLEASE_FRACTION_OF_STOCKPILE` (`00_defines.lua:229`).
+const LENDLEASE_FRACTION_OF_STOCKPILE: f32 = 0.25;
+/// `NAI::MINIMUM_MONTHLY_LEND_LEASE_EQUIPMENT` (`00_defines.lua:231`).
+const MINIMUM_MONTHLY_LEND_LEASE_EQUIPMENT: f32 = 10.0;
+/// `NAI::RESEARCH_LAND_DOCTRINE_NEED_GAIN_FACTOR` (`00_defines.lua:54`).
+const RESEARCH_LAND_DOCTRINE_NEED_GAIN_FACTOR: f32 = 0.15;
+/// `NAI::RESEARCH_NAVAL_DOCTRINE_NEED_GAIN_FACTOR` (`00_defines.lua:55`).
+const RESEARCH_NAVAL_DOCTRINE_NEED_GAIN_FACTOR: f32 = 0.05;
+/// `NAI::RESEARCH_AIR_DOCTRINE_NEED_GAIN_FACTOR` (`00_defines.lua:56`).
+const RESEARCH_AIR_DOCTRINE_NEED_GAIN_FACTOR: f32 = 0.07;
+/// `NAI::RESEARCH_YEARS_BEHIND_FACTOR` (`00_defines.lua:60`).
+const RESEARCH_YEARS_BEHIND_FACTOR: f32 = 0.2;
+/// `NAI::RESEARCH_LENGTH_FACTOR` (`00_defines.lua:62`).
+const RESEARCH_LENGTH_FACTOR: f32 = 3.0;
+/// `NAI::DEPLOY_MIN_TRAINING_PEACE_FACTOR` (`00_defines.lua:85`).
+const DEPLOY_MIN_TRAINING_PEACE_FACTOR: f32 = 0.98;
+/// `NAI::DEPLOY_MIN_EQUIPMENT_PEACE_FACTOR` (`00_defines.lua:86`).
+const DEPLOY_MIN_EQUIPMENT_PEACE_FACTOR: f32 = 0.98;
+/// `NAI::DEPLOY_MIN_TRAINING_WAR_FACTOR` (`00_defines.lua:87`).
+const DEPLOY_MIN_TRAINING_WAR_FACTOR: f32 = 0.95;
+/// `NAI::DEPLOY_MIN_EQUIPMENT_WAR_FACTOR` (`00_defines.lua:88`).
+const DEPLOY_MIN_EQUIPMENT_WAR_FACTOR: f32 = 0.95;
+/// `NAI::DEPLOY_MIN_TRAINING_SURRENDER_FACTOR` (`00_defines.lua:83`).
+const DEPLOY_MIN_TRAINING_SURRENDER_FACTOR: f32 = 0.5;
+/// `NAI::DEPLOY_MIN_EQUIPMENT_SURRENDER_FACTOR` (`00_defines.lua:84`).
+const DEPLOY_MIN_EQUIPMENT_SURRENDER_FACTOR: f32 = 0.9;
+/// `NAI::RESERVE_TO_COMMITTED_BALANCE` (`00_defines.lua:297`).
+const RESERVE_TO_COMMITTED_BALANCE: f32 = 0.3;
+/// `NAI::MIN_AI_UNITS_PER_TILE_FOR_STANDARD_COHESION` (`00_defines.lua:218`).
+const MIN_AI_UNITS_PER_TILE_FOR_STANDARD_COHESION: f32 = 1.5;
+/// `NAI::MIN_FRONT_SIZE_TO_CONSIDER_STANDARD_COHESION` (`00_defines.lua:219`).
+const MIN_FRONT_SIZE_TO_CONSIDER_STANDARD_COHESION: u32 = 12;
+/// `NAI::EASY_TARGET_FRONT_IMPORTANCE` (`00_defines.lua:300`).
+const EASY_TARGET_FRONT_IMPORTANCE: f32 = 7.5;
+/// `NAI::PLAN_VALUE_TO_EXECUTE` (`00_defines.lua:198`).
+const PLAN_VALUE_TO_EXECUTE: f32 = -0.5;
+/// `NAI::PLAN_ATTACK_MIN_ORG_FACTOR_LOW` (`00_defines.lua:268`).
+const PLAN_ATTACK_MIN_ORG_FACTOR_LOW: f32 = 0.85;
+/// `NAI::PLAN_ATTACK_MIN_STRENGTH_FACTOR_LOW` (`00_defines.lua:269`).
+const PLAN_ATTACK_MIN_STRENGTH_FACTOR_LOW: f32 = 0.6;
+/// `NAI::PLAN_AVG_PREPARATION_TO_EXECUTE` (`00_defines.lua:341`).
+const PLAN_AVG_PREPARATION_TO_EXECUTE: f32 = 0.5;
+/// `NAI::RELATIVE_STRENGTH_TO_INVADE` (`00_defines.lua:291`).
+const RELATIVE_STRENGTH_TO_INVADE: f32 = 0.08;
+/// `NAI::RELATIVE_STRENGTH_TO_INVADE_DEFENSIVE` (`00_defines.lua:292`).
+const RELATIVE_STRENGTH_TO_INVADE_DEFENSIVE: f32 = 0.4;
+/// `NAI::AI_TASKFORCE_REQUIRED_RESERVE_RATIO` (`00_defines.lua:4`).
+const AI_TASKFORCE_REQUIRED_RESERVE_RATIO: f32 = 0.2;
+
 /// Snapshot of a bordering nation's threat and diplomatic posture.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NeighborThreat {
@@ -113,6 +207,12 @@ pub struct StrategicAiInput {
     pub at_war: bool,
     pub pp: f32,
     pub manpower: i64,
+    /// Manpower reserves as a fraction of the country's total manpower (`None` = unknown).
+    pub manpower_ratio: Option<f32>,
+    /// Average organization ratio of the field army in `0.0..=1.0`.
+    pub average_army_org: f32,
+    /// Average strength/equipment ratio of the field army in `0.0..=1.0`.
+    pub average_army_strength: f32,
     pub civ_factories: u32,
     pub mil_factories: u32,
     pub available_civ: u32,
@@ -134,6 +234,50 @@ pub struct StrategicAiInput {
     pub contested_sea_regions: Vec<u32>,
     pub armies_without_front: Vec<u32>,
     pub armies_with_ready_plan: Vec<u32>,
+    /// Free research slots this country can start new research in.
+    pub research_slots: u32,
+    /// Tech ids already being researched (canonicalized by the pass).
+    pub active_research: Vec<String>,
+    /// Tech ids already completed (canonicalized by the pass).
+    pub researched_techs: Vec<String>,
+    /// Total land divisions fielded by this country.
+    pub army_divisions: u32,
+    /// Divisions currently committed to a front or combat.
+    pub committed_divisions: u32,
+    /// Divisions held in reserve behind the lines.
+    pub reserve_divisions: u32,
+    /// Number of front provinces the army is covering (front length in tiles).
+    pub front_length: u32,
+    /// Aggregate battleplan value (positive = favorable, negative = unfavorable).
+    pub plan_value: f32,
+    /// Average battleplan preparation in `0.0..=1.0`.
+    pub average_plan_preparation: f32,
+    /// Divisions waiting in the training/deployment queue.
+    pub divisions_in_training: u32,
+    /// Training progress ratio in `0.0..=1.0` of the queued divisions.
+    pub training_ratio: f32,
+    /// Equipment fill ratio in `0.0..=1.0` of the queued divisions.
+    pub equipment_ratio: f32,
+    /// Surrender progress in `0.0..=1.0`.
+    pub surrender_progress: f32,
+    /// Whether the country already belongs to a faction.
+    pub in_faction: bool,
+    /// Whether the country leads its faction.
+    pub faction_leader: bool,
+    /// Tags of the faction's current members.
+    pub faction_members: Vec<String>,
+    /// Surplus equipment available for lend-lease as `(equipment, amount)`.
+    pub lend_lease_surplus: Vec<(String, f32)>,
+    /// Tags that would accept lend-lease.
+    pub lend_lease_recipients: Vec<String>,
+    /// Relative naval strength (`ours / enemy`, `> 1.0` favors us).
+    pub naval_relative_strength: f32,
+    /// Contested sea regions eligible for a naval invasion.
+    pub naval_invasion_regions: Vec<u32>,
+    /// Peace-conference score still available to spend.
+    pub peace_remaining_score: f32,
+    /// Peace-conference candidates as `(state_id, vp, is_core, is_adjacent)`.
+    pub peace_candidate_states: Vec<(u32, u32, bool, bool)>,
 }
 
 impl Default for StrategicAiInput {
@@ -146,6 +290,9 @@ impl Default for StrategicAiInput {
             at_war: false,
             pp: 0.0,
             manpower: 500_000,
+            manpower_ratio: None,
+            average_army_org: 1.0,
+            average_army_strength: 1.0,
             civ_factories: 10,
             mil_factories: 5,
             available_civ: 5,
@@ -170,6 +317,28 @@ impl Default for StrategicAiInput {
             contested_sea_regions: Vec::new(),
             armies_without_front: Vec::new(),
             armies_with_ready_plan: Vec::new(),
+            research_slots: 0,
+            active_research: Vec::new(),
+            researched_techs: Vec::new(),
+            army_divisions: 0,
+            committed_divisions: 0,
+            reserve_divisions: 0,
+            front_length: 0,
+            plan_value: 0.0,
+            average_plan_preparation: 1.0,
+            divisions_in_training: 0,
+            training_ratio: 1.0,
+            equipment_ratio: 1.0,
+            surrender_progress: 0.0,
+            in_faction: false,
+            faction_leader: false,
+            faction_members: Vec::new(),
+            lend_lease_surplus: Vec::new(),
+            lend_lease_recipients: Vec::new(),
+            naval_relative_strength: 1.0,
+            naval_invasion_regions: Vec::new(),
+            peace_remaining_score: 0.0,
+            peace_candidate_states: Vec::new(),
         }
     }
 }
@@ -190,9 +359,20 @@ pub enum StrategicAiDecision {
     // Fronts & Battleplans
     AssignArmyToFront { army_id: u32, target_tag: String },
     ExecuteBattleplan { army_id: u32, execute: bool },
+    /// Recompute the reserve slice the army should keep behind the line.
+    RebalanceReserves { reserve_divisions: u32 },
+    // Research & Deployment
+    ResearchTech(String),
+    DeployUnits { count: u32 },
     // Air & Naval
     AssignAirWing { wing_id: u32, region_id: u32, mission: &'static str },
     AssignTaskForce { tf_id: u32, region_id: u32, mission: &'static str },
+    LaunchNavalInvasion { region_id: u32 },
+    // Factions & Diplomacy
+    CreateFaction,
+    InviteToFaction(String),
+    Guarantee(String),
+    SendLendLease { target: String, equipment: String, amount: u32 },
     // Peace Conference
     BidState { state_id: u32 },
 }
@@ -221,14 +401,35 @@ pub fn evaluate_strategic_ai(input: &StrategicAiInput) -> Vec<StrategicAiDecisio
     // Pass 3 — Trade & Military Production
     pass_trade_and_production(input, &mut decisions);
 
-    // Pass 4 — Diplomatic Aggression & Alliances
+    // Pass 4 — Research Strategy (`tech_strategies`, sub_100c87610)
+    pass_research(input, &mut decisions);
+
+    // Pass 5 — Diplomatic Aggression & Alliances
     pass_diplomacy(input, tension, &mut decisions);
 
-    // Pass 5 — Frontline & Battleplan Execution
+    // Pass 6 — Factions & Guarantees
+    pass_faction_and_guarantees(input, tension, &mut decisions);
+
+    // Pass 7 — Frontline & Battleplan Execution
     pass_fronts_and_battleplans(input, &mut decisions);
 
-    // Pass 6 — Air & Naval Allocation
+    // Pass 8 — Reserve Balance & Front Cohesion
+    pass_reserves_and_cohesion(input, &mut decisions);
+
+    // Pass 9 — Air & Naval Allocation
     pass_air_and_naval(input, &mut decisions);
+
+    // Pass 10 — Naval Invasion Planning
+    pass_naval_invasion(input, &mut decisions);
+
+    // Pass 11 — Deployment Readiness
+    pass_deployment(input, &mut decisions);
+
+    // Pass 12 — Lend-Lease
+    pass_lend_lease(input, &mut decisions);
+
+    // Pass 13 — Peace Conference
+    pass_peace_conference(input, &mut decisions);
 
     decisions
 }
@@ -263,7 +464,11 @@ fn pass_law_escalation(
     remaining_pp: &mut f32,
     decisions: &mut Vec<StrategicAiDecision>,
 ) {
-    if input.manpower < LOW_MANPOWER_THRESHOLD && *remaining_pp >= LAW_UPGRADE_PP_COST {
+    let low_manpower = input.manpower < LOW_MANPOWER_THRESHOLD
+        || input
+            .manpower_ratio
+            .is_some_and(|r| r.is_finite() && r < MANPOWER_RATIO_REQUIRED_TO_PRIO_MOBILIZATION_LAW);
+    if low_manpower && *remaining_pp >= LAW_UPGRADE_PP_COST {
         if let Some(next_law) = next_conscription_law(&input.active_conscription_law) {
             decisions.push(StrategicAiDecision::UpgradeConscriptionLaw(
                 next_law.to_string(),
@@ -460,14 +665,34 @@ fn ideological_antagonism(our_ideology: &str, target_ideology: &str) -> i32 {
     }
 }
 
-/// Pass 4 — Diplomatic Aggression & Ally Calling.
+/// Pass 5 — Diplomatic Aggression & Ally Calling.
 fn pass_diplomacy(
     input: &StrategicAiInput,
     tension: f32,
     decisions: &mut Vec<StrategicAiDecision>,
 ) {
     if input.at_war {
-        decisions.push(StrategicAiDecision::CallAllies);
+        // `NAI::CALL_ALLY_*`: call when outmatched or already losing ground.
+        let strongest_enemy = input
+            .neighbors
+            .iter()
+            .filter(|n| !n.is_ally && n.relative_strength.is_finite())
+            .map(|n| n.relative_strength)
+            .fold(0.0f32, f32::max);
+        let mut call_desire = CALL_ALLY_BASE_DESIRE;
+        if strongest_enemy < CALL_ALLY_RELATIVE_ARMY_STRENGTH_THRESHOLD {
+            let shortfall =
+                CALL_ALLY_RELATIVE_ARMY_STRENGTH_THRESHOLD - strongest_enemy.max(0.0);
+            call_desire = (call_desire
+                + (shortfall / CALL_ALLY_RELATIVE_ARMY_STRENGTH_THRESHOLD)
+                    * CALL_ALLY_RELATIVE_ARMY_STRENGTH_MAX)
+                .min(CALL_ALLY_RELATIVE_ARMY_STRENGTH_MAX);
+        }
+        if strongest_enemy >= 1.0 && call_desire < DIPLOMATIC_ACTION_PROPOSE_SCORE {
+            // Winning comfortably: keep allies in reserve.
+        } else {
+            decisions.push(StrategicAiDecision::CallAllies);
+        }
     }
 
     let total_factories = input.civ_factories.saturating_add(input.mil_factories);
@@ -524,7 +749,169 @@ fn pass_diplomacy(
     }
 }
 
-/// Pass 5 — Frontline Assignment & Battleplan Execution.
+/// Pass 4 — Research Strategy (`CStrategicAI::CreateTechStrategies`, `sub_100c87610`, timer
+/// string `"tech_strategies"`).
+///
+/// Scores open research categories by need: land doctrine scales with front length
+/// (`NAI::RESEARCH_LAND_DOCTRINE_NEED_GAIN_FACTOR`), naval doctrine with idle task
+/// forces (`…_NAVAL_…`), air doctrine with idle air wings (`…_AIR_…`), and war/industry
+/// needs add flat urgency. `NAI::RESEARCH_YEARS_BEHIND_FACTOR` keeps older, cheaper
+/// lines competitive. The top-scoring unknown techs fill the free slots exactly.
+fn pass_research(input: &StrategicAiInput, decisions: &mut Vec<StrategicAiDecision>) {
+    let active: BTreeSet<&str> = input.active_research.iter().map(String::as_str).collect();
+    let done: BTreeSet<&str> = input.researched_techs.iter().map(String::as_str).collect();
+    let free_slots = input
+        .research_slots
+        .saturating_sub(active.len().min(u32::MAX as usize) as u32);
+    if free_slots == 0 {
+        return;
+    }
+
+    let year_gap = (input.year - 1936).max(0) as f32;
+    let war_bonus = if input.at_war { 25.0 } else { 0.0 };
+    let front = input.front_length as f32;
+    let air = input.idle_air_wings.len() as f32;
+    let navy = input.idle_task_forces.len() as f32;
+
+    let mut candidates: Vec<(&'static str, f32)> = vec![
+        (
+            "land_doctrine",
+            30.0 + front * RESEARCH_LAND_DOCTRINE_NEED_GAIN_FACTOR + war_bonus,
+        ),
+        (
+            "infantry_weapons",
+            28.0 + war_bonus + front * 0.05,
+        ),
+        ("artillery", 22.0 + war_bonus * 0.5),
+        ("support_weapons", 18.0 + war_bonus * 0.3),
+        (
+            "industry",
+            24.0 + (input.mil_factories as f32) * 0.1,
+        ),
+        ("construction", 20.0 + (input.available_civ as f32) * 0.1),
+        (
+            "air_doctrine",
+            12.0 + air * RESEARCH_AIR_DOCTRINE_NEED_GAIN_FACTOR * 10.0,
+        ),
+        (
+            "naval_doctrine",
+            10.0 + navy * RESEARCH_NAVAL_DOCTRINE_NEED_GAIN_FACTOR * 10.0,
+        ),
+        (
+            "fighter_airframe",
+            12.0 + input.contested_air_regions.len() as f32 * 2.0,
+        ),
+        (
+            "synthetic_oil",
+            8.0 + input
+                .resource_deficits
+                .iter()
+                .find(|(r, _)| r == "oil")
+                .map(|(_, d)| sanitize_non_neg(*d))
+                .unwrap_or(0.0),
+        ),
+    ];
+
+    // `RESEARCH_YEARS_BEING_BEHIND_FACTOR`: older doctrine lines get a catch-up nudge.
+    for (tech, score) in &mut candidates {
+        if tech.contains("doctrine") {
+            *score += year_gap * RESEARCH_YEARS_BEHIND_FACTOR;
+        }
+        // Prefer short research times as a mild tie-breaker between equally needed lines.
+        *score += RESEARCH_LENGTH_FACTOR * 0.1;
+    }
+
+    candidates.retain(|(tech, _)| !active.contains(tech) && !done.contains(tech));
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    for (tech, _) in candidates.into_iter().take(free_slots as usize) {
+        decisions.push(StrategicAiDecision::ResearchTech(tech.to_string()));
+    }
+}
+
+/// Pass 6 — Faction Formation, Invitations & Guarantees.
+///
+/// Faction desire anchors: `NAI::DIPLOMACY_CREATE_FACTION_FACTOR`,
+/// `NAI::DIPLOMACY_FACTION_WRONG_IDEOLOGY_PENALTY`,
+/// `NAI::DIPLOMACY_FACTION_NEUTRALITY_PENALTY`,
+/// `NAI::DIPLOMACY_FACTION_GLOBAL_TENSION_FACTOR` and the proposal gate
+/// `NAI::DIPLOMATIC_ACTION_PROPOSE_SCORE`. Guarantees unlock at
+/// `NAI::TENSION_MIN_FOR_GUARANTEE_VS_MINOR`.
+fn pass_faction_and_guarantees(
+    input: &StrategicAiInput,
+    tension: f32,
+    decisions: &mut Vec<StrategicAiDecision>,
+) {
+    let members: BTreeSet<&str> = input.faction_members.iter().map(String::as_str).collect();
+
+    // 6a. Create or invite into a faction.
+    if !input.in_faction {
+        let mut best: Option<(f32, &str)> = None;
+        for n in &input.neighbors {
+            if n.tag.is_empty() || n.tag == input.tag || n.is_ally || n.at_war {
+                continue;
+            }
+            let mut score = 50.0_f32;
+            if n.ideology.eq_ignore_ascii_case(&input.ideology) {
+                score += 25.0;
+            } else {
+                score -= DIPLOMACY_FACTION_WRONG_IDEOLOGY_PENALTY;
+            }
+            if n.ideology.eq_ignore_ascii_case("neutrality") {
+                score -= DIPLOMACY_FACTION_NEUTRALITY_PENALTY;
+            }
+            score += tension * DIPLOMACY_FACTION_GLOBAL_TENSION_FACTOR;
+            score -= (1.0 - n.relative_strength.clamp(0.0, 3.0)) * 5.0;
+            let better = match best {
+                None => true,
+                Some((b, bt)) => score > b || (score == b && n.tag.as_str() < bt),
+            };
+            if better {
+                best = Some((score, n.tag.as_str()));
+            }
+        }
+        if let Some((score, tag)) = best {
+            if score >= DIPLOMATIC_ACTION_PROPOSE_SCORE {
+                if members.is_empty() {
+                    // Creating is less likely than joining by the create-faction factor.
+                    if score * DIPLOMACY_CREATE_FACTION_FACTOR >= DIPLOMATIC_ACTION_PROPOSE_SCORE {
+                        decisions.push(StrategicAiDecision::CreateFaction);
+                    }
+                } else {
+                    decisions.push(StrategicAiDecision::InviteToFaction(tag.to_string()));
+                }
+            }
+        }
+    }
+
+    // 6b. Guarantee the weakest same-ideology non-ally neighbor once tension permits.
+    if tension >= TENSION_MIN_FOR_GUARANTEE_VS_MINOR {
+        let mut weakest: Option<&NeighborThreat> = None;
+        for n in &input.neighbors {
+            if n.tag.is_empty()
+                || n.tag == input.tag
+                || n.is_ally
+                || n.at_war
+                || !n.ideology.eq_ignore_ascii_case(&input.ideology)
+            {
+                continue;
+            }
+            let better = weakest.is_none_or(|w| {
+                n.relative_strength < w.relative_strength
+                    || (n.relative_strength == w.relative_strength && n.tag < w.tag)
+            });
+            if better {
+                weakest = Some(n);
+            }
+        }
+        if let Some(w) = weakest {
+            decisions.push(StrategicAiDecision::Guarantee(w.tag.clone()));
+        }
+    }
+}
+
+
+/// Pass 7 — Frontline Assignment & Battleplan Execution.
 fn pass_fronts_and_battleplans(
     input: &StrategicAiInput,
     decisions: &mut Vec<StrategicAiDecision>,
@@ -557,7 +944,7 @@ fn pass_fronts_and_battleplans(
                     } else {
                         1.0
                     };
-                    let score = base_enemy_score + (10.0 / rel);
+                    let score = base_enemy_score + (EASY_TARGET_FRONT_IMPORTANCE / rel);
                     target_scores
                         .entry(n.tag.as_str())
                         .and_modify(|s| *s = s.max(score))
@@ -574,7 +961,7 @@ fn pass_fronts_and_battleplans(
                 } else {
                     1.0
                 };
-                let mut score = 10.0 / rel;
+                let mut score = EASY_TARGET_FRONT_IMPORTANCE / rel;
                 if n.has_wargoal {
                     score += 25.0;
                 }
@@ -628,7 +1015,11 @@ fn pass_fronts_and_battleplans(
                 >= BATTLEPLAN_EXECUTE_MIN_STRENGTH
         };
 
-        let execute = in_active_war && input.manpower > 0 && strength_favors_attack;
+        let plan_ready = input.plan_value > PLAN_VALUE_TO_EXECUTE
+            && input.average_plan_preparation >= PLAN_AVG_PREPARATION_TO_EXECUTE
+            && input.average_army_org >= PLAN_ATTACK_MIN_ORG_FACTOR_LOW
+            && input.average_army_strength >= PLAN_ATTACK_MIN_STRENGTH_FACTOR_LOW;
+        let execute = in_active_war && input.manpower > 0 && strength_favors_attack && plan_ready;
         let ready_armies: BTreeSet<u32> = input.armies_with_ready_plan.iter().copied().collect();
         for army_id in ready_armies {
             decisions.push(StrategicAiDecision::ExecuteBattleplan { army_id, execute });
@@ -639,32 +1030,36 @@ fn pass_fronts_and_battleplans(
 /// Map an air wing role string to its primary HOI4 air mission.
 fn air_mission_for_role(role: &str) -> &'static str {
     let lower = role.to_ascii_lowercase();
-    if lower.contains("cas")
-        || lower.contains("close_air")
-        || lower.contains("tac")
-    {
-        "CloseAirSupport"
+    if lower.contains("cas") || lower.contains("close_air") || lower.contains("tac") {
+        "cas"
     } else if lower.contains("nav") {
-        "NavalStrike"
+        "naval_strike"
     } else if lower.contains("strat") {
-        "StrategicBombing"
+        "strategic_bombing"
+    } else if lower.contains("heavy") || lower.contains("intercept") {
+        "interception"
     } else {
-        "AirSuperiority"
+        "air_superiority"
     }
 }
 
 /// Classify a naval task force's primary mission from its hull count.
+///
+/// Thresholds are raised by `NAI::AI_TASKFORCE_REQUIRED_RESERVE_RATIO` so a task
+/// force keeps enough hulls in reserve for reinforcement before it is committed
+/// to a strike mission.
 fn naval_mission_for_size(ship_count: u32) -> &'static str {
-    if ship_count >= LARGE_FLEET_STRIKE_THRESHOLD {
-        "StrikeForce"
-    } else if ship_count >= MEDIUM_FLEET_PATROL_THRESHOLD {
-        "Patrol"
+    let reserve_mult = 1.0 + AI_TASKFORCE_REQUIRED_RESERVE_RATIO;
+    if ship_count as f32 >= LARGE_FLEET_STRIKE_THRESHOLD as f32 * reserve_mult {
+        "strike_force"
+    } else if ship_count as f32 >= MEDIUM_FLEET_PATROL_THRESHOLD as f32 * reserve_mult {
+        "patrol"
     } else {
-        "ConvoyRaiding"
+        "convoy_raiding"
     }
 }
 
-/// Pass 6 — Air Wing & Naval Task Force Mission Allocation.
+/// Pass 9 — Air Wing & Naval Task Force Mission Allocation.
 fn pass_air_and_naval(input: &StrategicAiInput, decisions: &mut Vec<StrategicAiDecision>) {
     // 6a. Air wing allocation over contested air regions.
     if !input.idle_air_wings.is_empty() && !input.contested_air_regions.is_empty() {
@@ -727,6 +1122,161 @@ fn pass_air_and_naval(input: &StrategicAiInput, decisions: &mut Vec<StrategicAiD
                 mission,
             });
         }
+    }
+}
+
+/// Pass 8 — Reserve Balance & Front Cohesion.
+///
+/// Keeps reserves at `NAI::RESERVE_TO_COMMITTED_BALANCE` of committed divisions
+/// (clamped to what the army actually has). Front cohesion (`NAI::MIN_AI_UNITS_PER_TILE_
+/// FOR_STANDARD_COHESION` over `NAI::MIN_FRONT_SIZE_TO_CONSIDER_STANDARD_COHESION`
+/// tiles) is surfaced through the reserve target: a well-manned long front keeps a
+/// deeper reserve instead of shuffling every unit between tiles.
+fn pass_reserves_and_cohesion(input: &StrategicAiInput, decisions: &mut Vec<StrategicAiDecision>) {
+    if input.army_divisions == 0 {
+        return;
+    }
+    let committed = input.committed_divisions.min(input.army_divisions);
+    let mut desired = (committed as f32 * RESERVE_TO_COMMITTED_BALANCE).ceil() as u32;
+
+    let long_front = input.front_length >= MIN_FRONT_SIZE_TO_CONSIDER_STANDARD_COHESION;
+    if long_front && committed > 0 {
+        let units_per_tile = committed as f32 / input.front_length.max(1) as f32;
+        if units_per_tile >= MIN_AI_UNITS_PER_TILE_FOR_STANDARD_COHESION {
+            // Standard cohesion: hold a steady reserve instead of oscillating.
+            desired = desired.max((committed as f32 * 0.2).ceil() as u32);
+        }
+    }
+
+    desired = desired.min(input.army_divisions.saturating_sub(committed));
+    if desired != input.reserve_divisions {
+        decisions.push(StrategicAiDecision::RebalanceReserves {
+            reserve_divisions: desired,
+        });
+    }
+}
+
+/// Pass 10 — Naval Invasion Planning.
+///
+/// Invades when the naval balance clears `NAI::RELATIVE_STRENGTH_TO_INVADE`
+/// (`…_DEFENSIVE` while on the back foot) and a contested sea region exists.
+fn pass_naval_invasion(input: &StrategicAiInput, decisions: &mut Vec<StrategicAiDecision>) {
+    if !input.at_war || input.naval_invasion_regions.is_empty() {
+        return;
+    }
+    let rel = if input.naval_relative_strength.is_finite() {
+        input.naval_relative_strength
+    } else {
+        0.0
+    };
+    let defensive = input.surrender_progress > 0.0;
+    let threshold = if defensive {
+        RELATIVE_STRENGTH_TO_INVADE_DEFENSIVE
+    } else {
+        RELATIVE_STRENGTH_TO_INVADE
+    };
+    if rel <= threshold {
+        return;
+    }
+    let regions: BTreeSet<u32> = input.naval_invasion_regions.iter().copied().collect();
+    for region_id in regions.into_iter().take(2) {
+        decisions.push(StrategicAiDecision::LaunchNavalInvasion { region_id });
+    }
+}
+
+/// Pass 11 — Deployment Readiness.
+///
+/// Deploy trained divisions when they clear the HOI4 thresholds: wartime
+/// `NAI::DEPLOY_MIN_TRAINING_WAR_FACTOR` / `…_EQUIPMENT_WAR_FACTOR`, peacetime
+/// `…_PEACE_FACTOR`, or the relaxed `…_SURRENDER_FACTOR` set while surrendering.
+fn pass_deployment(input: &StrategicAiInput, decisions: &mut Vec<StrategicAiDecision>) {
+    if input.divisions_in_training == 0 {
+        return;
+    }
+    let training = input.training_ratio.clamp(0.0, 1.0);
+    let equipment = input.equipment_ratio.clamp(0.0, 1.0);
+    let (min_training, min_equipment) = if input.surrender_progress > 0.0 {
+        (
+            DEPLOY_MIN_TRAINING_SURRENDER_FACTOR,
+            DEPLOY_MIN_EQUIPMENT_SURRENDER_FACTOR,
+        )
+    } else if input.at_war {
+        (
+            DEPLOY_MIN_TRAINING_WAR_FACTOR,
+            DEPLOY_MIN_EQUIPMENT_WAR_FACTOR,
+        )
+    } else {
+        (
+            DEPLOY_MIN_TRAINING_PEACE_FACTOR,
+            DEPLOY_MIN_EQUIPMENT_PEACE_FACTOR,
+        )
+    };
+    if training >= min_training && equipment >= min_equipment {
+        decisions.push(StrategicAiDecision::DeployUnits {
+            count: input.divisions_in_training,
+        });
+    }
+}
+
+/// Pass 12 — Lend-Lease.
+///
+/// Offers `NAI::LENDLEASE_FRACTION_OF_STOCKPILE` of each surplus line to an ally
+/// when the monthly amount clears `NAI::MINIMUM_MONTHLY_LEND_LEASE_EQUIPMENT`.
+fn pass_lend_lease(input: &StrategicAiInput, decisions: &mut Vec<StrategicAiDecision>) {
+    if !input.at_war || input.lend_lease_recipients.is_empty() {
+        return;
+    }
+    let mut recipients: Vec<&str> = input
+        .lend_lease_recipients
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !t.is_empty())
+        .collect();
+    recipients.sort_unstable();
+    let Some(target) = recipients.first() else {
+        return;
+    };
+
+    let mut surplus: Vec<(&str, f32)> = input
+        .lend_lease_surplus
+        .iter()
+        .filter_map(|(equip, amount)| {
+            if equip.is_empty() || !amount.is_finite() {
+                None
+            } else {
+                Some((equip.as_str(), *amount))
+            }
+        })
+        .collect();
+    surplus.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    for (equipment, amount) in surplus {
+        let offered = (amount * LENDLEASE_FRACTION_OF_STOCKPILE).floor();
+        if offered >= MINIMUM_MONTHLY_LEND_LEASE_EQUIPMENT {
+            decisions.push(StrategicAiDecision::SendLendLease {
+                target: (*target).to_string(),
+                equipment: equipment.to_string(),
+                amount: offered as u32,
+            });
+        }
+    }
+}
+
+/// Pass 13 — Peace Conference.
+///
+/// Converts the ranked state bids from [`rank_peace_bids`] into commands using
+/// `NDiplomacy::PEACE_SCORE_SCALE_FACTOR`-scaled VP costs.
+fn pass_peace_conference(input: &StrategicAiInput, decisions: &mut Vec<StrategicAiDecision>) {
+    if input.peace_candidate_states.is_empty() {
+        return;
+    }
+    let bids = rank_peace_bids(
+        &input.peace_candidate_states,
+        input.peace_remaining_score,
+        |_, is_core| if is_core { 25.0 } else { 40.0 },
+    );
+    for state_id in bids {
+        decisions.push(StrategicAiDecision::BidState { state_id });
     }
 }
 
@@ -1240,43 +1790,43 @@ mod tests {
         assert!(decisions.contains(&StrategicAiDecision::AssignAirWing {
             wing_id: 101,
             region_id: 10,
-            mission: "AirSuperiority",
+            mission: "air_superiority",
         }));
         assert!(decisions.contains(&StrategicAiDecision::AssignAirWing {
             wing_id: 102,
             region_id: 10,
-            mission: "CloseAirSupport",
+            mission: "cas",
         }));
         assert!(decisions.contains(&StrategicAiDecision::AssignAirWing {
             wing_id: 103,
-            region_id: 20,
-            mission: "AirSuperiority",
+            region_id: 10,
+            mission: "interception",
         }));
         assert!(decisions.contains(&StrategicAiDecision::AssignAirWing {
             wing_id: 104,
             region_id: 10,
-            mission: "NavalStrike",
+            mission: "naval_strike",
         }));
         assert!(decisions.contains(&StrategicAiDecision::AssignAirWing {
             wing_id: 105,
             region_id: 10,
-            mission: "StrategicBombing",
+            mission: "strategic_bombing",
         }));
 
         assert!(decisions.contains(&StrategicAiDecision::AssignTaskForce {
             tf_id: 201,
             region_id: 40,
-            mission: "StrikeForce",
+            mission: "strike_force",
         }));
         assert!(decisions.contains(&StrategicAiDecision::AssignTaskForce {
             tf_id: 202,
             region_id: 40,
-            mission: "Patrol",
+            mission: "patrol",
         }));
         assert!(decisions.contains(&StrategicAiDecision::AssignTaskForce {
             tf_id: 203,
             region_id: 40,
-            mission: "ConvoyRaiding",
+            mission: "convoy_raiding",
         }));
         assert!(!decisions.iter().any(|d| matches!(
             d,
@@ -1391,6 +1941,31 @@ mod tests {
             contested_sea_regions: vec![42, 18],
             armies_without_front: vec![9, 4, 7],
             armies_with_ready_plan: vec![15, 11],
+            manpower_ratio: Some(0.2),
+            average_army_org: 0.9,
+            average_army_strength: 0.8,
+            research_slots: 2,
+            active_research: vec!["industry".into()],
+            researched_techs: vec!["construction".into()],
+            army_divisions: 30,
+            committed_divisions: 20,
+            reserve_divisions: 0,
+            front_length: 14,
+            plan_value: 1.0,
+            average_plan_preparation: 0.8,
+            divisions_in_training: 3,
+            training_ratio: 0.99,
+            equipment_ratio: 0.99,
+            surrender_progress: 0.0,
+            in_faction: false,
+            faction_leader: false,
+            faction_members: vec!["ITA".into(), "HUN".into()],
+            lend_lease_surplus: vec![("infantry_equipment".into(), 200.0)],
+            lend_lease_recipients: vec!["ITA".into(), "HUN".into()],
+            naval_relative_strength: 1.5,
+            naval_invasion_regions: vec![7, 3],
+            peace_remaining_score: 80.0,
+            peace_candidate_states: vec![(1, 10, true, false), (2, 5, false, true)],
         };
 
         // Reversed/shuffled mirror of input_a must yield identical decisions.
@@ -1405,6 +1980,13 @@ mod tests {
         input_b.contested_sea_regions.reverse();
         input_b.armies_without_front.reverse();
         input_b.armies_with_ready_plan.reverse();
+        input_b.active_research.reverse();
+        input_b.researched_techs.reverse();
+        input_b.faction_members.reverse();
+        input_b.lend_lease_surplus.reverse();
+        input_b.lend_lease_recipients.reverse();
+        input_b.naval_invasion_regions.reverse();
+        input_b.peace_candidate_states.reverse();
 
         let first = evaluate_strategic_ai(&input_a);
         assert!(!first.is_empty());
@@ -1449,5 +2031,244 @@ mod tests {
 
         let decisions = evaluate_strategic_ai(&input);
         assert!(decisions.is_empty());
+    }
+
+    #[test]
+    fn pass4_research_fills_free_slots_by_need_and_skips_known_techs() {
+        let mut input = base_major_input();
+        input.research_slots = 2;
+        input.at_war = true;
+        input.front_length = 20;
+
+        let research = |i: &StrategicAiInput| -> Vec<String> {
+            evaluate_strategic_ai(i)
+                .into_iter()
+                .filter_map(|d| match d {
+                    StrategicAiDecision::ResearchTech(t) => Some(t),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // At war with a long front, land doctrine (58.3) and infantry weapons (54.3) lead.
+        assert_eq!(research(&input), vec!["land_doctrine", "infantry_weapons"]);
+
+        // Already researched / active techs are excluded and the next candidates fill in.
+        input.active_research = vec!["land_doctrine".into()];
+        input.researched_techs = vec!["infantry_weapons".into()];
+        let next = research(&input);
+        assert_eq!(next.len(), 1, "2 total slots minus 1 active research");
+        assert!(!next.iter().any(|t| t == "land_doctrine" || t == "infantry_weapons"));
+        assert_eq!(next[0], "artillery");
+
+        // No free slots means no research churn.
+        input.research_slots = 0;
+        assert!(research(&input).is_empty());
+    }
+
+    #[test]
+    fn pass6_faction_creation_invite_and_guarantee_thresholds() {
+        let ita = NeighborThreat {
+            tag: "ITA".into(),
+            ideology: "fascism".into(),
+            relative_strength: 1.2,
+            ..NeighborThreat::default()
+        };
+        let pol = NeighborThreat {
+            tag: "POL".into(),
+            ideology: "neutrality".into(),
+            relative_strength: 0.8,
+            ..NeighborThreat::default()
+        };
+        let hun = NeighborThreat {
+            tag: "HUN".into(),
+            ideology: "fascism".into(),
+            relative_strength: 0.5,
+            ..NeighborThreat::default()
+        };
+
+        let mut input = base_major_input();
+        input.world_tension = 20.0;
+        input.neighbors = vec![pol.clone(), ita.clone(), hun.clone()];
+
+        // No faction yet and no members -> create (score 80 * 0.75 >= 50).
+        let decisions = evaluate_strategic_ai(&input);
+        assert!(decisions.contains(&StrategicAiDecision::CreateFaction));
+        assert!(decisions.contains(&StrategicAiDecision::Guarantee("HUN".into())));
+
+        // Existing faction -> invite the best same-ideology partner instead.
+        input.faction_members = vec!["ITA".into()];
+        let decisions = evaluate_strategic_ai(&input);
+        assert!(decisions.contains(&StrategicAiDecision::InviteToFaction("ITA".into())));
+        assert!(!decisions.contains(&StrategicAiDecision::CreateFaction));
+
+        // Already in a faction -> no faction action at all.
+        input.in_faction = true;
+        let decisions = evaluate_strategic_ai(&input);
+        assert!(!decisions.iter().any(|d| matches!(
+            d,
+            StrategicAiDecision::CreateFaction | StrategicAiDecision::InviteToFaction(_)
+        )));
+
+        // Below the guarantee tension threshold no guarantee is offered.
+        input.world_tension = 5.0;
+        assert!(!evaluate_strategic_ai(&input)
+            .iter()
+            .any(|d| matches!(d, StrategicAiDecision::Guarantee(_))));
+    }
+
+    #[test]
+    fn pass8_reserve_balance_uses_committed_ratio_and_cohesion() {
+        let reserve = |i: &StrategicAiInput| -> Option<u32> {
+            evaluate_strategic_ai(i)
+                .into_iter()
+                .find_map(|d| match d {
+                    StrategicAiDecision::RebalanceReserves { reserve_divisions } => {
+                        Some(reserve_divisions)
+                    }
+                    _ => None,
+                })
+        };
+
+        let mut input = base_major_input();
+        input.army_divisions = 30;
+        input.committed_divisions = 20;
+        input.reserve_divisions = 0;
+        // ceil(20 * 0.3) = 6.
+        assert_eq!(reserve(&input), Some(6));
+
+        // Already balanced -> no churn.
+        input.reserve_divisions = 6;
+        assert_eq!(reserve(&input), None);
+
+        // Long, well-manned front keeps a deeper reserve, clamped by the army.
+        input.army_divisions = 50;
+        input.committed_divisions = 40;
+        input.front_length = 20; // 40/20 = 2.0 >= 1.5 cohesion
+        input.reserve_divisions = 0;
+        // max(ceil(40*0.3)=12, ceil(40*0.2)=8) = 12, but only 10 are uncommitted.
+        assert_eq!(reserve(&input), Some(10));
+    }
+
+    #[test]
+    fn pass10_naval_invasion_gated_by_relative_strength() {
+        let invades = |i: &StrategicAiInput| -> Vec<u32> {
+            evaluate_strategic_ai(i)
+                .into_iter()
+                .filter_map(|d| match d {
+                    StrategicAiDecision::LaunchNavalInvasion { region_id } => Some(region_id),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let mut input = base_major_input();
+        input.at_war = true;
+        input.naval_invasion_regions = vec![30, 10, 20];
+        input.naval_relative_strength = 0.5;
+        assert_eq!(invades(&input), vec![10, 20]);
+
+        input.naval_relative_strength = 0.05;
+        assert!(invades(&input).is_empty());
+
+        // Defensive threshold is higher while surrendering.
+        input.surrender_progress = 0.2;
+        input.naval_relative_strength = 0.2;
+        assert!(invades(&input).is_empty());
+        input.naval_relative_strength = 0.5;
+        assert_eq!(invades(&input), vec![10, 20]);
+
+        input.naval_invasion_regions.clear();
+        assert!(invades(&input).is_empty());
+    }
+
+    #[test]
+    fn pass11_deployment_thresholds_war_peace_and_surrender() {
+        let deploy = |i: &StrategicAiInput| -> Option<u32> {
+            evaluate_strategic_ai(i)
+                .into_iter()
+                .find_map(|d| match d {
+                    StrategicAiDecision::DeployUnits { count } => Some(count),
+                    _ => None,
+                })
+        };
+
+        let mut input = base_major_input();
+        input.divisions_in_training = 4;
+        input.training_ratio = 0.95;
+        input.equipment_ratio = 0.95;
+        assert_eq!(deploy(&input), None, "peacetime needs 0.98");
+
+        input.at_war = true;
+        assert_eq!(deploy(&input), Some(4), "wartime needs 0.95");
+
+        input.equipment_ratio = 0.94;
+        assert_eq!(deploy(&input), None);
+
+        input.surrender_progress = 0.3;
+        input.training_ratio = 0.5;
+        input.equipment_ratio = 0.90;
+        assert_eq!(deploy(&input), Some(4), "surrender relaxes to 0.5/0.90");
+    }
+
+    #[test]
+    fn pass12_lend_lease_offers_quarter_surplus_above_minimum() {
+        let offers = |i: &StrategicAiInput| -> Vec<(String, String, u32)> {
+            evaluate_strategic_ai(i)
+                .into_iter()
+                .filter_map(|d| match d {
+                    StrategicAiDecision::SendLendLease {
+                        target,
+                        equipment,
+                        amount,
+                    } => Some((target, equipment, amount)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let mut input = base_major_input();
+        input.at_war = true;
+        input.lend_lease_recipients = vec!["ENG".into()];
+        input.lend_lease_surplus = vec![
+            ("support_equipment".into(), 20.0),  // 5 < 10 -> skipped
+            ("infantry_equipment".into(), 100.0), // 25 -> offered
+        ];
+        assert_eq!(
+            offers(&input),
+            vec![("ENG".into(), "infantry_equipment".into(), 25)]
+        );
+
+        input.at_war = false;
+        assert!(offers(&input).is_empty());
+        input.at_war = true;
+        input.lend_lease_recipients.clear();
+        assert!(offers(&input).is_empty());
+    }
+
+    #[test]
+    fn pass13_peace_conference_emits_ranked_bids() {
+        let mut input = base_major_input();
+        input.peace_remaining_score = 100.0;
+        input.peace_candidate_states = vec![
+            (10, 30, false, false),
+            (11, 15, false, true),
+            (12, 5, true, false),
+            (13, 10, true, true),
+        ];
+        let bids: Vec<u32> = evaluate_strategic_ai(&input)
+            .into_iter()
+            .filter_map(|d| match d {
+                StrategicAiDecision::BidState { state_id } => Some(state_id),
+                _ => None,
+            })
+            .collect();
+        // Core states (13, 12) then adjacent non-core (11) fit in 100 (25+25+40).
+        assert_eq!(bids, vec![13, 12, 11]);
+
+        input.peace_remaining_score = 0.0;
+        assert!(!evaluate_strategic_ai(&input)
+            .iter()
+            .any(|d| matches!(d, StrategicAiDecision::BidState { .. })));
     }
 }
