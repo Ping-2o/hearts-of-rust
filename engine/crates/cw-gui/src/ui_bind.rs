@@ -3,12 +3,157 @@
 //! texture path resolution, composite country flags, and ideology pie charts.
 
 use crate::screens::{GridEntrySpec, GuiBindings};
-use cw_ui::loc::LocDb;
+use cw_ui::loc::{LocContext, LocDb};
 use cw_ui::Rgba;
 use cw_world::{Country, World};
 use std::collections::HashSet;
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
+
+/// [`LocContext`] backed by the live [`UiViewState`].
+///
+/// Resolves the localisation commands and runtime `$VAR$` parameters that the
+/// shipped `.gui` text and tooltips actually use against the current view
+/// state: `[Root.GetName]`, `[Root.GetLeader]`, `[Root.GetRulingIdeology]`,
+/// `[GetDateText]`, `[GetYear]`, `$COUNTRY$`, `$DATE$`, `$MANPOWER$`, …
+/// Unknown commands/vars return `None`, so the loc layer preserves them
+/// verbatim instead of inventing text.
+pub struct UiLocContext<'a> {
+    pub state: &'a UiViewState,
+}
+
+impl<'a> UiLocContext<'a> {
+    pub fn new(state: &'a UiViewState) -> Self {
+        Self { state }
+    }
+
+    fn country(&self) -> &str {
+        if !self.state.country_name.is_empty() {
+            &self.state.country_name
+        } else {
+            &self.state.player_tag
+        }
+    }
+
+    fn date_part(&self, idx: usize) -> Option<String> {
+        let parts: Vec<&str> = self
+            .state
+            .date_text
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .collect();
+        parts.get(idx).map(|s| s.to_string())
+    }
+}
+
+impl<'a> LocContext for UiLocContext<'a> {
+    fn resolve_command(&self, cmd: &str) -> Option<String> {
+        // Strip a leading `?` (variable form) and any trailing format spec
+        // is already split off by the loc layer.
+        let cmd = cmd.trim();
+        if let Some(var) = cmd.strip_prefix('?') {
+            return self.resolve_var(var);
+        }
+        // Scope prefixes: Root./This./From./Prev. all resolve to the player
+        // country in this single-country view model.
+        let leaf = cmd
+            .rsplit_once('.')
+            .map(|(_, leaf)| leaf)
+            .unwrap_or(cmd);
+        if leaf.eq_ignore_ascii_case("GetName")
+            || leaf.eq_ignore_ascii_case("GetNameDef")
+            || leaf.eq_ignore_ascii_case("GetNameDefCap")
+            || leaf.eq_ignore_ascii_case("GetCountryName")
+        {
+            return Some(self.country().to_string());
+        }
+        if leaf.eq_ignore_ascii_case("GetLeader") {
+            return (!self.state.leader_name.is_empty())
+                .then(|| self.state.leader_name.clone());
+        }
+        if leaf.eq_ignore_ascii_case("GetRulingIdeology") {
+            return (!self.state.ruling_ideology.is_empty())
+                .then(|| self.state.ruling_ideology.clone());
+        }
+        if leaf.eq_ignore_ascii_case("GetAdjective") {
+            return (!self.state.country_name.is_empty())
+                .then(|| self.state.country_name.clone());
+        }
+        if leaf.eq_ignore_ascii_case("GetDateText") {
+            return (!self.state.date_text.is_empty()).then(|| self.state.date_text.clone());
+        }
+        if leaf.eq_ignore_ascii_case("GetYear") {
+            return self.date_part(0);
+        }
+        if leaf.eq_ignore_ascii_case("GetMonth") {
+            return self.date_part(1);
+        }
+        if leaf.eq_ignore_ascii_case("GetDay") {
+            return self.date_part(2);
+        }
+        if leaf.eq_ignore_ascii_case("GetFactionName") {
+            return self.state.faction_name.clone();
+        }
+        if leaf.eq_ignore_ascii_case("GetStateName") {
+            return (!self.state.selected_state_name.is_empty())
+                .then(|| self.state.selected_state_name.clone());
+        }
+        None
+    }
+
+    fn resolve_var(&self, name: &str) -> Option<String> {
+        let n = name.trim();
+        let eq = |k: &str| n.eq_ignore_ascii_case(k);
+        if eq("COUNTRY") || eq("COUNTRY_NAME") || eq("PLAYER") || eq("ROOT") {
+            return Some(self.country().to_string());
+        }
+        if eq("TAG") {
+            return (!self.state.player_tag.is_empty()).then(|| self.state.player_tag.clone());
+        }
+        if eq("DATE") || eq("DATE_TEXT") {
+            return (!self.state.date_text.is_empty()).then(|| self.state.date_text.clone());
+        }
+        if eq("LEADER") || eq("LEADER_NAME") {
+            return (!self.state.leader_name.is_empty()).then(|| self.state.leader_name.clone());
+        }
+        if eq("IDEOLOGY") || eq("RULING_IDEOLOGY") {
+            return (!self.state.ruling_ideology.is_empty())
+                .then(|| self.state.ruling_ideology.clone());
+        }
+        if eq("FACTION") || eq("FACTION_NAME") {
+            return self.state.faction_name.clone();
+        }
+        if eq("MANPOWER") {
+            return Some(format_manpower(self.state.manpower));
+        }
+        if eq("POL_POWER") || eq("POLITICAL_POWER") {
+            return Some(format!("{:.0}", self.state.political_power));
+        }
+        if eq("STABILITY") {
+            return Some(format!("{:.0}%", self.state.stability));
+        }
+        if eq("WAR_SUPPORT") {
+            return Some(format!("{:.0}%", self.state.war_support));
+        }
+        if eq("STATE") || eq("STATE_NAME") {
+            return (!self.state.selected_state_name.is_empty())
+                .then(|| self.state.selected_state_name.clone());
+        }
+        if eq("OWNER") || eq("STATE_OWNER") {
+            return (!self.state.selected_state_owner.is_empty())
+                .then(|| self.state.selected_state_owner.clone());
+        }
+        None
+    }
+}
+
+/// Expand `$VAR$` / `[Scripted.Command]` tokens in `text` against `state`.
+pub fn expand_loc(text: &str, loc: &LocDb, state: &UiViewState) -> String {
+    if !text.contains('$') && !text.contains('[') {
+        return text.to_string();
+    }
+    loc.expand_text(text, &UiLocContext::new(state))
+}
 
 /// Snapshot of live game/UI state consumed when binding `.gui` widgets.
 #[derive(Clone, Debug, Default)]
@@ -748,6 +893,54 @@ pub fn build_flag_rgba(
     })
 }
 
+/// Composite a `maskedSpriteType` / `maskingTextureType`: multiply the base
+/// image's alpha by the mask. The mask is sampled at the base image's
+/// resolution (bilinear). When the mask carries no alpha variation (all
+/// pixels opaque) its luminance is used instead, matching the common
+/// "white shape on opaque black" mask convention.
+pub fn apply_mask(base: &Rgba, mask: Option<&Rgba>) -> Rgba {
+    let Some(m) = mask else {
+        return base.clone();
+    };
+    if m.width == 0 || m.height == 0 {
+        return base.clone();
+    }
+    let use_alpha = m.data.chunks_exact(4).any(|p| p[3] != 255);
+    let mut data = Vec::with_capacity(base.data.len());
+    for y in 0..base.height {
+        let v = (y as f32 + 0.5) / base.height as f32;
+        for x in 0..base.width {
+            let u = (x as f32 + 0.5) / base.width as f32;
+            let i = ((y * base.width + x) as usize) * 4;
+            let sample = if m.width == base.width && m.height == base.height {
+                let mi = i;
+                [
+                    m.data[mi] as f32 / 255.0,
+                    m.data[mi + 1] as f32 / 255.0,
+                    m.data[mi + 2] as f32 / 255.0,
+                    m.data[mi + 3] as f32 / 255.0,
+                ]
+            } else {
+                sample_bilinear(m, u, v)
+            };
+            let factor = if use_alpha {
+                sample[3]
+            } else {
+                (0.2126 * sample[0] + 0.7152 * sample[1] + 0.0722 * sample[2]).clamp(0.0, 1.0)
+            };
+            data.push(base.data[i]);
+            data.push(base.data[i + 1]);
+            data.push(base.data[i + 2]);
+            data.push(to_u8((base.data[i + 3] as f32 / 255.0) * factor));
+        }
+    }
+    Rgba {
+        width: base.width,
+        height: base.height,
+        data,
+    }
+}
+
 /// Rasterize an antialiased ideology popularity pie chart into a `(2r × 2r)` RGBA8 image.
 pub fn build_pie_chart_rgba(radius: u32, popularities: &[(String, f32)]) -> Rgba {
     let r = radius.max(4);
@@ -1095,6 +1288,38 @@ mod tests {
     }
 
     #[test]
+    fn apply_mask_uses_alpha_then_luminance() {
+        let base = Rgba {
+            width: 2,
+            height: 1,
+            data: vec![255, 0, 0, 255, 0, 255, 0, 200],
+        };
+        // Alpha mask: second pixel fully transparent.
+        let alpha_mask = Rgba {
+            width: 2,
+            height: 1,
+            data: vec![255, 255, 255, 255, 255, 255, 255, 0],
+        };
+        let out = apply_mask(&base, Some(&alpha_mask));
+        assert_eq!(out.data[3], 255);
+        assert_eq!(out.data[7], 0);
+
+        // Opaque mask -> luminance drives the cut-out.
+        let luma_mask = Rgba {
+            width: 2,
+            height: 1,
+            data: vec![255, 255, 255, 255, 0, 0, 0, 255],
+        };
+        let out = apply_mask(&base, Some(&luma_mask));
+        assert_eq!(out.data[3], 255);
+        assert_eq!(out.data[7], 0);
+
+        // No mask is a straight copy.
+        let out = apply_mask(&base, None);
+        assert_eq!(out.data, base.data);
+    }
+
+    #[test]
     fn test_normalize_tex_path() {
         let base = std::env::temp_dir().join(format!("cw_ui_bind_test_{}", std::process::id()));
         let sub = base.join("gfx/interface");
@@ -1405,5 +1630,35 @@ mod tests {
             entries[1].bindings.flags.get("diplolist_country_flag"),
             Some(&("ENG".to_string(), "democratic".to_string()))
         );
+    }
+
+    #[test]
+    fn ui_loc_context_expands_commands_and_vars() {
+        let mut loc = LocDb::default();
+        loc.entries.insert(
+            "hello".into(),
+            "Welcome to [Root.GetName], $DATE$!".into(),
+        );
+        let st = UiViewState {
+            country_name: "German Reich".into(),
+            player_tag: "GER".into(),
+            date_text: "1936.03.14".into(),
+            leader_name: "Adolf Hitler".into(),
+            ruling_ideology: "fascism".into(),
+            manpower: 1_500_000,
+            ..Default::default()
+        };
+        let ctx = UiLocContext::new(&st);
+        assert_eq!(
+            loc.format("HELLO", &ctx),
+            "Welcome to German Reich, 1936.03.14!"
+        );
+        assert_eq!(loc.expand_text("[Root.GetLeader] / [GetYear] / [GetMonth] / [GetDay]", &ctx),
+            "Adolf Hitler / 1936 / 03 / 14");
+        assert_eq!(loc.expand_text("[Root.GetRulingIdeology] $MANPOWER$ $STABILITY$", &ctx),
+            "fascism 1.50M 0%");
+        // Unknown commands are preserved verbatim.
+        assert_eq!(loc.expand_text("[Root.GetCapitalName]", &ctx), "[Root.GetCapitalName]");
+        assert_eq!(expand_loc("plain", &loc, &st), "plain");
     }
 }

@@ -20,11 +20,13 @@ pub mod gui;
 pub mod layout;
 pub mod loc;
 pub mod pdxasset;
+pub mod png;
 pub mod tga;
 
 pub use fnt::BitmapFont;
 pub use gfx::{GfxDb, SpriteDef, SpriteKind};
 pub use gui::{GuiDb, Widget, WidgetKind};
+pub use png::png_rgba;
 pub use tga::tga_rgba;
 
 /// A decoded RGBA8 image (row-major, top-down).
@@ -46,7 +48,7 @@ pub fn load_texture(game_dir: &std::path::Path, rel: &str) -> Result<Rgba, Strin
     } else if lower.ends_with(".tga") {
         tga_rgba(&bytes)
     } else if lower.ends_with(".png") {
-        Err(format!("png not supported yet: {rel}"))
+        png::png_rgba(&bytes)
     } else {
         Err(format!("unknown texture format: {rel}"))
     }

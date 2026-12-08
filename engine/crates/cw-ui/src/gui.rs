@@ -414,6 +414,97 @@ impl Widget {
         self.scalar_ci("verticalScrollbar")
     }
 
+    /// `horizontalScrollbar = "<name>"` on scrollable containers.
+    pub fn horizontal_scrollbar(&self) -> Option<&str> {
+        self.scalar_ci("horizontalScrollbar")
+    }
+
+    /// The widget's own tooltip loc key: `tooltip = "KEY"` (or `tooltip_text`).
+    /// Shipped `.gui` widgets use either spelling; both are loc keys resolved
+    /// through `LocDb` at draw time.
+    pub fn tooltip_key(&self) -> Option<&str> {
+        self.scalar_ci("tooltip")
+            .or_else(|| self.scalar_ci("tooltip_text"))
+    }
+
+    /// `slider = "<child name>"` on a `scrollbarType` (the draggable thumb).
+    pub fn slider_name(&self) -> Option<&str> {
+        self.scalar_ci("slider")
+    }
+
+    /// `track = "<child name>"` on a `scrollbarType` (the track sprite).
+    pub fn track_name(&self) -> Option<&str> {
+        self.scalar_ci("track")
+    }
+
+    /// `leftbutton` / `rightbutton` child names of a `scrollbarType`.
+    pub fn left_button_name(&self) -> Option<&str> {
+        self.scalar_ci("leftbutton")
+    }
+
+    pub fn right_button_name(&self) -> Option<&str> {
+        self.scalar_ci("rightbutton")
+    }
+
+    fn f32_ci(&self, key: &str, default: f32) -> f32 {
+        self.scalar_ci(key)
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
+    }
+
+    /// `minValue` of a `scrollbarType` (default `0`).
+    pub fn scroll_min_value(&self) -> f32 {
+        self.f32_ci("minValue", 0.0)
+    }
+
+    /// `maxValue` of a `scrollbarType` (default `1`).
+    pub fn scroll_max_value(&self) -> f32 {
+        self.f32_ci("maxValue", 1.0)
+    }
+
+    /// `stepSize` of a `scrollbarType` (default `0` = continuous).
+    pub fn scroll_step_size(&self) -> f32 {
+        self.f32_ci("stepSize", 0.0)
+    }
+
+    /// `startValue` of a `scrollbarType` (default `0`).
+    pub fn scroll_start_value(&self) -> f32 {
+        self.f32_ci("startValue", 0.0)
+    }
+
+    /// `scroll_speed` (wheel / arrow step in pixels) of a `scrollbarType`.
+    pub fn scroll_speed(&self) -> f32 {
+        self.f32_ci("scroll_speed", 40.0)
+    }
+
+    /// `priority` of a `scrollbarType` (higher wins when several are bound).
+    pub fn scroll_priority(&self) -> i32 {
+        self.scalar_ci("priority")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0)
+    }
+
+    /// `horizontal = 1|0` on a `scrollbarType` (`true` = horizontal).
+    pub fn scroll_horizontal(&self) -> bool {
+        self.scalar_ci("horizontal")
+            .map(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("true")
+            })
+            .unwrap_or(false)
+    }
+
+    /// `buttonsize = { x=… y=… }` (or `width/height`) on a `scrollbarType`.
+    pub fn button_size(&self) -> (f32, f32) {
+        self.num_pair("buttonsize").unwrap_or((0.0, 0.0))
+    }
+
+    /// `sliderSize = { x=… y=… }` (or `width/height`) on a `scrollbarType`.
+    pub fn slider_size(&self) -> (f32, f32) {
+        self.num_pair("sliderSize").unwrap_or((0.0, 0.0))
+    }
+
     /// `spacing = <f32>` for `overlappingElementsBoxType` / `smoothListboxType` / `listBoxType`
     /// (case-insensitive, defaults to `0.0`).
     pub fn spacing(&self) -> f32 {
@@ -925,6 +1016,54 @@ mod tests {
 
         let sb = panel.children.iter().find(|c| c.name() == "right_vertical_slider").expect("sb");
         assert!(sb.kind.is_scrollbar());
+    }
+
+    #[test]
+    fn scrollbar_and_tooltip_helpers() {
+        let wins = parse_gui_snippet(
+            r#"
+            guiTypes = {
+                containerWindowType = {
+                    name = "scroll_host"
+                    horizontalScrollbar = "h_slider"
+                    scrollbarType = {
+                        name = "v_slider"
+                        slider = "thumb"
+                        track = "track"
+                        leftbutton = "down"
+                        rightbutton = "up"
+                        minValue = 0
+                        maxValue = 10
+                        stepSize = 0.5
+                        startValue = 2
+                        scroll_speed = 60
+                        priority = 100
+                        horizontal = 1
+                        sliderSize = { x = 12 y = 12 }
+                        buttonsize = { x = 16 y = 16 }
+                        tooltip = "SCROLL_TIP"
+                    }
+                }
+            }
+            "#,
+        );
+        let host = wins.get("scroll_host").expect("host");
+        assert_eq!(host.horizontal_scrollbar(), Some("h_slider"));
+        let sb = host.children.iter().find(|c| c.name() == "v_slider").expect("sb");
+        assert_eq!(sb.slider_name(), Some("thumb"));
+        assert_eq!(sb.track_name(), Some("track"));
+        assert_eq!(sb.left_button_name(), Some("down"));
+        assert_eq!(sb.right_button_name(), Some("up"));
+        assert_eq!(sb.scroll_min_value(), 0.0);
+        assert_eq!(sb.scroll_max_value(), 10.0);
+        assert_eq!(sb.scroll_step_size(), 0.5);
+        assert_eq!(sb.scroll_start_value(), 2.0);
+        assert_eq!(sb.scroll_speed(), 60.0);
+        assert_eq!(sb.scroll_priority(), 100);
+        assert!(sb.scroll_horizontal());
+        assert_eq!(sb.slider_size(), (12.0, 12.0));
+        assert_eq!(sb.button_size(), (16.0, 16.0));
+        assert_eq!(sb.tooltip_key(), Some("SCROLL_TIP"));
     }
 
     #[test]

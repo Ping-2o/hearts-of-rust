@@ -7,3 +7,4 @@ description = "S4: the Clausewitz UI resource layer — .gfx sprite database, .g
 [dependencies]
 cw-parser = { path = "../cw-parser" }
 cw-tokens = { path = "../cw-tokens" }
+png = "0.18"
