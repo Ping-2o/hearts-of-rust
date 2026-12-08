@@ -135,8 +135,22 @@ fn real_game_defines_full_census_resolve() {
         .filter(|l| !l.is_empty())
         .collect();
     assert!(names.len() > 4000, "census size sanity: {}", names.len());
+    // Registry names the binary still carries in RTTI but which have no
+    // corresponding key in the shipped defines files of this game build.
+    // They are listed explicitly (with the reason) so that any NEW
+    // unresolved name still fails the census below.
+    const KNOWN_UNSHIPPED: &[&str] = &[
+        // shipped key is FACTION_INFLUENCE_SCIENTIST_CONTRIBUTION_VALUE
+        "NFactionsFACTION_SCIENTIST_CONTRIBUTION_VALUE",
+        // raid-unit progress visuals are no longer exposed as defines
+        "NGraphicsRAID_UNIT_SECOND_STAGE_PROGRESS",
+        "NGraphicsRAID_UNIT_THIRD_STAGE_PROGRESS",
+    ];
     let mut unresolved = Vec::new();
     for n in &names {
+        if KNOWN_UNSHIPPED.contains(n) {
+            continue;
+        }
         if defs.resolve_helper(n).is_none() {
             unresolved.push(n.to_string());
         }

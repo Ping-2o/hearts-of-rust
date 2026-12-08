@@ -360,9 +360,6 @@ pub struct CountryState {
     /// `set_character_flag = { character = X flag = Y }`:
     /// character id → flags.
     pub character_flags: BTreeMap<String, BTreeSet<String>>,
-    /// `save_event_target_as = NAME` / `save_global_event_target_as`:
-    /// name → the saved scope's tag.
-    pub event_targets: BTreeMap<String, String>,
     pub global_event_targets: BTreeMap<String, String>,
     /// `add_core_of = TAG` (STATE scope) / `add_state_core`:
     /// states made core of this country.
@@ -1688,9 +1685,15 @@ fn exec_member(
         }
         // Named event targets (the scope-link store). The target is the
         // current scope's country; `event_target:NAME = {…}` resolves it.
-        "save_event_target_as" | "save_global_event_target_as" => {
+        "save_event_target_as" => {
             if let Some(name) = as_text(&m.val) {
                 st.event_targets
+                    .insert(name.to_ascii_lowercase(), st.tag.clone());
+            }
+        }
+        "save_global_event_target_as" => {
+            if let Some(name) = as_text(&m.val) {
+                st.global_event_targets
                     .insert(name.to_ascii_lowercase(), st.tag.clone());
             }
         }
@@ -2109,17 +2112,6 @@ fn exec_member(
             if let Some(t) = target {
                 st.nationality_changes
                     .insert(character.unwrap_or_else(|| "scope".into()), t.to_ascii_uppercase());
-            }
-        }
-        // Event-target saves (has_event_target reads them).
-        "save_event_target_as" => {
-            if let Some(n) = as_text(&m.val) {
-                st.event_targets.insert(n, st.tag.to_ascii_uppercase());
-            }
-        }
-        "save_global_event_target_as" => {
-            if let Some(n) = as_text(&m.val) {
-                st.global_event_targets.insert(n, st.tag.to_ascii_uppercase());
             }
         }
         // Equipment variants / missions (history residue: GER 1936
